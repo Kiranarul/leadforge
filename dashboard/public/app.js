@@ -1,22 +1,46 @@
 "use strict";
-// LeadForge dashboard UI. All data is rendered with textContent (lead data comes from the web).
+// LeadForge dashboard UI. All data is rendered with textContent (lead and company data comes from the web).
 
 const $ = (s) => document.querySelector(s);
-const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "All people"], ["review.csv", "Review"]];
-const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "verified_at", "phone", "linkedin"];
+const $$ = (s) => [...document.querySelectorAll(s)];
+const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "Everyone"], ["review.csv", "Review"]];
+const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "linkedin"];
 const MAX_PARALLEL = 10;
+const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
+  domains: ["Domains", "The list the harvester works through"], leads: ["Leads", "People and emails found so far"], activity: ["Activity", "What happened and when"] };
 let S = null, timer = null, leadsFile = "valid.csv", leadsSha = null, domainsLoaded = false, busy = false;
 
+// ------------------------------------------------------------------ icons
+const ICONS = {
+  home: '<path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/>', search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0"/><path d="M16 4.5a3.5 3.5 0 010 7M18 14.5a6 6 0 013.5 5.5"/>',
+  pulse: '<path d="M3 12h4l3-8 4 16 3-8h4"/>', refresh: '<path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/>',
+  logout: '<path d="M15 4h4v16h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/>', play: '<path d="M7 4l13 8-13 8z"/>',
+  cloud: '<path d="M7 18a5 5 0 01-.6-10A6 6 0 0118 9.5 4.3 4.3 0 0117.5 18z"/>', mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
+  sliders: '<path d="M4 6h10M18 6h2M4 18h4M12 18h8M4 12h2M10 12h10"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="18" r="2"/><circle cx="8" cy="12" r="2"/>',
+  target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', save: '<path d="M5 3h11l3 3v15H5z"/><path d="M8 3v5h7M8 21v-7h8v7"/>',
+  download: '<path d="M12 4v12M7 11l5 5 5-5M5 20h14"/>', git: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11 5"/>',
+};
+function icon(name) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("class", "ic");
+  s.innerHTML = ICONS[name] || "";
+  return s;
+}
+const hydrateIcons = () => $$("i[data-icon]").forEach((i) => { if (!i.firstChild) i.append(icon(i.dataset.icon)); });
+
+// ------------------------------------------------------------------ helpers
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (k === "class") e.className = v; else if (k === "text") e.textContent = v; else if (v != null) e.setAttribute(k, v);
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v; else if (v != null && v !== false) e.setAttribute(k, v === true ? "" : v);
   }
   for (const k of kids) if (k != null) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
   return e;
 }
 const fill = (node, ...kids) => { node.replaceChildren(...kids.filter((k) => k != null)); };
-
 function fmtDur(s) {
   if (s == null || !isFinite(s)) return "—";
   s = Math.max(0, Math.round(s));
@@ -24,16 +48,18 @@ function fmtDur(s) {
   if (s < 3600) return `${Math.round(s / 60)} min`;
   return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 }
+const nowS = () => Math.floor(Date.now() / 1000);
 const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const when = (ts) => {
   if (!ts) return "";
-  const d = Math.floor(Date.now() / 1000) - ts;
+  const d = nowS() - ts;
   if (d < 60) return "just now";
   if (d < 3600) return `${Math.round(d / 60)} min ago`;
   if (d < 86400) return `${Math.round(d / 3600)} h ago`;
   return new Date(ts * 1000).toLocaleDateString();
 };
-const etaText = (eta) => (eta == null ? "" : `about ${fmtDur(eta)} left · done around ${clock(Math.floor(Date.now() / 1000) + eta)}`);
+const etaText = (eta) => (eta == null ? "" : `about ${fmtDur(eta)} left · done around ${clock(nowS() + eta)}`);
+const num = (n) => (n == null ? "—" : Number(n).toLocaleString());
 
 async function call(path, opts = {}) {
   const r = await fetch(path, {
@@ -46,19 +72,33 @@ async function call(path, opts = {}) {
   if (!r.ok) throw new Error(j.error || `Request failed (${r.status})`);
   return j;
 }
-
-function opts() {
-  return {
-    max_domains: +$("#maxDomains").value || 300, batch_size: +$("#batchSize").value || 40,
-    budget_minutes: +$("#budget").value || 60, retry: $("#retry").checked,
-  };
+function toast(msg, bad = false) {
+  const t = el("div", { class: "toast" + (bad ? " bad" : ""), text: msg });
+  $("#toasts").append(t);
+  setTimeout(() => t.remove(), bad ? 9000 : 6000);
 }
-
+function opts() {
+  return { max_domains: +$("#maxDomains").value || 300, batch_size: +$("#batchSize").value || 40, budget_minutes: +$("#budget").value || 60, retry: $("#retry").checked };
+}
 function harvestPlan(n, bs, L) {
   const batches = Math.max(1, Math.ceil(n / bs)), per = Math.ceil(n / batches);
   const batchDur = Math.min(L.job_setup + per * L.harvest_spd, 5400);
   return { n, batches, total_s: L.job_test + L.job_prepare + Math.ceil(batches / MAX_PARALLEL) * batchDur + L.job_publish };
 }
+
+// ------------------------------------------------------------------ views
+function setView() {
+  const v = (location.hash || "#overview").slice(1);
+  const name = VIEWS[v] ? v : "overview";
+  for (const k of Object.keys(VIEWS)) $(`#view-${k}`).classList.toggle("hidden", k !== name);
+  $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === name));
+  $("#viewTitle").textContent = VIEWS[name][0];
+  $("#viewSub").textContent = VIEWS[name][1];
+  if (name === "find") loadFinder();
+  if (name === "domains") loadDomains();
+  if (name === "leads") loadLeads(true);
+}
+window.addEventListener("hashchange", setView);
 
 // ------------------------------------------------------------------ login
 function showLogin() {
@@ -73,45 +113,36 @@ $("#loginForm").addEventListener("submit", async (ev) => {
   try {
     await call("/api/login", { method: "POST", body: { password: $("#password").value } });
     $("#password").value = "";
-    $("#login").classList.add("hidden");
     start();
   } catch (e) { $("#loginErr").textContent = e.message; }
 });
 $("#logoutBtn").addEventListener("click", async () => { await call("/api/logout", { method: "POST" }).catch(() => {}); showLogin(); });
 
-// ------------------------------------------------------------------ actions
+// ------------------------------------------------------------------ pipeline actions
 async function act(btn, fn, okMsg) {
   if (busy) return;
   busy = true; btn.disabled = true;
   try { await fn(); if (okMsg) toast(okMsg); await load(); }
   catch (e) { toast(e.message, true); }
-  finally { busy = false; btn.disabled = false; }
+  finally { busy = false; btn.disabled = false; if (S) render(); }
 }
-function toast(msg, bad = false) {
-  const b = $("#banner");
-  b.textContent = msg;
-  b.style.borderColor = bad ? "var(--bad)" : "var(--ok)";
-  b.style.color = bad ? "var(--bad)" : "var(--ok)";
-  b.classList.remove("hidden");
-  clearTimeout(toast.t);
-  toast.t = setTimeout(() => renderBanner(), 7000);
-}
-
-$("#flowBtn").addEventListener("click", (e) => act(e.target, () => call("/api/flow", { method: "POST", body: opts() }), "Full flow started: harvest first, then the email check on this PC."));
-$("#flowCancelBtn").addEventListener("click", (e) => confirm("Cancel the full flow?") && act(e.target, () => call("/api/flow/cancel", { method: "POST" }), "Flow cancelled."));
-$("#harvestBtn").addEventListener("click", (e) => act(e.target, () => call("/api/harvest", { method: "POST", body: opts() }), "Harvest started on GitHub."));
-$("#harvestCancelBtn").addEventListener("click", (e) => confirm("Cancel the GitHub run?") && act(e.target, () => call("/api/harvest/cancel", { method: "POST" }), "Cancel requested."));
-$("#verifyBtn").addEventListener("click", (e) => act(e.target, () => call("/api/verify", { method: "POST", body: opts() }), "Email check queued for this PC."));
-$("#verifyCancelBtn").addEventListener("click", (e) => act(e.target, () => call("/api/verify/cancel", { method: "POST" }), "Cancel requested."));
-$("#selftestBtn").addEventListener("click", (e) => act(e.target, () => call("/api/selftest", { method: "POST" }), "Port 25 test queued for this PC."));
-$("#refreshBtn").addEventListener("click", (e) => act(e.target, () => call("/api/refresh", { method: "POST" })));
-$("#saveDomainsBtn").addEventListener("click", (e) => act(e.target, async () => {
+$("#flowBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/flow", { method: "POST", body: opts() }), "Full flow started: harvest first, then the email check on this PC."));
+$("#flowCancelBtn").addEventListener("click", (e) => confirm("Cancel the full flow?") && act(e.currentTarget, () => call("/api/flow/cancel", { method: "POST" }), "Flow cancelled."));
+$("#harvestBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/harvest", { method: "POST", body: opts() }), "Harvest started on GitHub."));
+$("#harvestCancelBtn").addEventListener("click", (e) => confirm("Cancel the GitHub run?") && act(e.currentTarget, () => call("/api/harvest/cancel", { method: "POST" }), "Cancel requested."));
+$("#verifyBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/verify", { method: "POST", body: opts() }), "Email check queued for this PC."));
+$("#verifyCancelBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/verify/cancel", { method: "POST" }), "Cancel requested."));
+$("#selftestBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/selftest", { method: "POST" }), "Port 25 test queued for this PC."));
+$("#refreshBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/refresh", { method: "POST" })));
+$("#saveDomainsBtn").addEventListener("click", (e) => act(e.currentTarget, async () => {
   const r = await call("/api/domains", { method: "PUT", body: { text: $("#domainsText").value, sha: $("#domainsText").dataset.sha || null } });
   $("#domainsMsg").textContent = `Saved ${r.domains} domain(s)${r.invalid ? `, ${r.invalid} line(s) ignored (not a domain)` : ""}.`;
   await loadDomains(true);
-}));
+}, "Domain list saved."));
 ["#maxDomains", "#batchSize", "#budget", "#retry"].forEach((s) => $(s).addEventListener("input", () => S && renderPipeline()));
 $("#search").addEventListener("input", () => { clearTimeout($("#search").t); $("#search").t = setTimeout(() => loadLeads(true), 350); });
+$("#segSel").addEventListener("change", () => loadLeads(true));
+$("#dmOnly").addEventListener("change", () => loadLeads(true));
 $("#downloadBtn").addEventListener("click", () => { window.location.href = `/api/download?file=${encodeURIComponent(leadsFile)}`; });
 
 // ------------------------------------------------------------------ loading
@@ -120,9 +151,9 @@ async function load() {
   try {
     S = await call("/api/status");
     $("#app").classList.remove("hidden");
+    $("#login").classList.add("hidden");
     render();
-    if (!domainsLoaded) loadDomains();
-    if (S.data && S.data.sha !== leadsSha) loadLeads();
+    if (S.data && S.data.sha !== leadsSha && !$("#view-leads").classList.contains("hidden")) loadLeads();
   } catch (e) {
     if (!$("#app").classList.contains("hidden")) toast(e.message, true);
   }
@@ -132,60 +163,69 @@ async function load() {
 }
 async function loadDomains(force = false) {
   if (domainsLoaded && !force) return;
-  const d = await call("/api/domains");
-  $("#domainsText").value = d.text;
-  $("#domainsText").dataset.sha = d.sha || "";
-  domainsLoaded = true;
-}
-async function loadLeads(force = false) {
-  if (!S || !S.data) return;
-  const q = $("#search").value.trim();
   try {
-    const r = await call(`/api/leads?file=${encodeURIComponent(leadsFile)}&limit=300&q=${encodeURIComponent(q)}`);
-    leadsSha = S.data.sha;
-    renderLeads(r);
-  } catch (e) { $("#leadsMeta").textContent = e.message; }
+    const d = await call("/api/domains");
+    $("#domainsText").value = d.text;
+    $("#domainsText").dataset.sha = d.sha || "";
+    domainsLoaded = true;
+  } catch (e) { toast(e.message, true); }
 }
 
-// ------------------------------------------------------------------ render
+// ------------------------------------------------------------------ render: overview
 function render() {
   renderBanner();
   const a = S.verify.agent;
-  const pill = $("#agentPill");
-  pill.textContent = a.online ? `PC agent online${a.host ? " · " + a.host : ""}` : `PC agent offline${a.last_seen ? " · seen " + when(a.last_seen) : ""}`;
-  pill.className = "pill " + (a.online ? "on" : "off");
-  $("#updated").textContent = "updated " + clock(S.now);
-  renderPipeline(); renderDomains(); renderHarvest(); renderVerify(); renderEvents(); renderCounts();
+  setPill("#agentPill", a.online ? "on" : "off", a.online ? `PC agent online${a.host ? " · " + a.host : ""}` : `PC agent offline${a.last_seen ? " · " + when(a.last_seen) : ""}`);
+  setPill("#ghPill", S.errors.harvest ? "off" : "on", S.errors.harvest ? "GitHub: problem" : "GitHub connected");
+  setPill("#aiPill", S.ai ? "on" : "mid", S.ai ? "Workers AI ready" : "AI not connected");
+  $("#updated").textContent = "Updated " + clock(S.now);
+  const d = S.data;
+  $("#navDomains").textContent = d && d.pending_domains ? String(d.pending_domains) : "";
+  $("#navLeads").textContent = d && d.files["valid.csv"] ? String(d.files["valid.csv"]) : "";
+  renderKpis(); renderPipeline(); renderDomainStats(); renderHarvest(); renderVerify(); renderEvents(); renderCounts();
 }
-
+function setPill(sel, cls, text) { const p = $(sel); p.className = "pill " + cls; p.textContent = text; p.title = text; }
 function renderBanner() {
-  if (!S) return;
   const msgs = [];
   const c = S.config;
   if (!c.data_token) msgs.push("GitHub access to the private data repo is not set up yet (GH_DATA_TOKEN).");
   if (!c.run_token) msgs.push("GitHub access to the harvest repo is not set up yet (GH_RUN_TOKEN).");
   if (!c.agent_token) msgs.push("The PC agent token is not set up yet (AGENT_TOKEN).");
   for (const [k, v] of Object.entries(S.errors || {})) msgs.push(`${k}: ${v}`);
-  const b = $("#banner");
-  b.style.borderColor = ""; b.style.color = "";
-  b.textContent = msgs.join("\n");
-  b.classList.toggle("hidden", !msgs.length);
+  $("#banner").textContent = msgs.join("\n");
+  $("#banner").classList.toggle("hidden", !msgs.length);
 }
-
+function kpi(v, label, color) {
+  const k = el("div", { class: "kpi" }, el("b", { text: num(v) }), el("span", { text: label }));
+  if (color) k.style.setProperty("--c", color);
+  return k;
+}
+function renderKpis() {
+  const d = S.data;
+  if (!d) return fill($("#kpis"));
+  fill($("#kpis"), kpi(d.domains, "domains in list", "#6366f1"), kpi(d.pending_domains, "waiting to harvest", "#fbbf24"),
+    kpi(d.done, "domains harvested", "#818cf8"), kpi(d.files["people.csv"], "people found", "#22d3ee"),
+    kpi(d.files["valid.csv"], "valid emails", "#34d399"), kpi(d.files["catchall.csv"], "catch-all emails", "#f59e0b"));
+}
 function setStep(id, cls, status, detail, pct) {
   const s = $(id);
   s.className = "step " + (cls || "");
   s.querySelector(".step-s").textContent = status;
   s.querySelector(".step-d").textContent = detail || "";
   const bar = s.querySelector(".bar i");
-  if (bar) { bar.parentElement.classList.toggle("hidden", pct == null); bar.style.width = `${Math.round((pct || 0) * 100)}%`; }
+  if (bar) { bar.parentElement.classList.toggle("hidden", pct == null); bar.style.width = `${Math.round(Math.min(1, pct || 0) * 100)}%`; }
 }
-
 function renderPipeline() {
   const d = S.data, L = S.learn, o = opts();
-  const h = S.harvest || {}, act = h.active, v = S.verify, job = v.job, f = S.flow;
+  const h = S.harvest || {}, act = h.active, v = S.verify, job = v.job, f = S.flow, fs = S.finder;
+  // 0 find
+  if (finder.running) setStep("#st-find", "run", "Searching…", finder.etaText || "");
+  else if (fs) {
+    const c = fs.counts || {};
+    setStep("#st-find", fs.added ? "ok" : (c.new ? "warn" : ""), `#${fs.id}: ${fs.added || 0} added · ${c.new || 0} ready`, fs.label);
+  } else setStep("#st-find", "", "No searches yet", "Describe who you sell to");
   // 1 domains
-  if (d) setStep("#st-domains", d.pending_domains ? "ok" : "warn", `${d.domains} domains · ${d.pending_domains} new`,
+  if (d) setStep("#st-domains", d.pending_domains ? "ok" : "warn", `${num(d.domains)} in list · ${num(d.pending_domains)} new`,
     d.pending_domains ? "Ready to harvest" : "Add domains to start");
   else setStep("#st-domains", "bad", "Not reachable", S.errors.data || "");
   // 2 harvest
@@ -214,37 +254,29 @@ function renderPipeline() {
       last, d ? `${d.to_verify_rows} emails waiting${d.to_verify_rows ? `, about ${fmtDur(est)}` : ""}${!v.agent.online ? " · PC agent offline" : ""}` : "", null);
   }
   // 4 leads
-  if (d) setStep("#st-leads", d.files["valid.csv"] ? "ok" : "", `${d.files["valid.csv"]} valid · ${d.files["new-leads.csv"]} new`,
-    `${d.files["catchall.csv"]} catch-all · ${d.people_status.unverified || 0} unverified`);
-
+  if (d) setStep("#st-leads", d.files["valid.csv"] ? "ok" : "", `${num(d.files["valid.csv"])} valid · ${num(d.files["new-leads.csv"])} new`,
+    `${num(d.files["catchall.csv"])} catch-all · ${num(d.people_status.unverified || 0)} unverified`);
   // flow
   const running = f && ["harvesting", "verifying"].includes(f.stage);
   $("#flowCancelBtn").classList.toggle("hidden", !running);
-  $("#flowBtn").disabled = !!running || !!act || !!jobActive || !n;
-  $("#flowBtn").title = !n ? "No new domains to harvest" : "";
-  if (running) {
-    $("#flowState").textContent = `Full flow #${f.id}: ${f.stage === "harvesting" ? "harvesting on GitHub" : "checking emails on this PC"} · ${etaText(f.eta_s)}`;
-  } else if (f) {
-    $("#flowState").textContent = `Last full flow #${f.id}: ${f.stage}${f.message ? " · " + f.message : ""} · ${when(f.finished || f.updated)}`;
-  } else $("#flowState").textContent = "";
+  $("#flowBtn").disabled = busy || !!running || !!act || !!jobActive || !n;
+  $("#flowBtn").title = !n ? "No new domains to harvest. Find companies or add domains first." : "";
+  if (running) $("#flowState").textContent = `Full flow #${f.id}: ${f.stage === "harvesting" ? "harvesting on GitHub" : "checking emails on this PC"} · ${etaText(f.eta_s)}`;
+  else if (f) $("#flowState").textContent = `Last full flow #${f.id}: ${f.stage}${f.message ? " · " + f.message : ""} · ${when(f.finished || f.updated)}`;
+  else $("#flowState").textContent = "Harvest websites on GitHub, then check emails on this PC.";
   const vEst = Math.min(30 + ((d ? d.to_verify_domains : 0) + n * 0.7) * L.verify_spd, o.budget_minutes * 60 + 60);
-  $("#flowEst").textContent = running ? "" : plan ? `Estimated total: about ${fmtDur(plan.total_s + vEst)} (harvest ${fmtDur(plan.total_s)} + email check ${fmtDur(vEst)})` : "";
+  $("#flowEst").textContent = running ? "" : plan ? `Next full run: ${n} domains · about ${fmtDur(plan.total_s + vEst)} in total (harvest ${fmtDur(plan.total_s)} + email check ${fmtDur(vEst)})` : "";
 }
-
-function stat(v, label) { return el("div", { class: "stat" }, el("b", { text: v ?? "—" }), el("span", { text: label })); }
-
-function renderDomains() {
+function renderDomainStats() {
   const d = S.data;
   if (!d) return fill($("#domainStats"));
-  fill($("#domainStats"), stat(d.domains, "in list"), stat(d.domains - d.pending_domains, "already harvested"), stat(d.pending_domains, "new"),
-    d.invalid_lines ? stat(d.invalid_lines, "lines ignored") : null);
+  fill($("#domainStats"), kpi(d.domains, "in list", "#6366f1"), kpi(d.domains - d.pending_domains, "already harvested", "#818cf8"),
+    kpi(d.pending_domains, "new", "#34d399"), d.invalid_lines ? kpi(d.invalid_lines, "lines ignored", "#f87171") : null);
 }
-
 function chipFor(j) {
   const cls = j.status !== "completed" ? (j.status === "in_progress" ? "run" : "") : j.conclusion === "success" ? "ok" : j.conclusion === "skipped" ? "" : "bad";
   return el("span", { class: "chip " + cls, text: `${j.name}: ${j.status === "completed" ? j.conclusion : j.status.replace("_", " ")}` });
 }
-
 function renderHarvest() {
   const h = S.harvest || {}, a = h.active;
   $("#harvestCancelBtn").classList.toggle("hidden", !a);
@@ -260,15 +292,14 @@ function renderHarvest() {
     const plan = n ? harvestPlan(n, opts().batch_size, S.learn) : null;
     fill($("#harvestNow"), el("div", { class: "muted", text: plan
       ? `Ready: ${n} new domain(s) in ${plan.batches} batch(es), about ${fmtDur(plan.total_s)}.`
-      : "Nothing new to harvest. Add domains on the left." }));
+      : "Nothing new to harvest. Find companies or add domains first." }));
   }
   fill($("#runs"), ...(h.runs || []).map((r) => el("li", {},
-    el("a", { href: r.url, target: "_blank", rel: "noopener", text: `#${r.number}` }),
-    el("span", { class: r.conclusion === "success" ? "s-valid" : r.status !== "completed" ? "" : "s-invalid", text: r.status === "completed" ? r.conclusion : r.status }),
-    el("span", { class: "muted", text: `${when(r.created)} · ${fmtDur((r.status === "completed" ? r.updated : S.now) - r.started)}` }))));
+    el("a", { href: r.url, target: "_blank", rel: "noopener", text: `Run #${r.number}` }),
+    el("span", { class: "chip " + (r.conclusion === "success" ? "ok" : r.status !== "completed" ? "run" : "bad"), text: r.status === "completed" ? r.conclusion : r.status.replace("_", " ") }),
+    el("span", { class: "muted small", text: `${when(r.created)} · ${fmtDur((r.status === "completed" ? r.updated : S.now) - r.started)}` }))));
   if (!(h.runs || []).length) fill($("#runs"), el("li", { class: "muted", text: "No runs yet." }));
 }
-
 function renderVerify() {
   const v = S.verify, job = v.job;
   const active = job && ["queued", "running"].includes(job.status);
@@ -276,11 +307,14 @@ function renderVerify() {
   $("#verifyBtn").disabled = !!active || !!(S.harvest && S.harvest.active);
   $("#selftestBtn").disabled = !!active;
   const parts = [];
-  if (!v.agent.online) parts.push(el("div", { class: "banner", text: "The PC agent is offline. On the PC, double-click start-agent.cmd in the leadforge folder and leave its window open." }));
+  if (!v.agent.online) parts.push(el("div", { class: "banner", text: "The PC agent is offline. On the PC, double-click start-agent.cmd in the leadforge folder and leave it running." }));
   if (job) {
     const p = job.progress || {};
     parts.push(el("div", { class: "big-line", text: `${job.kind === "verify" ? "Email check" : "Port 25 test"} #${job.id}: ${job.status}${job.cancel && active ? " (cancelling)" : ""}` }));
-    if (active) parts.push(el("div", { class: "muted", text: `${p.phase || ""}${p.total != null ? ` · ${p.done}/${p.total} domains (${p.rows ?? "?"} emails)` : ""} · ${etaText(v.eta_s)}` }));
+    if (active) {
+      parts.push(el("div", { class: "muted", text: `${p.phase || ""}${p.total != null ? ` · ${p.done}/${p.total} domains (${p.rows ?? "?"} emails)` : ""} · ${etaText(v.eta_s)}` }));
+      if (p.total) { const b = el("div", { class: "bar" }, el("i")); b.firstChild.style.width = `${Math.round((p.done / p.total) * 100)}%`; parts.push(b); }
+    }
     if (job.summary) parts.push(el("div", { class: "muted", text: job.summary }));
   } else parts.push(el("div", { class: "muted", text: "No email checks yet." }));
   fill($("#verifyNow"), ...parts);
@@ -289,36 +323,316 @@ function renderVerify() {
   log.textContent = job && job.log ? job.log : "(no output yet)";
   if (atBottom) log.scrollTop = log.scrollHeight;
 }
-
 function renderEvents() {
   fill($("#events"), ...(S.events || []).map((e) => el("li", {}, el("span", { text: e.text }), el("span", { class: "muted small", text: when(e.ts) }))));
   if (!(S.events || []).length) fill($("#events"), el("li", { class: "muted", text: "Nothing yet." }));
+  const cm = (S.data && S.data.commits) || [];
+  fill($("#commits"), ...cm.map((c) => el("li", {}, el("span", { text: c.msg }), el("span", { class: "muted small", text: `${c.sha} · ${when(c.ts)}` }))));
+  if (!cm.length) fill($("#commits"), el("li", { class: "muted", text: "Nothing yet." }));
 }
 
+// ------------------------------------------------------------------ leads
 function renderCounts() {
   const d = S.data;
   fill($("#tabs"), ...FILES.map(([f, label]) => {
-    const b = el("button", { class: f === leadsFile ? "active" : "", text: `${label}${d ? " (" + d.files[f] + ")" : ""}` });
+    const b = el("button", { class: f === leadsFile ? "active" : "", text: `${label}${d ? " · " + num(d.files[f]) : ""}` });
     b.addEventListener("click", () => { leadsFile = f; renderCounts(); loadLeads(true); });
     return b;
   }));
   if (!d) return fill($("#leadCounts"));
   const st = d.people_status;
-  fill($("#leadCounts"), stat(d.files["valid.csv"], "valid emails"), stat(d.files["catchall.csv"], "catch-all"),
-    stat(st.unverified || 0, "unverified"), stat(d.tried_inconclusive, "tried, inconclusive"), stat(st.role || 0, "role addresses"),
-    stat(st.name_only || 0, "names, no email"), stat(d.files["review.csv"], "for review"));
+  fill($("#leadCounts"), kpi(d.files["valid.csv"], "valid emails", "#34d399"), kpi(d.files["catchall.csv"], "catch-all", "#f59e0b"),
+    kpi(st.unverified || 0, "unverified", "#818cf8"), kpi(d.tried_inconclusive, "tried, inconclusive", "#64748b"),
+    kpi(st.role || 0, "role addresses", "#22d3ee"), kpi(st.name_only || 0, "names, no email", "#a78bfa"), kpi(d.files["review.csv"], "for review", "#f87171"));
 }
-
+async function loadLeads(force = false) {
+  if (!S || !S.data) return;
+  if (!force && leadsSha === S.data.sha) return;
+  const q = $("#search").value.trim();
+  try {
+    const r = await call(`/api/leads?file=${encodeURIComponent(leadsFile)}&limit=300&q=${encodeURIComponent(q)}&seg=${encodeURIComponent($("#segSel").value)}&dm=${$("#dmOnly").checked ? 1 : 0}`);
+    leadsSha = S.data.sha;
+    renderLeads(r);
+  } catch (e) { $("#leadsMeta").textContent = e.message; }
+}
 function renderLeads(r) {
   const idx = SHOW_COLS.map((c) => r.header.indexOf(c)).filter((i) => i >= 0);
   const cols = idx.length ? idx : r.header.map((_, i) => i);
-  const thead = el("thead", {}, el("tr", {}, ...cols.map((i) => el("th", { text: r.header[i] }))));
-  const si = r.header.indexOf("status");
-  const tbody = el("tbody", {}, ...r.rows.map((row) => el("tr", {}, ...cols.map((i) =>
-    el("td", { class: i === si ? "s-" + row[i] : "", title: row[i] || "", text: row[i] || "" })))));
+  const si = r.header.indexOf("status"), di = r.header.indexOf("domain"), ti = r.header.indexOf("title");
+  const thead = el("thead", {}, el("tr", {}, ...cols.map((i) => el("th", { text: r.header[i] })), el("th", { text: "segment" })));
+  const tbody = el("tbody", {}, ...r.rows.map((row, n) => {
+    const seg = di >= 0 ? r.segments[(row[di] || "").toLowerCase()] : null;
+    return el("tr", {}, ...cols.map((i) => {
+      const td = el("td", { class: i === si ? "s-" + row[i] : "", title: row[i] || "" });
+      if (i === ti && r.dm[n]) td.append(el("span", { class: "star", title: "Decision maker", text: "★" }));
+      td.append(row[i] || "");
+      return td;
+    }), el("td", { class: "segtag", text: seg ? `${seg.industry} · ${seg.region}` : "" }));
+  }));
   fill($("#leadsTable"), thead, tbody);
-  $("#leadsMeta").textContent = r.total ? `Showing ${r.rows.length} of ${r.matched}${r.matched !== r.total ? ` matches (${r.total} rows)` : " rows"}. Download for the full file.` : "No rows in this file yet.";
+  $("#leadsMeta").textContent = r.total ? `Showing ${r.rows.length} of ${r.matched}${r.matched !== r.total ? ` matches (${r.total} rows)` : " rows"}. ★ = decision maker. Download for the full file.` : "No rows in this file yet.";
 }
 
-function start() { $("#login").classList.add("hidden"); load(); }
+// ------------------------------------------------------------------ finder
+const finder = { running: false, steps: [], search: null, cands: [], sel: new Set(), filter: "new", etaText: "" };
+const FSTEPS = [
+  { k: "plan", label: "Understand the brief", est: 8 },
+  { k: "map", label: "OpenStreetMap places", est: 40 },
+  { k: "wikidata", label: "Wikidata organisations", est: 10 },
+  { k: "ai", label: "AI suggestions", est: 15 },
+  { k: "check", label: "Remove duplicates, check mail servers", est: 10 },
+  { k: "score", label: "Rank by fit (AI)", est: 15 },
+];
+let finderLoaded = false;
+async function loadFinder() {
+  try {
+    const r = await call("/api/finder");
+    if (!finderLoaded) {
+      if (r.profile.seller && !$("#fSeller").value) $("#fSeller").value = r.profile.seller;
+      if (r.profile.offering && !$("#fOffering").value) $("#fOffering").value = r.profile.offering;
+      if (!r.ai) { $("#sAi").checked = false; $("#sAi").disabled = true; $("#oScore").checked = false; $("#oScore").disabled = true; }
+      finderLoaded = true;
+    }
+    renderSearches(r.searches);
+    fillSegments(r.searches);
+    if (!finder.search && !finder.running && r.searches[0]) openSearch(r.searches[0].id, false);
+  } catch (e) { toast(e.message, true); }
+}
+function fillSegments(searches) {
+  const sel = $("#segSel"), cur = sel.value;
+  fill(sel, el("option", { value: "", text: "All segments" }), ...searches.filter((s) => s.added).map((s) => el("option", { value: String(s.id), text: `#${s.id} ${s.label}` })));
+  sel.value = cur;
+}
+function renderSearches(list) {
+  fill($("#searches"), ...list.map((s) => {
+    const c = s.counts || {};
+    const open = el("button", { class: "btn ghost sm", text: "Open" });
+    open.addEventListener("click", () => openSearch(s.id, true));
+    return el("li", {}, el("span", {}, el("b", { text: `#${s.id} ` }), s.label, el("div", { class: "muted small", text: `${when(s.created)} · ${c.new || 0} new · ${s.added || 0} added · ${(c.in_list || 0) + (c.harvested || 0)} already had` })), open);
+  }));
+  if (!list.length) fill($("#searches"), el("li", { class: "muted", text: "No searches yet." }));
+}
+function stepState(k, st, msg) {
+  const s = finder.steps.find((x) => x.k === k);
+  if (!s) return;
+  if (st === "run" && s.st !== "run") s.t0 = Date.now();
+  if (["ok", "bad", "skip"].includes(st)) s.t1 = Date.now();
+  s.st = st; if (msg != null) s.msg = msg;
+  renderFinderSteps();
+}
+function renderFinderSteps() {
+  const done = finder.steps.filter((s) => ["ok", "bad", "skip"].includes(s.st));
+  let left = 0;
+  for (const s of finder.steps) {
+    if (["ok", "bad", "skip"].includes(s.st)) continue;
+    const est = s.est();
+    left += s.st === "run" ? Math.max(2, est - (Date.now() - s.t0) / 1000) : est;
+  }
+  const total = finder.steps.reduce((a, s) => a + (s.t1 && s.t0 ? (s.t1 - s.t0) / 1000 : 0), 0) + left;
+  const pct = finder.steps.length ? (finder.running ? Math.min(0.97, (total - left) / Math.max(1, total)) : done.length === finder.steps.length ? 1 : 0) : 0;
+  $("#findBar").style.width = `${Math.round(pct * 100)}%`;
+  finder.etaText = finder.running ? `about ${fmtDur(left)} left` : "";
+  $("#findEta").textContent = finder.running ? finder.etaText : finder.steps.length ? "Finished" : "";
+  fill($("#findSteps"), ...finder.steps.map((s) => el("li", { class: s.st || "" },
+    el("span", { class: "dot", text: s.st === "ok" ? "✓" : s.st === "bad" ? "!" : s.st === "skip" ? "–" : "" }),
+    el("div", {}, el("b", { text: s.label }), el("div", { class: "m", text: s.msg || (s.st ? "" : "Waiting") })),
+    el("span", { class: "muted small", text: s.t1 && s.t0 ? fmtDur((s.t1 - s.t0) / 1000) : s.st === "run" ? `~${fmtDur(s.est())}` : "" }))));
+  if (S) renderPipeline();
+}
+function renderPlan(s) {
+  const p = s.plan || {};
+  const box = $("#planBox");
+  box.classList.remove("hidden");
+  fill(box,
+    el("div", {}, el("div", { class: "lbl", text: "Target" }), `${p.industry_label || s.params.industry} · ${s.region.display || s.region.name || s.params.region}`),
+    p.pitch ? el("div", {}, el("div", { class: "lbl", text: "Why they buy" }), p.pitch) : null,
+    el("div", {}, el("div", { class: "lbl", text: "Decision makers to look for" }), el("div", { class: "chips" }, ...(p.target_titles || []).map((t) => el("span", { class: "chip ai", text: t })))),
+    el("div", { class: "muted small", text: `Map categories: ${(p.osm_tags || []).map((t) => t.join("=")).join(", ") || "none"} · Wikidata: ${(p.wikidata_terms || []).join(", ") || "none"}${p.ai_error ? " · AI note: " + p.ai_error : ""}` }));
+}
+
+$("#findForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (finder.running) return;
+  const body = {
+    seller: $("#fSeller").value, offering: $("#fOffering").value, industry: $("#fIndustry").value, region: $("#fRegion").value, count: +$("#fCount").value,
+    sources: { map: $("#sMap").checked, wikidata: $("#sWiki").checked, ai: $("#sAi").checked },
+    skip_chains: $("#oChains").checked, skip_gov: $("#oGov").checked, score: $("#oScore").checked,
+  };
+  if (!body.sources.map && !body.sources.wikidata && !body.sources.ai) return toast("Pick at least one source.", true);
+  runFinder(body);
+});
+
+async function runFinder(body) {
+  finder.running = true; finder.search = null; finder.cands = []; finder.sel = new Set();
+  $("#findBtn").disabled = true;
+  $("#resultsCard").classList.add("hidden");
+  $("#planBox").classList.add("hidden");
+  let checkTotal = 0, checkLeft = null, scoreLeft = null;
+  finder.steps = FSTEPS.map((s) => ({ ...s, st: "", msg: "", est: () => s.est }));
+  const chk = finder.steps.find((s) => s.k === "check"), sc = finder.steps.find((s) => s.k === "score");
+  chk.est = () => (checkLeft == null ? 12 : Math.ceil(checkLeft / 40) * 3 + 1);
+  sc.est = () => (scoreLeft == null ? 10 : Math.ceil(scoreLeft / 40) * 2);
+  renderFinderSteps();
+  const tick = setInterval(renderFinderSteps, 1000);
+  try {
+    stepState("plan", "run", "Reading your brief and finding the region");
+    const pl = await call("/api/finder/plan", { method: "POST", body });
+    const s = pl.search;
+    finder.search = s;
+    renderPlan(s);
+    stepState("plan", "ok", `${s.plan.industry_label} in ${pl.region.display}`);
+    for (const k of ["map", "wikidata", "ai"]) {
+      if (!s.params.sources[k]) { stepState(k, "skip", k === "ai" && body.sources.ai ? "AI unavailable right now" : "Not selected"); continue; }
+      // Public map and Wikidata servers are often busy for a moment, so each source gets up to 3 tries.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        stepState(k, "run", attempt === 1 ? "Searching…" : `Searching again (try ${attempt} of 3)…`);
+        try {
+          const r = await call("/api/finder/source", { method: "POST", body: { id: s.id, source: k } });
+          stepState(k, "ok", r.message);
+          break;
+        } catch (e) {
+          if (attempt === 3 || /allowance|not connected/i.test(e.message)) { stepState(k, "bad", e.message); break; }
+          const wait = attempt * 10;
+          stepState(k, "run", `Server busy, trying again in ${wait} s`);
+          await new Promise((res) => setTimeout(res, wait * 1000));
+        }
+      }
+    }
+    stepState("check", "run", "Comparing with your lists…");
+    for (let i = 0; i < 100; i++) {
+      const r = await call("/api/finder/check", { method: "POST", body: { id: s.id } });
+      checkLeft = r.remaining;
+      const c = r.counts; checkTotal = Object.values(c).reduce((a, b) => a + b, 0);
+      stepState("check", "run", `Checked ${checkTotal - r.remaining} of ${checkTotal} · ${c.new || 0} new, ${(c.in_list || 0) + (c.harvested || 0)} already had, ${c.no_mail || 0} no mail server`);
+      if (!r.remaining) { stepState("check", "ok"); break; }
+    }
+    if (s.params.score && S && S.ai) {
+      stepState("score", "run", "Scoring…");
+      let scored = 0;
+      for (let i = 0; i < 15; i++) {
+        const r = await call("/api/finder/score", { method: "POST", body: { id: s.id } });
+        if (r.error) { stepState("score", "bad", r.error); break; }
+        scored += r.scored; scoreLeft = r.remaining;
+        stepState("score", "run", `Scored ${scored}${r.remaining ? `, ${r.remaining} to go` : ""}`);
+        if (!r.remaining) { stepState("score", "ok", `Scored ${scored} companies`); break; }
+      }
+      if (finder.steps.find((x) => x.k === "score").st === "run") stepState("score", "ok", `Scored the top ${scored}; the rest are unscored`);
+    } else stepState("score", "skip", "Not selected");
+    const fin = await call("/api/finder/finish", { method: "POST", body: { id: s.id } });
+    toast(`Found ${fin.counts.new || 0} new companies. Pick the ones to add.`);
+    await openSearch(s.id, false);
+    loadFinder(); load();
+  } catch (e) {
+    const run = finder.steps.find((x) => x.st === "run");
+    if (run) stepState(run.k, "bad", e.message);
+    toast(e.message, true);
+  } finally {
+    clearInterval(tick);
+    finder.running = false;
+    $("#findBtn").disabled = false;
+    renderFinderSteps();
+  }
+}
+
+async function openSearch(id, scroll) {
+  try {
+    const r = await call(`/api/finder/search?id=${id}`);
+    finder.search = r.search; finder.cands = r.candidates;
+    // Pre-select the best matches, up to the number asked for (the list is already sorted by fit).
+    finder.sel = new Set(r.candidates.filter((c) => c.status === "new").slice(0, (r.search.params && r.search.params.count) || 100).map((c) => c.domain));
+    finder.filter = r.candidates.some((c) => c.status === "new") ? "new" : "all";
+    if (!finder.running && !finder.steps.length) renderPlan(r.search);
+    renderResults();
+    if (scroll) $("#resultsCard").scrollIntoView({ behavior: "smooth" });
+  } catch (e) { toast(e.message, true); }
+}
+const FILTERS = [["new", "New"], ["have", "Already have"], ["added", "Added"], ["no_mail", "No mail server"], ["skipped", "Skipped"], ["all", "All"]];
+const inFilter = (c, f) => f === "all" || (f === "have" ? ["in_list", "harvested"].includes(c.status) : c.status === f);
+const STATUS_TXT = { new: "New", added: "Added", in_list: "In your list", harvested: "Already harvested", no_mail: "No mail server", skipped: "Skipped", pending: "Not checked" };
+function fitEl(f) {
+  if (!f) return el("span", { class: "muted", text: "—" });
+  return el("span", { class: "fit", title: `${f} of 5` }, "★".repeat(f), el("span", { class: "off", text: "★".repeat(5 - f) }));
+}
+function renderResults() {
+  const s = finder.search, all = finder.cands;
+  $("#resultsCard").classList.remove("hidden");
+  $("#resTitle").textContent = `#${s.id} · ${s.label}`;
+  const c = s.counts || {};
+  $("#resSub").textContent = `${all.length} companies found · ${c.new || 0} new · ${(c.in_list || 0) + (c.harvested || 0)} already in your lists (duplicates removed) · ${s.added || 0} added · best ${(s.params && s.params.count) || 100} pre-selected`;
+  fill($("#resTabs"), ...FILTERS.map(([k, label]) => {
+    const n = all.filter((x) => inFilter(x, k)).length;
+    const b = el("button", { class: finder.filter === k ? "active" : "", text: `${label} · ${n}` });
+    b.addEventListener("click", () => { finder.filter = k; renderResults(); });
+    return b;
+  }));
+  const q = $("#resSearch").value.trim().toLowerCase();
+  const rows = all.filter((x) => inFilter(x, finder.filter) && (!q || `${x.domain} ${x.name || ""} ${x.category || ""} ${x.city || ""}`.toLowerCase().includes(q)));
+  const shown = rows.slice(0, 1000);
+  const selectable = (x) => x.status === "new";
+  const allBox = el("input", { type: "checkbox", title: "Select all shown" });
+  allBox.checked = shown.some(selectable) && shown.filter(selectable).every((x) => finder.sel.has(x.domain));
+  allBox.addEventListener("change", () => { for (const x of shown.filter(selectable)) allBox.checked ? finder.sel.add(x.domain) : finder.sel.delete(x.domain); renderResults(); });
+  const thead = el("thead", {}, el("tr", {}, el("th", {}, allBox), ...["Company", "Domain", "Fit", "Why", "Type", "Where", "Found by", "Mail", "Status"].map((h) => el("th", { text: h }))));
+  const tbody = el("tbody", {}, ...shown.map((x) => {
+    const box = el("input", { type: "checkbox", disabled: !selectable(x) });
+    box.checked = finder.sel.has(x.domain);
+    box.addEventListener("change", () => { box.checked ? finder.sel.add(x.domain) : finder.sel.delete(x.domain); tr.classList.toggle("sel", box.checked); updateSel(); });
+    const tr = el("tr", { class: box.checked ? "sel" : "" },
+      el("td", {}, box),
+      el("td", { title: x.name || "", text: x.name || "" }),
+      el("td", {}, el("a", { href: `https://${x.domain}`, target: "_blank", rel: "noopener noreferrer", text: x.domain })),
+      el("td", {}, fitEl(x.fit)),
+      el("td", { class: "muted", title: x.fit_reason || "", text: x.fit_reason || "" }),
+      el("td", { text: x.category || "" }),
+      el("td", { text: [x.city, x.locations > 1 ? `${x.locations} locations` : "", x.employees ? `${num(x.employees)} staff` : ""].filter(Boolean).join(" · ") }),
+      el("td", {}, ...(x.sources || "").split(",").filter(Boolean).map((src) => el("span", { class: "chip" + (src === "ai" ? " ai" : ""), text: src === "map" ? "Map" : src === "wikidata" ? "Wikidata" : "AI" }))),
+      el("td", { class: "muted", text: x.mail || "" }),
+      el("td", {}, el("span", { class: "st " + x.status, title: x.reason || "", text: STATUS_TXT[x.status] || x.status })));
+    return tr;
+  }));
+  fill($("#resTable"), thead, tbody);
+  $("#resMeta").textContent = rows.length > shown.length ? `Showing the first ${shown.length} of ${rows.length}. Use the filter box to narrow down.` : `${rows.length} shown. Hover a status to see why.`;
+  updateSel();
+}
+function updateSel() {
+  const n = finder.sel.size;
+  $("#selCount").textContent = n ? `${n} selected` : "Nothing selected";
+  $("#addBtn").disabled = !n || busy;
+  $("#addRunBtn").disabled = !n || busy;
+}
+$("#resSearch").addEventListener("input", () => { clearTimeout($("#resSearch").t); $("#resSearch").t = setTimeout(renderResults, 200); });
+$("#selNew").addEventListener("click", () => { finder.sel = new Set(finder.cands.filter((c) => c.status === "new").map((c) => c.domain)); renderResults(); });
+$("#selFit").addEventListener("click", () => { finder.sel = new Set(finder.cands.filter((c) => c.status === "new" && c.fit >= 4).map((c) => c.domain)); renderResults(); });
+$("#selNone").addEventListener("click", () => { finder.sel = new Set(); renderResults(); });
+async function addSelected(thenRun) {
+  if (busy || !finder.search) return;
+  const domains = [...finder.sel];
+  if (thenRun && !confirm(`Add ${domains.length} companies and start the full flow now?`)) return;
+  busy = true; updateSel();
+  try {
+    const r = await call("/api/finder/add", { method: "POST", body: { id: finder.search.id, domains } });
+    toast(r.added ? `Added ${r.added} new domain(s) to your list${r.skipped ? `; ${r.skipped} were already there` : ""}.` : r.message);
+    domainsLoaded = false;
+    await openSearch(finder.search.id, false);
+    if (thenRun && r.added) {
+      await call("/api/refresh", { method: "POST" });
+      await call("/api/flow", { method: "POST", body: opts() });
+      toast("Full flow started. Follow it on the Overview page.");
+      location.hash = "#overview";
+    }
+  } catch (e) { toast(e.message, true); }
+  finally { busy = false; updateSel(); load(); loadFinder(); }
+}
+$("#addBtn").addEventListener("click", () => addSelected(false));
+$("#addRunBtn").addEventListener("click", () => addSelected(true));
+
+// ------------------------------------------------------------------ start
+function start() {
+  $("#login").classList.add("hidden");
+  $("#app").classList.remove("hidden");
+  setView();
+  load();
+  if (location.hash !== "#find") call("/api/finder").then((r) => fillSegments(r.searches)).catch(() => {});
+}
+hydrateIcons();
 fetch("/api/status", { credentials: "same-origin" }).then((r) => (r.status === 401 ? showLogin() : start())).catch(showLogin);

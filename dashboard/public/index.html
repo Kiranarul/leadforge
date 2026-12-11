@@ -4,118 +4,209 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="dark">
 <title>LeadForge</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236366f1'/%3E%3Cpath d='M9 8v16h14' stroke='white' stroke-width='3.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='21' cy='11' r='3' fill='%2322d3ee'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
 <div id="login" class="login hidden">
-  <form id="loginForm" class="card login-card">
+  <form id="loginForm" class="login-card">
+    <div class="logo big"><span>L</span></div>
     <h1>LeadForge</h1>
-    <p class="muted">Sign in to control the lead pipeline.</p>
+    <p class="muted">Sign in to your lead pipeline.</p>
     <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
-    <button type="submit" class="primary">Sign in</button>
+    <button type="submit" class="btn primary block">Sign in</button>
     <p id="loginErr" class="err"></p>
   </form>
 </div>
 
 <div id="app" class="hidden">
-  <header>
-    <div class="brand">LeadForge <span class="muted">control room</span></div>
-    <div class="hdr-right">
-      <span id="agentPill" class="pill">PC agent: …</span>
-      <span id="updated" class="muted small"></span>
-      <button id="refreshBtn" class="ghost">Refresh</button>
-      <button id="logoutBtn" class="ghost">Sign out</button>
+  <aside class="side">
+    <div class="brand"><div class="logo"><span>L</span></div><div><b>LeadForge</b><small>control room</small></div></div>
+    <nav id="nav">
+      <a href="#overview" data-view="overview"><i data-icon="home"></i>Overview</a>
+      <a href="#find" data-view="find"><i data-icon="search"></i>Find companies</a>
+      <a href="#domains" data-view="domains"><i data-icon="globe"></i>Domains <em id="navDomains"></em></a>
+      <a href="#leads" data-view="leads"><i data-icon="users"></i>Leads <em id="navLeads"></em></a>
+      <a href="#activity" data-view="activity"><i data-icon="pulse"></i>Activity</a>
+    </nav>
+    <div class="side-foot">
+      <div id="agentPill" class="pill">PC agent…</div>
+      <div id="ghPill" class="pill">GitHub…</div>
+      <div id="aiPill" class="pill">AI…</div>
     </div>
-  </header>
+  </aside>
 
-  <div id="banner" class="banner hidden"></div>
-
-  <section class="card">
-    <div class="row between">
-      <h2>Pipeline</h2>
-      <div id="flowState" class="muted"></div>
-    </div>
-    <div class="pipeline">
-      <div class="step" id="st-domains"><div class="step-n">1</div><div class="step-t">Domains</div><div class="step-s"></div><div class="step-d muted small"></div></div>
-      <div class="arrow">→</div>
-      <div class="step" id="st-harvest"><div class="step-n">2</div><div class="step-t">Harvest <span class="muted small">GitHub</span></div><div class="step-s"></div><div class="bar"><i></i></div><div class="step-d muted small"></div></div>
-      <div class="arrow">→</div>
-      <div class="step" id="st-verify"><div class="step-n">3</div><div class="step-t">Email check <span class="muted small">this PC</span></div><div class="step-s"></div><div class="bar"><i></i></div><div class="step-d muted small"></div></div>
-      <div class="arrow">→</div>
-      <div class="step" id="st-leads"><div class="step-n">4</div><div class="step-t">Leads ready</div><div class="step-s"></div><div class="step-d muted small"></div></div>
-    </div>
-    <div class="controls">
-      <label>Max domains <input id="maxDomains" type="number" min="1" max="5000" value="300"></label>
-      <label>Batch size <input id="batchSize" type="number" min="5" max="200" value="40"></label>
-      <label>Check time limit (min) <input id="budget" type="number" min="5" max="600" value="60"></label>
-      <label class="chk"><input id="retry" type="checkbox"> Re-try inconclusive emails</label>
-    </div>
-    <div class="row gap">
-      <button id="flowBtn" class="primary big">Run full flow</button>
-      <button id="flowCancelBtn" class="danger hidden">Cancel flow</button>
-      <span id="flowEst" class="muted"></span>
-    </div>
-  </section>
-
-  <div class="grid">
-    <section class="card">
-      <h2>1 · Domains</h2>
-      <div id="domainStats" class="stats"></div>
-      <textarea id="domainsText" spellcheck="false" placeholder="One company website per line, e.g.&#10;acme.com&#10;example.org"></textarea>
-      <div class="row gap">
-        <button id="saveDomainsBtn">Save domains</button>
-        <span id="domainsMsg" class="muted small"></span>
+  <main>
+    <header class="top">
+      <div>
+        <h1 id="viewTitle">Overview</h1>
+        <div id="viewSub" class="muted small"></div>
       </div>
-      <p class="muted small">Lines starting with # are notes. Domains already harvested are skipped automatically.</p>
+      <div class="top-right">
+        <span id="updated" class="muted small"></span>
+        <button id="refreshBtn" class="btn ghost sm" title="Refresh now"><i data-icon="refresh"></i>Refresh</button>
+        <button id="logoutBtn" class="btn ghost sm"><i data-icon="logout"></i>Sign out</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <!-- ============================== OVERVIEW -->
+    <section id="view-overview" class="view">
+      <div id="kpis" class="kpis"></div>
+
+      <div class="card">
+        <div class="card-h">
+          <div><h2>Pipeline</h2><div id="flowState" class="muted small"></div></div>
+          <div class="row gap">
+            <button id="flowCancelBtn" class="btn danger hidden">Cancel flow</button>
+            <button id="flowBtn" class="btn primary"><i data-icon="play"></i>Run full flow</button>
+          </div>
+        </div>
+        <div class="pipeline">
+          <div class="step" id="st-find"><div class="step-ic"><i data-icon="search"></i></div><div class="step-b"><div class="step-t">Find companies</div><div class="step-s"></div><div class="step-d"></div></div></div>
+          <div class="step" id="st-domains"><div class="step-ic"><i data-icon="globe"></i></div><div class="step-b"><div class="step-t">Domains</div><div class="step-s"></div><div class="step-d"></div></div></div>
+          <div class="step" id="st-harvest"><div class="step-ic"><i data-icon="cloud"></i></div><div class="step-b"><div class="step-t">Harvest <span class="tag">GitHub</span></div><div class="step-s"></div><div class="bar"><i></i></div><div class="step-d"></div></div></div>
+          <div class="step" id="st-verify"><div class="step-ic"><i data-icon="mail"></i></div><div class="step-b"><div class="step-t">Email check <span class="tag">this PC</span></div><div class="step-s"></div><div class="bar"><i></i></div><div class="step-d"></div></div></div>
+          <div class="step" id="st-leads"><div class="step-ic"><i data-icon="users"></i></div><div class="step-b"><div class="step-t">Leads</div><div class="step-s"></div><div class="step-d"></div></div></div>
+        </div>
+        <div id="flowEst" class="est"></div>
+        <details class="settings">
+          <summary><i data-icon="sliders"></i>Run settings</summary>
+          <div class="controls">
+            <label>Max domains per run <input id="maxDomains" type="number" min="1" max="5000" value="300"></label>
+            <label>Batch size <input id="batchSize" type="number" min="5" max="200" value="40"></label>
+            <label>Email check time limit (min) <input id="budget" type="number" min="5" max="600" value="60"></label>
+            <label class="chk"><input id="retry" type="checkbox"> Re-try inconclusive emails</label>
+          </div>
+        </details>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <div class="card-h"><h2><i data-icon="cloud"></i>Harvest <span class="tag">GitHub Actions</span></h2>
+            <div class="row gap"><button id="harvestCancelBtn" class="btn danger sm hidden">Cancel run</button><button id="harvestBtn" class="btn sm">Harvest only</button></div></div>
+          <div id="harvestNow"></div>
+          <h3>Recent runs</h3>
+          <ul id="runs" class="list"></ul>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2><i data-icon="mail"></i>Email check <span class="tag">this PC</span></h2>
+            <div class="row gap"><button id="verifyCancelBtn" class="btn danger sm hidden">Cancel</button><button id="selftestBtn" class="btn ghost sm">Test port 25</button><button id="verifyBtn" class="btn sm">Check emails only</button></div></div>
+          <div id="verifyNow"></div>
+          <details><summary>Live log</summary><pre id="log"></pre></details>
+        </div>
+      </div>
     </section>
 
-    <section class="card">
-      <h2>2 · Harvest <span class="muted small">GitHub Actions</span></h2>
-      <div id="harvestNow"></div>
-      <div class="row gap">
-        <button id="harvestBtn">Start harvest only</button>
-        <button id="harvestCancelBtn" class="danger hidden">Cancel run</button>
+    <!-- ============================== FIND -->
+    <section id="view-find" class="view hidden">
+      <div class="find-grid">
+        <form id="findForm" class="card" autocomplete="off">
+          <h2><i data-icon="target"></i>Who are you selling to?</h2>
+          <div class="form">
+            <label>Your company <input id="fSeller" maxlength="80" placeholder="e.g. Infinitesol"></label>
+            <label>What you sell <input id="fOffering" maxlength="120" required placeholder="e.g. VAPT (vulnerability assessment & penetration testing)"></label>
+            <label>Target industry <input id="fIndustry" maxlength="80" required list="industries" placeholder="e.g. Healthcare"></label>
+            <label>Region <input id="fRegion" maxlength="100" required placeholder="e.g. New York City, USA"></label>
+            <label>How many companies
+              <select id="fCount"><option>50</option><option selected>100</option><option>200</option><option>300</option><option>500</option></select>
+            </label>
+          </div>
+          <datalist id="industries">
+            <option>Healthcare</option><option>Hospitals</option><option>Dental clinics</option><option>Financial services</option><option>Banks</option>
+            <option>Insurance</option><option>Legal</option><option>Education</option><option>Universities</option><option>Technology / SaaS</option>
+            <option>Manufacturing</option><option>Retail</option><option>Hospitality</option><option>Real estate</option><option>Logistics</option>
+            <option>Nonprofit</option><option>Pharma &amp; biotech</option><option>Media &amp; marketing</option><option>Energy</option><option>Construction</option>
+          </datalist>
+          <div class="opts">
+            <div class="muted small">Sources</div>
+            <label class="chk"><input id="sMap" type="checkbox" checked> OpenStreetMap places <span class="muted">(local businesses with a website)</span></label>
+            <label class="chk"><input id="sWiki" type="checkbox" checked> Wikidata <span class="muted">(larger, well-known organisations)</span></label>
+            <label class="chk"><input id="sAi" type="checkbox" checked> AI suggestions <span class="muted">(checked before use)</span></label>
+            <div class="muted small">Filters</div>
+            <label class="chk"><input id="oChains" type="checkbox" checked> Skip shop, pharmacy and restaurant chains</label>
+            <label class="chk"><input id="oGov" type="checkbox" checked> Skip government sites</label>
+            <label class="chk"><input id="oScore" type="checkbox" checked> Rank by fit with AI</label>
+          </div>
+          <button id="findBtn" type="submit" class="btn primary block"><i data-icon="search"></i>Find companies</button>
+          <p class="muted small">Every company is checked against your existing domain list and everything already harvested, so nothing is added twice.</p>
+        </form>
+
+        <div class="card">
+          <div class="card-h"><h2><i data-icon="pulse"></i>Search progress</h2><div id="findEta" class="muted small"></div></div>
+          <div class="bar lg"><i id="findBar"></i></div>
+          <ol id="findSteps" class="fsteps"></ol>
+          <div id="planBox" class="plan hidden"></div>
+          <h3>Recent searches</h3>
+          <ul id="searches" class="list"></ul>
+        </div>
       </div>
-      <h3>Recent runs</h3>
-      <ul id="runs" class="list"></ul>
+
+      <div id="resultsCard" class="card hidden">
+        <div class="card-h wrap">
+          <div><h2 id="resTitle">Results</h2><div id="resSub" class="muted small"></div></div>
+          <div class="row gap wrap">
+            <input id="resSearch" type="search" placeholder="Filter companies…">
+            <button id="addBtn" class="btn"><i data-icon="plus"></i>Add selected</button>
+            <button id="addRunBtn" class="btn primary"><i data-icon="play"></i>Add &amp; run full flow</button>
+          </div>
+        </div>
+        <div class="row gap wrap">
+          <div id="resTabs" class="seg"></div>
+          <span class="sep"></span>
+          <button id="selNew" class="btn ghost sm">Select all new</button>
+          <button id="selFit" class="btn ghost sm">Only fit 4–5</button>
+          <button id="selNone" class="btn ghost sm">Clear</button>
+          <span id="selCount" class="muted small"></span>
+        </div>
+        <div class="table-wrap"><table id="resTable"></table></div>
+        <p id="resMeta" class="muted small"></p>
+      </div>
     </section>
 
-    <section class="card">
-      <h2>3 · Email check <span class="muted small">on this PC</span></h2>
-      <div id="verifyNow"></div>
-      <div class="row gap">
-        <button id="verifyBtn">Check emails only</button>
-        <button id="selftestBtn" class="ghost">Test port 25</button>
-        <button id="verifyCancelBtn" class="danger hidden">Cancel check</button>
+    <!-- ============================== DOMAINS -->
+    <section id="view-domains" class="view hidden">
+      <div class="card">
+        <div class="card-h"><h2><i data-icon="globe"></i>Domain list</h2>
+          <div class="row gap"><span id="domainsMsg" class="muted small"></span><button id="saveDomainsBtn" class="btn primary"><i data-icon="save"></i>Save</button></div></div>
+        <div id="domainStats" class="kpis sm"></div>
+        <textarea id="domainsText" spellcheck="false" placeholder="One company website per line, e.g.&#10;acme.com&#10;example.org"></textarea>
+        <p class="muted small">One domain per line. Lines starting with # are notes. Domains already harvested are skipped automatically. Use <a href="#find">Find companies</a> to add new ones by industry and region.</p>
       </div>
-      <details>
-        <summary>Live log</summary>
-        <pre id="log"></pre>
-      </details>
     </section>
 
-    <section class="card">
-      <h2>Activity</h2>
-      <ul id="events" class="list"></ul>
-    </section>
-  </div>
-
-  <section class="card">
-    <div class="row between wrap">
-      <h2>4 · Leads</h2>
-      <div class="row gap wrap">
-        <div id="tabs" class="tabs"></div>
-        <input id="search" type="search" placeholder="Search…">
-        <button id="downloadBtn">Download CSV</button>
+    <!-- ============================== LEADS -->
+    <section id="view-leads" class="view hidden">
+      <div id="leadCounts" class="kpis"></div>
+      <div class="card">
+        <div class="card-h wrap">
+          <div id="tabs" class="seg"></div>
+          <div class="row gap wrap">
+            <select id="segSel"><option value="">All segments</option></select>
+            <label class="chk"><input id="dmOnly" type="checkbox"> Decision makers only</label>
+            <input id="search" type="search" placeholder="Search leads…">
+            <button id="downloadBtn" class="btn"><i data-icon="download"></i>CSV</button>
+          </div>
+        </div>
+        <div class="table-wrap"><table id="leadsTable"></table></div>
+        <p id="leadsMeta" class="muted small"></p>
       </div>
-    </div>
-    <div id="leadCounts" class="stats"></div>
-    <div class="table-wrap"><table id="leadsTable"></table></div>
-    <p id="leadsMeta" class="muted small"></p>
-  </section>
-  <footer class="muted small">Times are estimates that improve after each run.</footer>
+    </section>
+
+    <!-- ============================== ACTIVITY -->
+    <section id="view-activity" class="view hidden">
+      <div class="grid2">
+        <div class="card"><h2><i data-icon="pulse"></i>Activity</h2><ul id="events" class="list tall"></ul></div>
+        <div class="card"><h2><i data-icon="git"></i>Data repo changes</h2><ul id="commits" class="list tall"></ul></div>
+      </div>
+    </section>
+    <footer class="muted small">Time estimates learn from every run.</footer>
+  </main>
+  <div id="toasts"></div>
 </div>
 </body>
 </html>

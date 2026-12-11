@@ -2,6 +2,7 @@
 //   domains.txt (private data repo) -> harvest (GitHub Actions on RUN_REPO)
 //   -> email check (local PC agent, port 25) -> results (private data repo).
 // Secrets: DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN.
+import { finderApi, lastSearch, targetTitles } from "./finder.js";
 
 const GH = "https://api.github.com";
 const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv"];
@@ -500,15 +501,35 @@ function checkFile(name) {
   if (!RESULT_FILES.includes(name)) throw new HttpError(400, "Unknown file");
   return name;
 }
+const DM_RE = /\b(chief|ciso|cio|cto|cso|ceo|coo|cfo|founder|co-founder|owner|president|vp|vice president|head of|director|partner|principal)\b/i;
 async function leads(env, url) {
   const file = checkFile(url.searchParams.get("file") || "valid.csv");
   const limit = clampInt(url.searchParams.get("limit"), 1, 500, 200);
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+  const seg = clampInt(url.searchParams.get("seg"), 0, 1e9, 0);
+  const dmOnly = url.searchParams.get("dm") === "1";
   const sha = (await dataStats(env)).sha;
   const rows = parseCSV(await dataRaw(env, `out/${file}`, sha));
   const header = rows.shift() || [];
-  const hit = q ? rows.filter((r) => r.join(" ").toLowerCase().includes(q)) : rows;
-  return { file, header, total: rows.length, matched: hit.length, rows: hit.slice(0, limit) };
+  const di = header.indexOf("domain"); const ti = header.indexOf("title");
+  let hit = q ? rows.filter((r) => r.join(" ").toLowerCase().includes(q)) : rows;
+  if (seg && di >= 0) {
+    const set = new Set((await env.DB.prepare("SELECT domain FROM prospects WHERE search_id = ?").bind(seg).all()).results.map((x) => x.domain));
+    hit = hit.filter((r) => set.has((r[di] || "").toLowerCase()));
+  }
+  const titles = await targetTitles(env, seg || null);
+  const isDm = (t) => !!t && (DM_RE.test(t) || titles.some((x) => t.toLowerCase().includes(x)));
+  if (dmOnly && ti >= 0) hit = hit.filter((r) => isDm(r[ti]));
+  const page = hit.slice(0, limit);
+  const doms = [...new Set(page.map((r) => (r[di] || "").toLowerCase()).filter(Boolean))];
+  const segments = {};
+  for (let i = 0; i < doms.length; i += 90) {
+    const part = doms.slice(i, i + 90);
+    const r = await env.DB.prepare(`SELECT domain, industry, region, search_id FROM prospects WHERE domain IN (${part.map(() => "?").join(",")})`).bind(...part).all();
+    for (const x of r.results) segments[x.domain] = { industry: x.industry, region: x.region, search_id: x.search_id };
+  }
+  const dm = ti >= 0 ? page.map((r) => isDm(r[ti])) : [];
+  return { file, header, total: rows.length, matched: hit.length, rows: page, segments, dm };
 }
 async function download(env, url) {
   const file = checkFile(url.searchParams.get("file") || "");
@@ -580,13 +601,18 @@ async function status(env) {
     }
   }
   out.flow = flow;
+  try { out.finder = await lastSearch(env); } catch (e) { out.errors.finder = e.message; }
+  out.ai = !!env.AI;
   out.events = (await env.DB.prepare("SELECT ts, text FROM events ORDER BY id DESC LIMIT 30").all()).results;
   return out;
 }
 
 // ---------------------------------------------------------------- router
+const helpers = { HttpError, json, kvGet, kvPut, addEvent, dataHead, dataRaw, normDomain, parseDomains, getDomains, putDomains };
+
 async function api(req, env, url) {
   const p = url.pathname; const m = req.method;
+  if (p === "/api/finder" || p.startsWith("/api/finder/")) return finderApi(req, env, url, helpers);
   const body = m === "POST" || m === "PUT" ? await req.json().catch(() => ({})) : {};
   if (p === "/api/status" && m === "GET") return json(await status(env));
   if (p === "/api/refresh" && m === "POST") { headMemo = { sha: null, at: 0 }; return json(await dataStats(env, true)); }

@@ -27,3 +27,30 @@ CREATE TABLE IF NOT EXISTS flows (
 CREATE TABLE IF NOT EXISTS login_fail (ip TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS login_fail_ip ON login_fail (ip, ts);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, text TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS searches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created INTEGER NOT NULL,
+  params TEXT NOT NULL,               -- seller, offering, industry, region, count, sources, filters
+  plan TEXT,                          -- AI/preset plan: industry_label, pitch, target_titles, osm_tags, wikidata_terms
+  region TEXT,                        -- geocoded region
+  status TEXT NOT NULL DEFAULT 'running',
+  note TEXT,
+  added INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS candidates (
+  search_id INTEGER NOT NULL,
+  domain TEXT NOT NULL,
+  name TEXT, category TEXT, city TEXT,
+  sources TEXT,                       -- map,wikidata,ai
+  locations INTEGER NOT NULL DEFAULT 1,
+  employees INTEGER,
+  chain INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | new | in_list | harvested | no_mail | skipped | added
+  reason TEXT, mail TEXT, fit INTEGER, fit_reason TEXT,
+  PRIMARY KEY (search_id, domain)
+);
+CREATE TABLE IF NOT EXISTS prospects (
+  domain TEXT PRIMARY KEY, search_id INTEGER, name TEXT, industry TEXT, region TEXT, added INTEGER
+);
+CREATE INDEX IF NOT EXISTS prospects_search ON prospects (search_id);

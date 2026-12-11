@@ -106,9 +106,39 @@ on a real server.
 `dashboard/` is a password-protected control room that runs the whole flow from one page:
 
 ```
-domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) -> email check (PC agent) -> leads
+find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) -> email check (PC agent) -> leads
 ```
 
+* **Find companies**: describe the seller, the offering, the target industry and a region
+  (for example "VAPT" / "Healthcare" / "New York City, USA"). The Worker then:
+  1. plans the search with Workers AI (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`): a
+     clean industry name, why that industry buys the offering, decision-maker titles,
+     OpenStreetMap tags and Wikidata industry terms. Built-in presets for about 15 common
+     industries are merged in, and they keep the finder working when the AI is unavailable;
+  2. finds the region with Nominatim (Photon as a fallback); only real areas count
+     (city, state, country, county, district), never shops or parks with a similar name;
+  3. collects organisations from three free sources: **OpenStreetMap** (Overpass, places
+     tagged with the industry that list their own website), **Wikidata** (organisations
+     whose industry or type matches, headquartered or located in the region, closed ones
+     dropped) and **AI suggestions** (well-known organisations; used only when they pass
+     the mail-server check);
+  4. removes duplicates against `domains.txt` **and** `out/done.txt` (everything harvested
+     before), drops shared platforms (Facebook, Wix, Google Sites…), government sites and
+     consumer chains (pharmacy, shop and restaurant chains), and checks every remaining
+     domain for a mail server (DNS-over-HTTPS MX lookup, which also shows the mail provider);
+  5. ranks what is left by fit (1 to 5 stars with a short reason) with Workers AI.
+
+  You tick the companies you want and press **Add to domain list** (or **Add & run full
+  flow**). The add step checks for duplicates again, appends them to `domains.txt` under a
+  `# Finder #id (date): offering for industry in region` comment, and remembers the segment
+  so **Leads** can filter by segment and by decision maker (★). Each step is a separate
+  short request because the free Workers plan allows 10 ms CPU and 50 subrequests per
+  request; the page runs the steps, retries a busy source up to 3 times and shows time left.
+* **Limits of the finder.** Workers AI free tier: 10,000 neurons a day; a full search uses
+  roughly 100 to 300. The public OpenStreetMap and Wikidata servers are sometimes busy; a
+  source that fails is shown in red and the other sources still count. AI suggestions are
+  only as good as the model's knowledge, so they are never added without a mail server and
+  your tick. Data credits: OpenStreetMap contributors (ODbL), Wikidata (CC0).
 * **Domains**: edit `domains.txt` in the private data repo; shows total / harvested / new.
 * **Harvest**: starts the workflow (`workflow_dispatch`), shows the live stage per job and an
   ETA, can cancel the run.
@@ -125,7 +155,8 @@ Pieces:
 | Piece | Where | Notes |
 |---|---|---|
 | Worker + static UI | `dashboard/src/index.js`, `dashboard/public/` | strict CSP, all lead data rendered as text |
-| State | Cloudflare D1 `leadforge-dashboard` (`dashboard/schema.sql`) | jobs, flows, events, learned timings |
+| Company finder | `dashboard/src/finder.js` | Workers AI binding `AI`, OSM, Wikidata, DoH MX checks |
+| State | Cloudflare D1 `leadforge-dashboard` (`dashboard/schema.sql`) | jobs, flows, events, learned timings, finder searches, candidates, prospects (domain → segment) |
 | PC agent | `agent.py` + `start-agent.cmd` | outbound HTTPS polling only; runs `verify-local.ps1`; one per PC |
 
 Worker secrets (`wrangler secret put`): `DASH_PASSWORD`, `SESSION_SECRET`, `AGENT_TOKEN`,
@@ -382,6 +413,9 @@ Those obligations sit with whatever system you use to send.
 * A `test` job gates the pipeline, and `--plan` and `--merge-from` were added so the
   workflow logic is testable Python instead of inline shell.
 * TLS certificates are always verified.
+* The company finder never adds anything by itself: it pre-selects the best matches up to the
+  number you asked for, and only **Add** writes to `domains.txt`. It skips government sites and
+  consumer chains by default, and skips any domain without a mail server.
 
 ## Tests
 
