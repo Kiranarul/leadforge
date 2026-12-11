@@ -5,7 +5,7 @@
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 
 const GH = "https://api.github.com";
-const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv"];
+const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv"];
 const DEFAULTS = { harvest_spd: 7, verify_spd: 15, job_test: 90, job_prepare: 60, job_publish: 90, job_setup: 75 };
 const AGENT_ONLINE_S = 60;
 const AGENT_LOST_S = 300;
@@ -196,8 +196,9 @@ async function dataStats(env, force = false) {
   if (force || !sha || Date.now() - headMemo.at > 8000) { sha = await dataHead(env); headMemo = { sha, at: Date.now() }; }
   if (!force && cached && cached.sha === sha) return cached;
 
-  const names = ["domains.txt", "out/done.txt", "out/people.csv", "out/valid.csv", "out/catchall.csv", "out/review.csv", "out/new-leads.csv"];
-  const [domainsTxt, doneTxt, people, valid, catchall, review, newLeads] = await Promise.all(names.map((p) => dataRaw(env, p, sha)));
+  const names = ["domains.txt", "out/done.txt", "out/people.csv", "out/valid.csv", "out/catchall.csv", "out/review.csv", "out/new-leads.csv",
+    "out/company.csv", "out/unbound.csv"];
+  const [domainsTxt, doneTxt, people, valid, catchall, review, newLeads, company, unbound] = await Promise.all(names.map((p) => dataRaw(env, p, sha)));
   const { set: domains, invalid } = parseDomains(domainsTxt);
   const done = new Set((doneTxt || "").split("\n").map((s) => s.trim().toLowerCase()).filter(Boolean));
   let pending = 0;
@@ -205,11 +206,12 @@ async function dataStats(env, force = false) {
 
   const rows = parseCSV(people);
   const h = rows[0] || [];
-  const [si, vi, ei, di] = ["status", "verified_at", "email", "domain"].map((k) => h.indexOf(k));
-  const byStatus = {}; let toVerify = 0; let tried = 0; const vdom = new Set();
+  const [si, vi, ei, di, tri] = ["status", "verified_at", "email", "domain", "tier"].map((k) => h.indexOf(k));
+  const byStatus = {}; let toVerify = 0; let tried = 0; const vdom = new Set(); const tiers = {};
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i]; const st = r[si] || "";
     byStatus[st] = (byStatus[st] || 0) + 1;
+    if (tri >= 0 && r[tri]) tiers[r[tri]] = (tiers[r[tri]] || 0) + 1;
     if (st === "unverified" && r[ei] && r[di]) {
       if (r[vi]) tried++; else { toVerify++; vdom.add(r[di].toLowerCase()); }
     }
@@ -221,7 +223,9 @@ async function dataStats(env, force = false) {
     sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
     people_status: byStatus, to_verify_rows: toVerify, to_verify_domains: vdom.size, tried_inconclusive: tried,
     files: { "people.csv": Math.max(0, rows.length - 1), "valid.csv": countRows(valid), "catchall.csv": countRows(catchall),
-      "review.csv": countRows(review), "new-leads.csv": countRows(newLeads) },
+      "review.csv": countRows(review), "new-leads.csv": countRows(newLeads),
+      "company.csv": countRows(company), "unbound.csv": countRows(unbound) },
+    phone_tiers: tiers,
     commits,
   };
   await kvPut(env, "stats", stats);
@@ -532,6 +536,7 @@ async function leads(env, url) {
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
   const seg = clampInt(url.searchParams.get("seg"), 0, 1e9, 0);
   const dmOnly = url.searchParams.get("dm") === "1";
+  const mobileOnly = url.searchParams.get("mobile") === "1";
   const sizes = (url.searchParams.get("size") || "").split(",").filter((x) => SIZE_BANDS.includes(x));
   const sha = (await dataStats(env)).sha;
   const rows = parseCSV(await dataRaw(env, `out/${file}`, sha));
@@ -549,6 +554,9 @@ async function leads(env, url) {
   const titles = await targetTitles(env, seg || null);
   const isDm = (t) => !!t && (DM_RE.test(t) || titles.some((x) => t.toLowerCase().includes(x)));
   if (dmOnly && ti >= 0) hit = hit.filter((r) => isDm(r[ti]));
+  // "Has a mobile": a person-grade mobile (tier A or B), never a switchboard or an unknown US line.
+  const tri = header.indexOf("tier");
+  if (mobileOnly) hit = tri >= 0 ? hit.filter((r) => r[tri] === "A" || r[tri] === "B") : [];
   const page = hit.slice(0, limit);
   const doms = [...new Set(page.map((r) => (r[di] || "").toLowerCase()).filter(Boolean))];
   const segments = {};

@@ -6,6 +6,10 @@ It finds them only in sources the company published itself, guesses their email 
 from common naming patterns, and, where an SMTP path exists, checks whether the mail
 server accepts that address.
 
+Since 1.1.0 it also collects **phone numbers**, aiming for a named person's mobile, and
+says honestly how sure it is that a number belongs to that person (see
+[Phone numbers](#phone-numbers)).
+
 It **never sends email**. It uses no API keys, no paid services and no database. It does
 not scrape LinkedIn or Google.
 
@@ -39,12 +43,20 @@ python -m pip install pytest && python -m pytest -q tests
 | `--force-smtp` | Verify over **direct** port 25 when no proxy is set. Use this only on a machine whose ISP allows outbound port 25 and whose IP has a sane PTR record. |
 | `--budget-minutes INT` | Checked before each domain. When exceeded, the run stops and exits 0. Unfinished domains are picked up next time. |
 | `--max-per-domain INT` | HTTP request cap per domain, default 12. Covers robots.txt, every redirect hop and every page. |
-| `--workers INT` | Sites crawled at the same time (added), default 4, max 16. Each site still gets its own 1-request-per-2-s limit and `Crawl-delay`; only different sites run side by side. Results are written by one thread. |
+| `--workers INT` | Sites crawled at the same time (added), default 8, max 16. Each site still gets its own 1-request-per-2-s limit and `Crawl-delay`; only different sites run side by side. At most 8 HTTP requests are in flight at once across all sites. Results are written by one thread. |
 | `--proxy-env` | Read `SOCKS5_PROXY` from the environment. Without this flag the variable is ignored. |
 | `--plan DIR`, `--max-domains`, `--batch-size` | Workflow helper (added): drops done domains, caps, writes `DIR/batch-NNN.txt`, prints the matrix JSON and writes `matrix`/`count` to `$GITHUB_OUTPUT`. |
 | `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`. |
 | `--verify-pending` | Verify-only (added): no crawling. Checks rows in `--out` that are `status=unverified` with an empty `verified_at`, rebuilds guessed candidates from the `source` column, and rewrites `people.csv`, `valid.csv`, `catchall.csv` and `new-leads.csv` in place. Needs a proxy or `--force-smtp`. Safe to run twice. |
 | `--retry-unverified` | With `--verify-pending`: also retry rows already tried once (inconclusive, `verified_at` set). |
+| `--phones` / `--no-phones` | Phone harvesting, on by default. |
+| `--only A,B` | Phone sources to run, from `onpage,documents,tenders,directories,registry`. Default `onpage,documents`. An unknown name is an error. |
+| `--no-documents` | Do not read the site's PDFs. |
+| `--max-pdfs-per-domain INT` | PDFs read per site, default 25 (contact, directory, staff and brochure PDFs first). |
+| `--carrier-sample [N]` | Look up the line type of up to N (max 100, the free monthly quota) **bound** numbers with numverify. Needs `NUMVERIFY_KEY`. Calibration only. |
+| `--tenders PATH` | With `--only tenders`: a folder of saved tender pages/PDFs, or a `.txt` of tender URLs. |
+| `--vertical healthcare` | With `--only registry`: query the US NPPES registry. |
+| `--cache-dir DIR`, `--cache-days N`, `--no-cache` | Disk cache of every fetched URL (default `.leadforge-cache`, 30 days). |
 
 Optional environment variables (these are not secrets; in Actions set them as repository **variables**):
 
@@ -54,6 +66,9 @@ Optional environment variables (these are not secrets; in Actions set them as re
 | `LEADFORGE_HELO` | EHLO name for SMTP probes. Should be a domain you control whose A/PTR matches the proxy's IP, otherwise many servers refuse you. Default: the machine's FQDN. |
 | `LEADFORGE_MAIL_FROM` | `MAIL FROM` address for probes. Default: the null sender `<>`. |
 | `LEADFORGE_SELFTEST_HOST` | Host used by `--selftest`, default `gmail-smtp-in.l.google.com`. |
+| `LEADFORGE_CACHE_DIR` | Default for `--cache-dir`. |
+| `NUMVERIFY_KEY` | **Secret.** numverify access key for `--carrier-sample`. Never printed. In Actions store it as a secret, not a variable. |
+| `NUMVERIFY_ALLOW_HTTP` | `1` lets the carrier lookup fall back to plain HTTP. The numverify free plan may only offer HTTP, which sends your key unencrypted; LeadForge tries HTTPS first and refuses HTTP unless you set this. |
 | `LEADFORGE_MASK_DOMAINS` | `1` replaces domain names in logs with `d:<10 hex of SHA-256>` and drops error messages that could contain them. The workflow always sets it. |
 
 ## Port 25 and the proxy requirement
@@ -234,15 +249,24 @@ Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id
 | SMTP per domain | max 25 people probed; max 8 min of SMTP time, after which the rest stay `unverified` |
 | User-Agent | rotated across 3 honest `LeadForge/1.0 (+contact URL)` strings. It never pretends to be a browser. |
 | Sites in parallel | `--workers` (default 4; the workflow uses 8). Limits above are per host, so this does not hit any one site harder. |
-| Budget | `--budget-minutes` checked before each domain |
+| Budget | `--budget-minutes` checked before each domain and before each PDF |
+| HTTP in flight, all sites | 8 at once |
+| IndiaMART / TradeIndia | 1 request per 4 s, at most 2 listings per company, cached |
+| Tender URLs | 1 request per 5 s, cached |
+| PDFs | max 20 MB and 60 s each, max 50 pages read |
+| Cache | every URL is looked up in the disk cache before any request |
 
 ## Output
 
 All files share one schema:
 
 ```
-email,first,last,title,company,domain,linkedin,phone,status,dmarc,confidence,source,verified_at
+email,first,last,title,company,domain,linkedin,phone,status,dmarc,confidence,source,verified_at,
+phone_raw,phone_e164,phone_type,phone_ext,whatsapp,binding,tier,line_type,line_type_confidence,
+dnd_status,source_url
 ```
+
+Older CSVs with the short header are upgraded in place the first time 1.1.0 writes to them.
 
 | File | Contents |
 |---|---|
@@ -250,6 +274,8 @@ email,first,last,title,company,domain,linkedin,phone,status,dmarc,confidence,sou
 | `valid.csv` | `valid` rows only (also in `people.csv`) |
 | `catchall.csv` | `catchall` rows (domain accepts any address, or is M365) |
 | `review.csv` | Below the confidence threshold, plus published personal addresses with no name attached |
+| `company.csv` | Tier C phone rows only: a company line with a person's extension, used only where that company has no A or B number |
+| `unbound.csv` | Tier D phone rows only: numbers that could not be tied to a person. Never in `people.csv`. |
 | `new-leads.csv` | Rewritten by every publish merge: only the `people.csv` + `catchall.csv` rows that did not exist before this run. Use it as the per-run import for your CRM. |
 | `done.txt` | Domains finished |
 
@@ -260,6 +286,106 @@ Status meanings: `valid` (RCPT accepted on a non-catch-all domain), `catchall`, 
 SMTP was inconclusive). `source` holds the page URL and how the email was obtained
 (`email=published` or `email=guessed:<pattern>`). Cells are sanitised against spreadsheet
 formula injection.
+
+## Phone numbers
+
+The goal is a **named person's mobile**. A switchboard is worth much less, so every number
+records *how* it was tied to a name and *what kind of line* it is.
+
+**Sources** (`--only`, default `onpage,documents`):
+
+| Source | What it reads |
+|---|---|
+| `onpage` | The pages already crawled: `tel:` links, WhatsApp links (`wa.me`, `api.whatsapp.com`), numbers in the page text, JSON-LD `telephone`, WhatsApp chat widgets, `security.txt`. |
+| `documents` | PDFs linked from the site (same domain only, robots.txt respected): brochures, staff lists, annual reports. |
+| `tenders` | Saved tender documents or tender URLs you list (`--tenders PATH`). See note below. |
+| `directories` | IndiaMART / TradeIndia listings **that the company's own site links to**. No searching on those sites. |
+| `registry` | US NPPES (healthcare providers), exact organisation-name match only (`--vertical healthcare`). |
+
+**Binding** (how a number was tied to a name):
+
+| Binding | Meaning |
+|---|---|
+| `same_node` | Name and number in the same element, e.g. `Mr. Asha Rao: 98765 43210` |
+| `same_block` | Within two levels above, e.g. a staff card or a table row |
+| `same_document` | Within 300 characters in a PDF or other plain text |
+| `none` | No name nearby, or the number is shared by several people |
+
+**Tiers** (one scorer for every source):
+
+| Tier | Rule | Goes to |
+|---|---|---|
+| A | node or block binding + mobile | `people.csv` |
+| B | document binding + mobile | `people.csv` |
+| C | any binding + fixed line + extension | `company.csv`, only if that company has no A or B |
+| D | everything else | `unbound.csv` only |
+
+**Line type** comes from the numbering plan, and the two countries differ:
+
+* **India**: mobiles are 10 digits starting 6 to 9, and `phonenumbers` classifies them
+  reliably (`line_type_confidence=high`). A Mumbai landline (`+91 22 …`) is never turned
+  into a mobile.
+* **US and Canada**: you **cannot** tell a mobile from a landline by the number. Number
+  portability ended that. Without a carrier lookup the line type stays `unknown`, so US
+  numbers never reach tier A or B on their own.
+* Other countries: whatever `phonenumbers` says, with `line_type_confidence=medium`.
+
+`--carrier-sample N` asks numverify about up to N bound numbers per run (10 per company) to
+calibrate this; it can promote a US number to mobile or demote a "mobile" that is really
+VoIP. It is not a bulk filter.
+
+**Realistic yield** (person mobiles as a share of rows, before any carrier lookup):
+
+| Market | A+B person mobiles | Why |
+|---|---|---|
+| India, SMB niches (traders, manufacturers, clinics) | maybe 15-25% | Owners print their own mobile; mobiles are identifiable from the number |
+| India, large companies and institutions | close to 0% | Switchboards and landlines with extensions; a test on two institutes gave 0 A/B |
+| US | under 5%, realistically about 0% | Line type is unknown without a carrier lookup |
+
+These are estimates, not measurements; measure your own niche on a small batch first.
+
+**Logs** show counts per tier only (`phones A=1 B=0 C=0 D=4`), never a number or a name.
+
+**Cache.** Every page, PDF and external lookup is stored gzip-compressed in the cache folder
+and reused for 30 days, so a second run over the same sites makes no HTTP requests for
+those URLs (failed requests are not cached and are retried). On your PC the cache stays
+between runs. In GitHub Actions it lives only for the job and is never uploaded, because
+anything uploaded from a public repo is public.
+
+**Tenders.** CPPP shows a CAPTCHA and GeM drops automated connections, so LeadForge does not
+search either portal. Save tender documents you found (HTML, PDF or text) into a folder, or
+list their URLs in a `.txt`, and pass it with `--tenders PATH --only tenders`. The contact
+block of each tender becomes rows for the buying organisation.
+
+**WhatsApp** links set `whatsapp=true`. A number in a chat widget is recorded but not marked
+as WhatsApp unless it is a real WhatsApp link.
+
+### Terms position
+
+- Harvesting numbers from a company's own site or their published PDFs: clean.
+- Tender portals (GeM, CPPP): public records, clean.
+- IndiaMART/TradeIndia: their ToS forbids automated extraction; enforced softly,
+  mitigate with 1 req/4s and caching.
+- numverify free tier: 100/month, no card, calibration only, never a bulk filter.
+- TRAI UCC Regulations 2018: commercial calls to Indian mobiles need DND
+  scrubbing absent consent. The script does not scrub. It writes a dnd_status
+  column for manual fill and the README says dialing unscubbed is on the user.
+
+### TRAI and DND
+
+**Dialing numbers that have not been scrubbed against the DND registry is on you, the user.**
+Under the TRAI Telecom Commercial Communications Customer Preference Regulations 2018,
+commercial calls and messages to Indian numbers registered on DND need consent or a scrub
+first. LeadForge does not check DND. Every row has an empty `dnd_status` column for you to
+fill (for example `scrubbed-clear`, `dnd`, `consent`) before anyone dials.
+
+### Personal data (DPDP Act)
+
+A named person's mobile is much closer to personal data under India's Digital Personal
+Data Protection Act 2023 than a company switchboard is. It identifies a person directly and
+often reaches them outside work. Keep these rows in the private data repo only, collect
+only what you will use, and delete on request. Suppression lists, consent records and
+honouring opt-outs are **downstream** responsibilities: LeadForge does not handle them.
 
 ## Resume and idempotency
 
@@ -420,8 +546,26 @@ Those obligations sit with whatever system you use to send.
   asking not to be harvested. Off-domain emails are dropped.
 * Role list is the brief's 8 plus common shared mailboxes (`security`, `privacy`, `contact`,
   `hello`, `noreply`, `dpo`, `grievance`, …). Every `security.txt` contact is a role.
-* Phones only come from `tel:` links (no free-text phone regex). A person gets a phone only
-  if the `tel:` link is inside that person's own card. Role rows get the site's first one.
+* Phones: a person row gets a number only with node, block or document binding. Role rows no
+  longer get the site's first number; company lines go to `company.csv` instead.
+* A landline tied to a name but **with no extension** is tier D, not C: it is most likely a
+  switchboard that rings anyone.
+* `company.csv` holds C rows only and `unbound.csv` holds D rows only.
+* A number shared by several people, or with another person's number between it and the
+  name, loses its binding. Job titles and abbreviations ("Assistant Registrar", "AR HR") are
+  not accepted as names.
+* Numbers in free text are read as the site's country (`.in` → India, `.com` → US first,
+  then India). Indian parsing of text on a non-`.in` site needs `+91` or "India" on the page.
+* Names found next to a phone but with no email stay `name_only`; no email is guessed for them.
+* IndiaMART / TradeIndia: the IndiaMART call-forwarding (PNS) numbers are typed `forwarding`
+  and land in D; the platform's own helpline and its Organization numbers are dropped; a
+  seller number found only in page code, not printed on the page, has no binding.
+* Registry: only NPPES is implemented, and only an exact match of the normalised
+  organisation name (or a "doing business as" name). Other registries are not built.
+* numverify is optional and off by default. It tries HTTPS first and uses HTTP only with
+  `NUMVERIFY_ALLOW_HTTP=1`. Lookups are cached so the same number is never asked twice.
+* Tenders, directories and registry are opt-in; the default is the company's own site and
+  PDFs, the cleanest sources.
 * `review.csv` rows and anything beyond 25 people per domain are never SMTP-probed.
 * An SMTP 5xx mentioning block, spam, policy, RBL and similar is treated as "we are
   blocked" (`unverified`), not as `invalid`.
@@ -438,10 +582,17 @@ Those obligations sit with whatever system you use to send.
 * Team size is a filter, not a hard rule: companies whose size is unknown are kept unless you
   untick "Keep companies whose size is unknown". AI sizes are estimates for the whole
   organisation, not one office.
-* Crawling runs 4 sites at a time by default (8 in the workflow) and never raises the
-  per-site request rate.
+* Crawling runs 8 sites at a time by default and never raises the per-site request rate.
 
 ## Tests
+
+`tests/test_phones.py` has 29 phone tests: Indian mobile vs landline, US numbers never
+mobile without a carrier lookup, extensions, WhatsApp, the three bindings, the 300-character
+PDF window, tier rules (D never in `people.csv`, C only without A/B), carrier promote and
+demote, cache expiry, dedupe order, `--only`, the budget check before each PDF, the
+acceptance cases (switchboard gives C, Indian mobile in the same node gives A, D only in
+`unbound.csv`, a second run makes zero HTTP requests), directories, tenders, the registry
+and header migration.
 
 `tests/test_units.py` (pytest) has 45 tests covering security.txt parsing, robots
 matching, pattern order per locale, role detection, name/title scoring, catch-all caching,

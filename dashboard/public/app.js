@@ -3,8 +3,9 @@
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
-const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "Everyone"], ["review.csv", "Review"]];
-const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "linkedin"];
+const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "Everyone"], ["review.csv", "Review"],
+  ["company.csv", "Company lines"], ["unbound.csv", "Unbound numbers"]];
+const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "tier", "line_type", "whatsapp", "linkedin"];
 const MAX_PARALLEL = 10;
 const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
   domains: ["Domains", "The list the harvester works through"], leads: ["Leads", "People and emails found so far"], activity: ["Activity", "What happened and when"] };
@@ -143,6 +144,7 @@ $("#saveDomainsBtn").addEventListener("click", (e) => act(e.currentTarget, async
 $("#search").addEventListener("input", () => { clearTimeout($("#search").t); $("#search").t = setTimeout(() => loadLeads(true), 350); });
 $("#segSel").addEventListener("change", () => loadLeads(true));
 $("#dmOnly").addEventListener("change", () => loadLeads(true));
+$("#mobileOnly").addEventListener("change", () => loadLeads(true));
 $("#sizeSel").addEventListener("change", () => loadLeads(true));
 $("#downloadBtn").addEventListener("click", () => { window.location.href = `/api/download?file=${encodeURIComponent(leadsFile)}`; });
 
@@ -344,14 +346,16 @@ function renderCounts() {
   const st = d.people_status;
   fill($("#leadCounts"), kpi(d.files["valid.csv"], "valid emails", "#34d399"), kpi(d.files["catchall.csv"], "catch-all", "#f59e0b"),
     kpi(st.unverified || 0, "unverified", "#818cf8"), kpi(d.tried_inconclusive, "tried, inconclusive", "#64748b"),
-    kpi(st.role || 0, "role addresses", "#22d3ee"), kpi(st.name_only || 0, "names, no email", "#a78bfa"), kpi(d.files["review.csv"], "for review", "#f87171"));
+    kpi(st.role || 0, "role addresses", "#22d3ee"), kpi(st.name_only || 0, "names, no email", "#a78bfa"), kpi(d.files["review.csv"], "for review", "#f87171"),
+    kpi(((d.phone_tiers || {}).A || 0) + ((d.phone_tiers || {}).B || 0), "person mobiles (A+B)", "#2dd4bf"),
+    kpi(d.files["company.csv"] || 0, "company lines (C)", "#94a3b8"));
 }
 async function loadLeads(force = false) {
   if (!S || !S.data) return;
   if (!force && leadsSha === S.data.sha) return;
   const q = $("#search").value.trim();
   try {
-    const r = await call(`/api/leads?file=${encodeURIComponent(leadsFile)}&limit=300&q=${encodeURIComponent(q)}&seg=${encodeURIComponent($("#segSel").value)}&dm=${$("#dmOnly").checked ? 1 : 0}&size=${encodeURIComponent($("#sizeSel").value)}`);
+    const r = await call(`/api/leads?file=${encodeURIComponent(leadsFile)}&limit=300&q=${encodeURIComponent(q)}&seg=${encodeURIComponent($("#segSel").value)}&dm=${$("#dmOnly").checked ? 1 : 0}&mobile=${$("#mobileOnly").checked ? 1 : 0}&size=${encodeURIComponent($("#sizeSel").value)}`);
     leadsSha = S.data.sha;
     renderLeads(r);
   } catch (e) { $("#leadsMeta").textContent = e.message; }

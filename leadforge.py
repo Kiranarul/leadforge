@@ -40,7 +40,14 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
-VERSION = "1.0.0"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import phones  # noqa: E402
+import sources  # noqa: E402
+from cache import DiskCache  # noqa: E402
+from carrier import CarrierLookup  # noqa: E402
+from sources import directories, documents, onpage, registry, tenders  # noqa: E402
+
+VERSION = "1.1.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -48,11 +55,15 @@ VERSION = "1.0.0"
 FIELDS = [
     "email", "first", "last", "title", "company", "domain", "linkedin", "phone",
     "status", "dmarc", "confidence", "source", "verified_at",
+    # Phone columns (appended so older files and tools keep their column order).
+    "phone_raw", "phone_e164", "phone_type", "phone_ext", "whatsapp", "binding", "tier",
+    "line_type", "line_type_confidence", "dnd_status", "source_url",
 ]
 STATUSES = frozenset(
     {"valid", "catchall", "greylist", "invalid", "name_only", "role", "unverified"}
 )
-CSV_FILES = ("people.csv", "valid.csv", "catchall.csv", "review.csv")
+# company.csv: tier C (switchboard with an extension). unbound.csv: tier D (no usable binding).
+CSV_FILES = ("people.csv", "valid.csv", "catchall.csv", "review.csv", "company.csv", "unbound.csv")
 DONE_FILE = "done.txt"
 NEW_FILE = "new-leads.csv"          # rows added by the latest publish merge only
 NEW_SOURCES = ("people.csv", "catchall.csv")
@@ -65,6 +76,9 @@ HTTP_MAX_CRAWL_DELAY_S = 20.0
 HTTP_TIMEOUT = (5, 10)              # connect, read
 HTTP_MAX_BYTES = 2_000_000
 HTTP_MAX_SECONDS = 20
+HTTP_GLOBAL_SLOTS = 8               # HTTP requests in flight at once, across all sites
+DOC_MAX_SECONDS = 60
+CACHE_DIR = ".leadforge-cache"
 SMTP_TIMEOUT_S = 20
 SMTP_CONNECT_GAP_S = 0.4
 SMTP_CONNECT_JITTER_S = 0.3
@@ -100,6 +114,7 @@ LINKEDIN_RE = re.compile(r"linkedin\.com/in/([A-Za-z0-9_%-]{2,100})", re.I)
 HONORIFIC_RE = re.compile(r"^(?:dr|mr|mrs|ms|miss|prof|shri|smt|sri)\.?\s+", re.I)
 LEADING_SEP_RE = re.compile(r"^[\s,|:;–—•·()-]+")
 PHONE_OK_RE = re.compile(r"\+?[\d\s().-]{7,25}")
+E164_RE = re.compile(r"\+[1-9]\d{6,14}")
 SKIP_LINK_RE = re.compile(r"\.(?:pdf|jpe?g|png|gif|svg|webp|zip|docx?|xlsx?|pptx?|mp4|mp3)$", re.I)
 SMTP_BLOCK_RE = re.compile(
     r"block|spam|policy|reputation|denied|listed|rbl|dnsbl|blacklist|not allowed|refused|"
@@ -537,6 +552,10 @@ def sanitize_cell(name: str, value) -> str:
     v = v.replace("\r", " ").replace("\n", " ").strip()
     if name == "phone":
         return v if PHONE_OK_RE.fullmatch(v) else ""
+    if name == "phone_e164":
+        return v if E164_RE.fullmatch(v) else ""
+    if name == "phone_ext":
+        return v if v.isdigit() else ""
     if v[:1] in ("=", "+", "-", "@", "\t"):
         v = "'" + v
     return v
@@ -550,22 +569,35 @@ def make_row(**kw) -> dict:
     return row
 
 
+def dedupe_keys(r: dict) -> list[tuple]:
+    """Identity keys in priority order: email, LinkedIn, phone (+extension), name+domain."""
+    keys = []
+    email = (r.get("email") or "").strip().lower()
+    if email:
+        keys.append(("email", email))
+    li = (r.get("linkedin") or "").strip().lower()
+    if li:
+        keys.append(("linkedin", li))
+    e164 = (r.get("phone_e164") or "").strip()
+    if e164:
+        keys.append(("phone", e164, (r.get("phone_ext") or "").strip()))
+    first = (r.get("first") or "").strip().lower()
+    last = (r.get("last") or "").strip().lower()
+    if first and last:
+        keys.append(("name", first, last, (r.get("domain") or "").strip().lower()))
+    return keys
+
+
 def dedupe_rows(rows: list[dict]) -> list[dict]:
-    """Dedupe on email first, then on first+last+domain. Earlier rows win."""
-    seen_email: set[str] = set()
-    seen_name: set[tuple] = set()
+    """Dedupe on email, then LinkedIn, then phone_e164 (+ext), then first+last+domain.
+    Earlier rows win."""
+    seen: set[tuple] = set()
     out = []
     for r in rows:
-        email = (r.get("email") or "").strip().lower()
-        first = (r.get("first") or "").strip().lower()
-        last = (r.get("last") or "").strip().lower()
-        nk = (first, last, (r.get("domain") or "").strip().lower()) if first and last else None
-        if (email and email in seen_email) or (nk and nk in seen_name):
+        keys = dedupe_keys(r)
+        if any(k in seen for k in keys):
             continue
-        if email:
-            seen_email.add(email)
-        if nk:
-            seen_name.add(nk)
+        seen.update(keys)
         out.append(r)
     return out
 
@@ -645,8 +677,10 @@ class HostThrottle:
         self._custom: dict[str, float] = {}
 
     def set_interval(self, host: str, seconds: float) -> None:
+        """Slow a host down. Intervals only ever grow (a 4 s directory pace is not undone
+        by a shorter robots.txt Crawl-delay)."""
         with self._lock:
-            self._custom[host] = max(self.interval, seconds)
+            self._custom[host] = max(self.interval, seconds, self._custom.get(host, 0.0))
 
     def wait(self, host: str) -> None:
         with self._lock:
@@ -692,7 +726,10 @@ def canon_url(url: str) -> str:
 
 
 class HttpClient:
-    def __init__(self, max_per_domain: int, url: str | None = None) -> None:
+    """Every request goes through here: disk cache first, then a global cap on requests in
+    flight, per-host pacing, robots.txt and no automatic redirects."""
+
+    def __init__(self, max_per_domain: int, url: str | None = None, cache: DiskCache | None = None) -> None:
         if requests is None:
             raise RuntimeError("requests is not installed: pip install -r requirements.txt")
         self._local = threading.local()     # one Session per thread: Sessions are not thread-safe
@@ -701,6 +738,11 @@ class HttpClient:
         self.throttle = HostThrottle(HTTP_INTERVAL_S)
         self.uas = user_agents(url or contact_url())
         self.robots_cache: dict[str, tuple] = {}
+        self.cache = cache
+        self.network_requests = 0
+        self._slots = threading.BoundedSemaphore(HTTP_GLOBAL_SLOTS)
+        self._lock = threading.Lock()
+        self._ext_robots: dict[str, list] = {}
 
     @property
     def session(self):
@@ -715,43 +757,122 @@ class HttpClient:
     def set_crawl_delay(self, host: str, delay: float) -> None:
         self.throttle.set_interval(host, min(delay, HTTP_MAX_CRAWL_DELAY_S))
 
-    def get(self, domain: str, url: str, rules=None) -> Fetched | None:
-        """GET with per-domain cap, per-host pacing, robots check on every hop."""
-        for _hop in range(4):
-            if self.counts[domain] >= self.max:
-                return None
-            p = urlparse(url)
-            if p.scheme not in ("http", "https") or not host_in_domain(p.hostname, domain):
-                return None
-            path = (p.path or "/") + (f"?{p.query}" if p.query else "")
-            if rules is not None and not robots_allows(rules, path):
-                return None
-            self.counts[domain] += 1
-            self.throttle.wait(p.hostname)
-            headers = {
-                "User-Agent": random.choice(self.uas),
-                "Accept": "text/html,text/plain;q=0.9,*/*;q=0.5",
-                "Accept-Language": "en",
-            }
+    def _one(self, url: str, kind: str, accept: str, max_bytes: int, max_seconds: float,
+             convert=None) -> dict | None:
+        """One hop: from the cache if present, else one network request (then cached)."""
+        key = f"{kind}:{url}"
+        if self.cache is not None:
+            hit = self.cache.get(key)
+            if hit is not None:
+                return hit
+        host = urlparse(url).hostname or ""
+        self.throttle.wait(host)
+        headers = {"User-Agent": random.choice(self.uas), "Accept": accept, "Accept-Language": "en"}
+        with self._slots:
+            with self._lock:
+                self.network_requests += 1
             try:
                 r = self.session.get(url, headers=headers, timeout=HTTP_TIMEOUT,
                                      stream=True, allow_redirects=False)
             except requests.RequestException:
                 return None
             try:
+                header = r.headers.get("Content-Type", "")
+                ctype = header.split(";")[0].strip().lower()
+                res = {"url": url, "status": r.status_code, "ctype": ctype, "text": "", "location": ""}
                 if r.is_redirect and r.headers.get("Location"):
-                    url = urljoin(url, r.headers["Location"])
-                    continue
-                body = _read_limited(r)
+                    res["location"] = urljoin(url, r.headers["Location"])
+                else:
+                    size = r.headers.get("Content-Length", "")
+                    if size.isdigit() and int(size) > max_bytes:
+                        res["too_large"] = True
+                    else:
+                        body = _read_limited(r, max_bytes, max_seconds)
+                        if convert is not None:
+                            if len(body) >= max_bytes:
+                                res["too_large"] = True      # a cut-off document is unreadable
+                            elif 200 <= r.status_code < 300:
+                                res["text"] = convert(body, ctype) or ""
+                        else:
+                            res["text"] = decode_body(body, r.encoding if "charset" in header.lower() else None)
             except requests.RequestException:
                 return None
             finally:
                 r.close()
-            header = r.headers.get("Content-Type", "")
-            ctype = header.split(";")[0].strip().lower()
-            return Fetched(url=url, status=r.status_code, ctype=ctype,
-                           text=decode_body(body, r.encoding if "charset" in header.lower() else None))
+        if self.cache is not None and res["status"] < 500:
+            self.cache.put(key, res)
+        return res
+
+    def _follow(self, url: str, check, kind: str, accept: str, max_bytes: int, max_seconds: float,
+                convert=None) -> Fetched | None:
+        for _hop in range(4):
+            if not check(url):
+                return None
+            res = self._one(url, kind, accept, max_bytes, max_seconds, convert)
+            if res is None:
+                return None
+            if res.get("location"):
+                url = res["location"]
+                continue
+            return Fetched(url=url, status=res["status"], ctype=res.get("ctype", ""), text=res.get("text", ""))
         return None
+
+    def get(self, domain: str, url: str, rules=None) -> Fetched | None:
+        """GET a page of the site: per-domain cap, per-host pacing, robots check on every hop.
+        Cached hops still count against the cap, so a cached run behaves like the first one."""
+        def check(u: str) -> bool:
+            if self.counts[domain] >= self.max:
+                return False
+            p = urlparse(u)
+            if p.scheme not in ("http", "https") or not host_in_domain(p.hostname, domain):
+                return False
+            if rules is not None and not robots_allows(rules, _path_of(p)):
+                return False
+            self.counts[domain] += 1
+            return True
+        return self._follow(url, check, "page", "text/html,text/plain;q=0.9,*/*;q=0.5",
+                            HTTP_MAX_BYTES, HTTP_MAX_SECONDS)
+
+    def get_document(self, domain: str, url: str, rules, convert, max_bytes: int) -> Fetched | None:
+        """GET a document of the site (PDF). Not counted against the page cap: the caller caps
+        documents per domain. `convert(body, ctype)` turns bytes into text; text is cached."""
+        def check(u: str) -> bool:
+            p = urlparse(u)
+            return p.scheme in ("http", "https") and host_in_domain(p.hostname, domain) and \
+                (rules is None or robots_allows(rules, _path_of(p)))
+        return self._follow(url, check, "doc", "application/pdf,*/*;q=0.5", max_bytes, DOC_MAX_SECONDS, convert)
+
+    def external_rules(self, origin: str) -> list:
+        """robots.txt rules for a host outside the crawled site (directories, portals, APIs)."""
+        if origin in self._ext_robots:
+            return self._ext_robots[origin]
+        res = self._one(origin + "/robots.txt", "page", "text/plain,*/*;q=0.5", HTTP_MAX_BYTES, HTTP_MAX_SECONDS)
+        if res is None or res["status"] >= 500 or res["status"] in (401, 403) or res.get("location"):
+            rules = list(DISALLOW_ALL)           # unreachable or forbidden: stay out
+        elif 200 <= res["status"] < 300 and "html" not in res.get("ctype", ""):
+            rules, delay = parse_robots_full(res.get("text", ""))
+            if delay:
+                self.set_crawl_delay(urlparse(origin).hostname, delay)
+        else:
+            rules = []
+        self._ext_robots[origin] = rules
+        return rules
+
+    def get_external(self, url: str, interval: float, convert=None, max_bytes: int = HTTP_MAX_BYTES) -> Fetched | None:
+        """GET from another site at `interval` seconds per host, robots.txt checked per hop."""
+        def check(u: str) -> bool:
+            p = urlparse(u)
+            if p.scheme not in ("http", "https") or not p.hostname:
+                return False
+            self.throttle.set_interval(p.hostname, interval)
+            return robots_allows(self.external_rules(f"{p.scheme}://{p.netloc}"), _path_of(p))
+        accept = "text/html,application/json,application/pdf;q=0.9,*/*;q=0.5"
+        return self._follow(url, check, "ext", accept, max_bytes, DOC_MAX_SECONDS if convert else HTTP_MAX_SECONDS,
+                            convert)
+
+
+def _path_of(p) -> str:
+    return (p.path or "/") + (f"?{p.query}" if p.query else "")
 
 
 def decode_body(body: bytes, declared: str | None) -> str:
@@ -767,12 +888,12 @@ def decode_body(body: bytes, declared: str | None) -> str:
         return body.decode("cp1252", errors="replace")
 
 
-def _read_limited(r) -> bytes:
+def _read_limited(r, max_bytes: int = HTTP_MAX_BYTES, max_seconds: float = HTTP_MAX_SECONDS) -> bytes:
     chunks, size, started = [], 0, time.monotonic()
     for chunk in r.iter_content(16384):
         chunks.append(chunk)
         size += len(chunk)
-        if size >= HTTP_MAX_BYTES or time.monotonic() - started > HTTP_MAX_SECONDS:
+        if size >= max_bytes or time.monotonic() - started > max_seconds:
             break
     return b"".join(chunks)
 
@@ -786,7 +907,10 @@ class Harvest:
     origin: str | None = None
     company: str = ""
     emails: dict = field(default_factory=dict)      # email -> source URL
-    phones: list = field(default_factory=list)
+    phone_records: list = field(default_factory=list)   # phones.Record from every source
+    phone_sources: frozenset = frozenset()          # sources enabled for this run (empty = phones off)
+    pdf_links: list = field(default_factory=list)   # same-site PDFs seen while crawling
+    listing_links: list = field(default_factory=list)   # IndiaMART / TradeIndia pages the site links to
     people: dict = field(default_factory=dict)      # (first, last) -> Person
     linkedin: set = field(default_factory=set)
     security: dict = field(default_factory=dict)
@@ -899,8 +1023,19 @@ def process_page(h: Harvest, page: Fetched, origin: str) -> list[str]:
             h.company = re.sub(r"\s+", " ", meta["content"]).strip()[:80]
 
     people = [p for p in (person_from_jsonld(n, t, page.url, team_page) for n, t in jsonld_people(soup)) if p]
+    company = h.company or default_company(h.domain)
+    if "onpage" in h.phone_sources:
+        h.phone_records += onpage.scan_scripts(soup, page.url, h.domain, company)
     for tag in soup(["script", "style", "noscript", "template", "svg"]):
         tag.decompose()
+    if "documents" in h.phone_sources:
+        for u in documents.pdf_links(soup, page.url, h.domain, host_in_domain):
+            if u not in h.pdf_links:
+                h.pdf_links.append(u)
+    if "directories" in h.phone_sources:
+        for u in directories.listing_links(soup, page.url):
+            if u not in h.listing_links:
+                h.listing_links.append(u)
 
     links: list[str] = []
     origin_netloc = urlparse(origin).netloc.lower()
@@ -911,9 +1046,7 @@ def process_page(h: Harvest, page: Fetched, origin: str) -> list[str]:
             for addr in unquote(href[7:].split("?", 1)[0]).split(","):
                 h.add_email(addr, page.url)
         elif low.startswith("tel:"):
-            ph = clean_phone(href[4:])
-            if ph and ph not in h.phones:
-                h.phones.append(ph)
+            continue                        # phones: onpage.scan_dom below
         else:
             absu = urljoin(page.url, href)
             p = urlparse(absu)
@@ -932,6 +1065,9 @@ def process_page(h: Harvest, page: Fetched, origin: str) -> list[str]:
 
     people += extract_people(lines, on_team_page=team_page, source=page.url)
     names = [p.full for p in people]
+    if "onpage" in h.phone_sources:
+        known = tuple(dict.fromkeys(names + [p.full for p in h.people.values()]))
+        h.phone_records += onpage.scan_dom(soup, page.url, h.domain, company, known)
     for p in people[:60]:
         card = find_card(soup, p, [n for n in names if n != p.full])
         if card is None:
@@ -942,8 +1078,6 @@ def process_page(h: Harvest, page: Fetched, origin: str) -> list[str]:
                 addr = unquote(href[7:].split("?", 1)[0]).strip().lower()
                 if EMAIL_RE.fullmatch(addr) and email_in_domain(addr, h.domain) and not is_role(addr):
                     p.email = p.email or addr
-            elif low.startswith("tel:"):
-                p.phone = p.phone or clean_phone(href[4:])
             elif "linkedin.com/in/" in low:
                 p.linkedin = p.linkedin or normalize_linkedin(href)
         if not p.email:
@@ -961,8 +1095,18 @@ def process_page(h: Harvest, page: Fetched, origin: str) -> list[str]:
     return links
 
 
-def harvest_domain(domain: str, http) -> Harvest:
-    h = Harvest(domain=domain)
+@dataclass
+class PhoneOptions:
+    sources: frozenset = frozenset(sources.DEFAULT)   # empty = phone harvesting off
+    max_pdfs: int = 25
+    deadline: float | None = None                 # monotonic time; checked before each PDF
+    carrier: CarrierLookup | None = None
+    vertical: str = ""
+
+
+def harvest_domain(domain: str, http, opts: PhoneOptions | None = None) -> Harvest:
+    opts = opts or PhoneOptions()
+    h = Harvest(domain=domain, phone_sources=frozenset(opts.sources))
     origin, rules = load_robots(domain, http)
     h.origin = origin
     if origin is None:
@@ -977,11 +1121,8 @@ def harvest_domain(domain: str, http) -> Harvest:
         for e in h.security["emails"]:
             h.add_email(e, sec.url)
             h.role_emails.add(e)
-        for c in h.security["contact"]:
-            if c.lower().startswith("tel:"):
-                ph = clean_phone(c[4:])
-                if ph and ph not in h.phones:
-                    h.phones.append(ph)
+        if "onpage" in h.phone_sources:
+            h.phone_records += onpage.security_txt_records(h.security["contact"], sec.url, domain)
 
     pgp = http.get(domain, origin + "/.well-known/openpgpkey/", rules)
     if pgp and pgp.status == 200:
@@ -1003,7 +1144,25 @@ def harvest_domain(domain: str, http) -> Harvest:
         for link in process_page(h, page, origin):
             if canon_url(link) not in seen and link not in queue:
                 queue.append(link)
+    harvest_phone_extras(h, http, rules, opts)
     return h
+
+
+def harvest_phone_extras(h: Harvest, http, rules, opts: PhoneOptions) -> None:
+    """Sources beyond the HTML pages: the site's PDFs, its directory listings, registries."""
+    company = h.company or default_company(h.domain)
+    known = tuple(p.full for p in h.people.values())
+    if "documents" in h.phone_sources and h.pdf_links and opts.max_pdfs > 0 and hasattr(http, "get_document"):
+        recs, n = documents.scan(h.domain, h.pdf_links, http, rules, company, known, opts.max_pdfs,
+                                 opts.deadline, log=lambda m: log(f"[{dlabel(h.domain)}] {m}"))
+        h.phone_records += recs
+        if n:
+            log(f"[{dlabel(h.domain)}] read {n} PDF(s)")
+    if hasattr(http, "get_external"):
+        if "directories" in h.phone_sources and h.listing_links:
+            h.phone_records += directories.scan(h.domain, h.listing_links, http, company, opts.deadline)
+        if "registry" in h.phone_sources and opts.vertical:
+            h.phone_records += registry.scan(opts.vertical, company, h.domain, http)
 
 
 # --------------------------------------------------------------------------
@@ -1240,16 +1399,55 @@ def default_company(domain: str) -> str:
     return domain.split(".", 1)[0].replace("-", " ").title()
 
 
-def build_leads(h: Harvest, dmarc: str, mx: list[str] | None) -> list[Lead]:
+def phone_leads(assigned: phones.Assigned, used: set, dmarc: str = "", default_domain: str = "",
+                default_company_name: str = "") -> list[Lead]:
+    """Rows for phone records not already attached to a person row.
+    people.csv: A/B (and C when the domain has no A/B); company.csv: every C; unbound.csv: every D."""
+    leads: list[Lead] = []
+
+    def row_for(r: phones.Record, status: str) -> dict:
+        return make_row(first=r.first, last=r.last, title=r.title,
+                        company=r.company or default_company_name, domain=r.domain or default_domain,
+                        status=status, dmarc=dmarc, confidence=phones.TIER_CONFIDENCE.get(r.tier, 0.3),
+                        source=f"{r.source_url}; phone={r.source}", **phones.phone_fields(r))
+
+    for r in assigned.people:
+        if id(r) in used:
+            continue
+        leads.append(Lead(row_for(r, "name_only" if r.named else "role"), "people"))
+    for r in assigned.company:
+        leads.append(Lead(row_for(r, "name_only" if r.named else "role"), "company"))
+    for r in assigned.unbound:
+        leads.append(Lead(row_for(r, "name_only" if r.named else "role"), "unbound"))
+    return leads
+
+
+def assign_phones(h: Harvest, carrier: CarrierLookup | None = None) -> phones.Assigned:
+    recs = phones.dedupe_records(h.phone_records)
+    if carrier is not None:
+        carrier.enrich(recs)
+    return phones.assign(recs)
+
+
+def build_leads(h: Harvest, dmarc: str, mx: list[str] | None,
+                assigned: phones.Assigned | None = None) -> list[Lead]:
     company = h.company or default_company(h.domain)
-    phone0 = h.phones[0] if h.phones else ""
     people = sorted(h.people.values(), key=lambda p: (-p.confidence, p.last, p.first))
     leads: list[Lead] = []
+    if assigned is None:
+        assigned = assign_phones(h)
+    # Best person-grade phone per name: A, then B, then C (C only reaches here when the
+    # domain has no A or B; assign() already applied that rule).
+    by_name: dict[tuple, phones.Record] = {}
+    for r in assigned.people:
+        if r.named:
+            by_name.setdefault(r.name_key(), r)
+    used: set[int] = set()
 
     personal: dict[str, str] = {}
     for email, src in sorted(h.emails.items()):
         if is_role(email) or email in h.role_emails:
-            leads.append(Lead(make_row(email=email, company=company, domain=h.domain, phone=phone0,
+            leads.append(Lead(make_row(email=email, company=company, domain=h.domain,
                                        status="role", dmarc=dmarc, confidence=1.0, source=src), "people"))
         else:
             personal[email] = src
@@ -1260,9 +1458,9 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None) -> list[Lead]:
             pat = infer_pattern(p.first, p.last, p.email.split("@")[0])
             if pat:
                 learned[pat] += 1
-    assigned = {p.email for p in people if p.email}
+    claimed = {p.email for p in people if p.email}
     for email, src in list(personal.items()):
-        if email in assigned:
+        if email in claimed:
             personal.pop(email)
             continue
         for p in people:
@@ -1287,8 +1485,15 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None) -> list[Lead]:
         cands = [p.email] if p.email else permutations(p.first, p.last, h.domain, pattern)
         how = "published" if p.email else f"guessed:{pattern or pattern_order(h.domain)[0]}"
         row = make_row(first=p.first, last=p.last, title=p.title, company=company, domain=h.domain,
-                       linkedin=p.linkedin, phone=p.phone, dmarc=dmarc, confidence=conf,
+                       linkedin=p.linkedin, dmarc=dmarc, confidence=conf,
                        source=f"{p.source}; email={how}")
+        rec = by_name.get((phones._key(p.first), phones._key(p.last)))
+        if rec is not None:
+            used.add(id(rec))
+            row.update(phones.phone_fields(rec))
+            if rec.tier in ("A", "B") and target == "review":
+                target = "people"           # a personal mobile next to the name is strong evidence
+            row["confidence"] = f"{max(conf, phones.TIER_CONFIDENCE.get(rec.tier, 0)):.2f}"
         verify = False
         if not cands or (mx == [] and not p.email):
             row["status"] = "name_only"
@@ -1297,6 +1502,7 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None) -> list[Lead]:
             verify = target == "people" and n_verify < MAX_VERIFY_PER_DOMAIN
             n_verify += verify
         leads.append(Lead(row, target, cands, verify))
+    leads += phone_leads(assigned, used, dmarc, h.domain, company)
     return leads
 
 
@@ -1304,7 +1510,9 @@ def route_leads(leads: list[Lead]) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {name: [] for name in CSV_FILES}
     for l in leads:
         status = l.row["status"]
-        if l.target == "review":
+        if l.target in ("company", "unbound"):
+            out[f"{l.target}.csv"].append(l.row)
+        elif l.target == "review":
             out["review.csv"].append(l.row)
         elif status == "catchall":
             out["catchall.csv"].append(l.row)
@@ -1328,6 +1536,8 @@ class Outputs:
             if not p.exists() or p.stat().st_size == 0:
                 with open(p, "w", newline="", encoding="utf-8") as fh:
                     csv.DictWriter(fh, FIELDS, lineterminator="\n").writeheader()
+            elif csv_header(p) != FIELDS:
+                write_csv_atomic(p, read_csv_rows(p))     # older file: add the new columns
         (self.dir / DONE_FILE).touch(exist_ok=True)
 
     def append(self, name: str, rows: list[dict]) -> None:
@@ -1351,6 +1561,11 @@ class Outputs:
     def mark_done(self, domain: str) -> None:
         with open(self.dir / DONE_FILE, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(domain + "\n")
+
+
+def csv_header(path: Path) -> list[str]:
+    with open(path, newline="", encoding="utf-8") as fh:
+        return next(csv.reader(fh), [])
 
 
 def read_csv_rows(path: Path) -> list[dict]:
@@ -1488,21 +1703,40 @@ def verify_pending(out_dir: str | Path, verifier: Verifier, pool, dns_fn=dns_loo
 # --------------------------------------------------------------------------
 # Domain pipeline
 # --------------------------------------------------------------------------
+def tier_counts(assigned: phones.Assigned) -> str:
+    c = Counter(r.tier for r in assigned.people + assigned.company + assigned.unbound)
+    return " ".join(f"{t}={c.get(t, 0)}" for t in "ABCD")
+
+
 def process_domain(domain: str, http, dns_fn=dns_lookup, verifier: Verifier | None = None,
-                   pool=None, smtp_cap_s: float = DOMAIN_SMTP_CAP_S) -> dict[str, list[dict]]:
-    h = harvest_domain(domain, http)
+                   pool=None, smtp_cap_s: float = DOMAIN_SMTP_CAP_S,
+                   opts: PhoneOptions | None = None) -> dict[str, list[dict]]:
+    opts = opts or PhoneOptions()
+    h = harvest_domain(domain, http, opts)
     if h.note:
         log(f"[{dlabel(domain)}] {h.note}")
     if h.origin is None:
         return {name: [] for name in CSV_FILES}
     mx, dmarc = dns_fn(domain)
-    leads = build_leads(h, dmarc, mx)
+    assigned = assign_phones(h, opts.carrier)
+    leads = build_leads(h, dmarc, mx, assigned)
     if verifier is not None and pool is not None:
         deadline = time.monotonic() + smtp_cap_s
         verifier.verify_domain(domain, mx, [l for l in leads if l.verify], pool, deadline)
     routed = route_leads(leads)
+    # Counts only: logs of a public repository's runs must never show numbers or names.
     log(f"[{dlabel(domain)}] people={len(routed['people.csv'])} valid={len(routed['valid.csv'])} "
-        f"catchall={len(routed['catchall.csv'])} review={len(routed['review.csv'])}")
+        f"catchall={len(routed['catchall.csv'])} review={len(routed['review.csv'])}"
+        + (f" phones {tier_counts(assigned)}" if h.phone_sources else ""))
+    return routed
+
+
+def run_tenders(path: str, http, deadline: float | None) -> dict[str, list[dict]]:
+    """Standalone pass over saved tender files or a list of tender URLs."""
+    recs, n = tenders.load(path, http, deadline)
+    assigned = phones.assign(recs)
+    routed = route_leads(phone_leads(assigned, set()))
+    log(f"Tenders: read {n} document(s); phones {tier_counts(assigned)}")
     return routed
 
 
@@ -1542,7 +1776,9 @@ def cmd_run(args) -> int:
     if contact_url() == "https://github.com/":
         log("Note: set LEADFORGE_CONTACT_URL so site owners can reach you from the User-Agent.")
 
-    http = HttpClient(args.max_per_domain)
+    cache = None if args.no_cache else DiskCache(args.cache_dir, args.cache_days)
+    http = HttpClient(args.max_per_domain, cache=cache)
+    opts = phone_options(args, start, cache)
     verifier = pool = None
     if mode:
         helo = os.environ.get("LEADFORGE_HELO", "").strip() or socket.getfqdn()
@@ -1572,11 +1808,17 @@ def cmd_run(args) -> int:
             log(f"Budget of {args.budget_minutes} min reached; stopping cleanly. "
                 f"{len(domains) - started} domain(s) left for the next run.")
             return False
-        running[dpool.submit(process_domain, domain, http, dns_lookup, verifier, pool)] = domain
+        running[dpool.submit(process_domain, domain, http, dns_lookup, verifier, pool, opts=opts)] = domain
         started += 1
         return True
 
     try:
+        if "tenders" in opts.sources:
+            if args.tenders:
+                for name, rows in run_tenders(args.tenders, http, opts.deadline).items():
+                    outputs.append(name, rows)
+            else:
+                log("Tenders: no --tenders PATH given, skipped (there is no live portal search; see README).")
         for _ in range(workers):
             if not submit_next():
                 break
@@ -1600,8 +1842,29 @@ def cmd_run(args) -> int:
         dpool.shutdown(wait=True, cancel_futures=True)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
-    log(f"Finished: {processed} domain(s) handled.")
+    stats = f"{getattr(http, 'network_requests', 0)} HTTP request(s)"
+    if cache is not None:
+        stats += f", {cache.hits} answered from cache"
+    if opts.carrier is not None:
+        stats += f", {opts.carrier.used} carrier lookup(s)"
+    log(f"Finished: {processed} domain(s) handled; {stats}.")
     return 0
+
+
+def phone_options(args, start: float, cache) -> PhoneOptions:
+    if not args.phones:
+        return PhoneOptions(sources=frozenset(), max_pdfs=0)
+    chosen = set(sources.parse_only(args.only))
+    if args.no_documents:
+        chosen.discard("documents")
+    if "registry" in chosen and not args.vertical:
+        log("Registry: no --vertical given, skipped (registries are per vertical; see README).")
+    deadline = start + args.budget_minutes * 60 if args.budget_minutes else None
+    carrier = None
+    if args.carrier_sample:
+        carrier = CarrierLookup.from_env(args.carrier_sample, cache, log=log, redact=_add_redaction)
+    return PhoneOptions(sources=frozenset(chosen), max_pdfs=max(0, args.max_pdfs_per_domain),
+                        deadline=deadline, carrier=carrier, vertical=args.vertical or "")
 
 
 def cmd_verify(args) -> int:
@@ -1687,7 +1950,8 @@ def tcp_probe(host: str, port: int, proxy: ProxyConfig | None, timeout: float = 
 
 def cmd_selftest(args) -> int:
     print(f"LeadForge {VERSION} self-test on Python {sys.version.split()[0]}")
-    for mod, pkg in (("requests", "requests"), ("bs4", "beautifulsoup4"), ("dns", "dnspython"), ("socks", "PySocks")):
+    for mod, pkg in (("requests", "requests"), ("bs4", "beautifulsoup4"), ("dns", "dnspython"), ("socks", "PySocks"),
+                     ("phonenumbers", "phonenumbers"), ("pdfplumber", "pdfplumber")):
         print(f"  dependency {pkg}: {'ok' if importlib.util.find_spec(mod) else 'MISSING'}")
     proxy = load_proxy(args)
     raw_set = bool(os.environ.get("SOCKS5_PROXY", "").strip()) and args.proxy_env
@@ -1715,8 +1979,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-smtp", action="store_true", help="verify over direct port 25 when no proxy is set")
     p.add_argument("--budget-minutes", type=int, default=None, help="stop cleanly before a domain once exceeded")
     p.add_argument("--max-per-domain", type=int, default=12, help="HTTP request cap per domain (default 12)")
-    p.add_argument("--workers", type=int, default=4,
-                   help="sites crawled at the same time (default 4, max 16); per-site limits still apply")
+    p.add_argument("--workers", type=int, default=8,
+                   help="sites crawled at the same time (default 8, max 16); per-site limits still apply "
+                        f"and at most {HTTP_GLOBAL_SLOTS} requests are in flight at once")
+    ph = p.add_argument_group("phones")
+    ph.add_argument("--phones", action=argparse.BooleanOptionalAction, default=True,
+                    help="harvest phone numbers (default on; --no-phones turns it off)")
+    ph.add_argument("--only", metavar="A,B", default=None,
+                    help=f"phone sources to run, from {','.join(sources.ALL)} (default {','.join(sources.DEFAULT)})")
+    ph.add_argument("--no-documents", action="store_true", help="do not read the site's PDFs")
+    ph.add_argument("--max-pdfs-per-domain", type=int, default=25, help="PDFs read per site (default 25)")
+    ph.add_argument("--carrier-sample", type=int, nargs="?", const=100, default=0, metavar="N",
+                    help="look up the line type of up to N (max 100) bound numbers via numverify; "
+                         "needs NUMVERIFY_KEY; calibration only")
+    ph.add_argument("--tenders", metavar="PATH",
+                    help="with --only tenders: a folder of saved tender files or a .txt of tender URLs")
+    ph.add_argument("--vertical", choices=sorted(registry.VERTICALS),
+                    help="with --only registry: which registry to query (healthcare = US NPPES)")
+    ph.add_argument("--cache-dir", default=os.environ.get("LEADFORGE_CACHE_DIR", CACHE_DIR),
+                    help=f"disk cache of fetched URLs (default {CACHE_DIR})")
+    ph.add_argument("--cache-days", type=float, default=30, help="cache entries older than this are refetched")
+    ph.add_argument("--no-cache", action="store_true", help="do not read or write the disk cache")
     p.add_argument("--proxy-env", action="store_true", help="read SOCKS5_PROXY from the environment")
     p.add_argument("--plan", metavar="DIR", help="workflow helper: write batch files to DIR and print the matrix")
     p.add_argument("--max-domains", type=int, default=300, help="--plan: cap on domains (default 300)")
@@ -1748,6 +2031,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-per-domain must be at least 3")
     if args.no_smtp and args.force_smtp:
         parser.error("--no-smtp and --force-smtp cannot be combined")
+    try:
+        sources.parse_only(args.only)
+    except ValueError as e:
+        parser.error(str(e))
+    if not 0 <= args.carrier_sample <= 100:
+        parser.error("--carrier-sample must be between 0 and 100")
     return cmd_run(args)
 
 
