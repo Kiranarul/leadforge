@@ -1,0 +1,2 @@
+# One bare domain per line, e.g. example.com or example.co.in
+# Lines starting with # are ignored. Scheme, "www." and paths are stripped.

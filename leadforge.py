@@ -1,0 +1,1595 @@
+#!/usr/bin/env python3
+"""LeadForge: harvest publicly published decision-maker contacts from company
+websites and, when an SMTP path exists, verify the addresses.
+
+Read README.md before running this. It covers the port-25 limitation, the
+legal position and what the tool deliberately does not do.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import csv
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import re
+import secrets
+import smtplib
+import socket
+import sys
+import threading
+import time
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+try:  # Imported softly so --plan, --merge-from and --selftest work without them.
+    import requests
+except ImportError:  # pragma: no cover
+    requests = None
+try:
+    from bs4 import BeautifulSoup
+except ImportError:  # pragma: no cover
+    BeautifulSoup = None
+
+VERSION = "1.0.0"
+
+# --------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------
+FIELDS = [
+    "email", "first", "last", "title", "company", "domain", "linkedin", "phone",
+    "status", "dmarc", "confidence", "source", "verified_at",
+]
+STATUSES = frozenset(
+    {"valid", "catchall", "greylist", "invalid", "name_only", "role", "unverified"}
+)
+CSV_FILES = ("people.csv", "valid.csv", "catchall.csv", "review.csv")
+DONE_FILE = "done.txt"
+NEW_FILE = "new-leads.csv"          # rows added by the latest publish merge only
+NEW_SOURCES = ("people.csv", "catchall.csv")
+
+CONFIDENCE_THRESHOLD = 0.6
+MAX_VERIFY_PER_DOMAIN = 25          # people per domain sent to SMTP; the rest stay unverified
+DOMAIN_SMTP_CAP_S = 8 * 60          # hard cap on SMTP time for one domain
+HTTP_INTERVAL_S = 2.0               # 1 request per 2 s per host
+HTTP_MAX_CRAWL_DELAY_S = 20.0
+HTTP_TIMEOUT = (5, 10)              # connect, read
+HTTP_MAX_BYTES = 2_000_000
+HTTP_MAX_SECONDS = 20
+SMTP_TIMEOUT_S = 20
+SMTP_CONNECT_GAP_S = 0.4
+SMTP_CONNECT_JITTER_S = 0.3
+SMTP_WORKERS = 3
+SMTP_PER_MX = 2
+SMTP_RETRIES = 2
+SMTP_RETRY_SLEEP_S = 60
+SMTP_BREAKER = 5                    # consecutive connection failures before SMTP is switched off
+SELFTEST_HOST = "gmail-smtp-in.l.google.com"
+
+ROLE_LOCALPARTS = frozenset({
+    # Required by the brief.
+    "info", "it", "sales", "support", "admin", "hr", "careers", "press",
+    # Conservative extras: shared mailboxes that never belong to one named person.
+    "abuse", "accounts", "billing", "compliance", "contact", "contactus", "dpo",
+    "enquiries", "enquiry", "grievance", "hello", "help", "helpdesk", "hostmaster",
+    "investor", "investors", "jobs", "legal", "mail", "marketing", "media", "noc",
+    "no-reply", "noreply", "office", "partners", "postmaster", "privacy",
+    "recruitment", "security", "soc", "team", "webmaster",
+})
+
+TITLE_RE = re.compile(
+    r"\b(?:ciso|cio|cto|vp|director|head of|manager|lead|architect|soc|devsecops|grc|"
+    r"dpo|information security|infosec)\b",
+    re.I,
+)
+SENIOR_RE = re.compile(r"\b(?:ciso|cio|cto|vp|vice president|director|head of|dpo|chief)\b", re.I)
+TEAM_LINK_RE = re.compile(r"team|leadership|about|staff|people", re.I)
+EMAIL_RE = re.compile(
+    r"(?<![\w.+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![\w-])"
+)
+LINKEDIN_RE = re.compile(r"linkedin\.com/in/([A-Za-z0-9_%-]{2,100})", re.I)
+HONORIFIC_RE = re.compile(r"^(?:dr|mr|mrs|ms|miss|prof|shri|smt|sri)\.?\s+", re.I)
+LEADING_SEP_RE = re.compile(r"^[\s,|:;–—•·()-]+")
+PHONE_OK_RE = re.compile(r"\+?[\d\s().-]{7,25}")
+SKIP_LINK_RE = re.compile(r"\.(?:pdf|jpe?g|png|gif|svg|webp|zip|docx?|xlsx?|pptx?|mp4|mp3)$", re.I)
+SMTP_BLOCK_RE = re.compile(
+    r"block|spam|policy|reputation|denied|listed|rbl|dnsbl|blacklist|not allowed|refused|"
+    r"access denied|client host",
+    re.I,
+)
+SEED_PATHS = ("/", "/contact", "/about", "/team", "/leadership", "/security")
+DISALLOW_ALL = ("/",)
+BLOCK_TAGS = [
+    "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt",
+    "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "li", "main", "nav", "ol", "p", "section", "table", "td", "th", "tr", "ul",
+]
+
+# Capitalised words that look like name tokens but are not names.
+NAME_STOPWORDS = frozenset("""
+about account address advisor advisory analyst and application architect audit board
+bengaluru bangalore building business call careers center centre chief cloud co company
+compliance consultant contact copyright corporate corporation customer cyber data defense
+defence delhi department development digital director directors email engineer engineering
+executive finance floor follow founder global governance group head home human inc india
+information infrastructure intelligence join lead leadership learn legal limited linkedin llc
+ltd management manager managing marketing media meet member members more mumbai network new
+news office officer operations our partner people phone platform policy president privacy
+private product products profile pvt read resources response risk road sales security senior
+services solutions specialist staff street success suite support team technology the threat
+twitter us vice view welcome with york
+""".split())
+
+PATTERNS = {
+    "first.last": lambda f, l: f"{f}.{l}",
+    "first": lambda f, l: f,
+    "firstlast": lambda f, l: f"{f}{l}",
+    "flast": lambda f, l: f"{f[0]}{l}",
+    "f.last": lambda f, l: f"{f[0]}.{l}",
+    "first_last": lambda f, l: f"{f}_{l}",
+    "firstl": lambda f, l: f"{f}{l[0]}",
+    "last.first": lambda f, l: f"{l}.{f}",
+}
+ORDER_IN = ("first.last", "first", "firstlast", "flast", "f.last", "first_last")
+ORDER_DEFAULT = ("f.last", "first.last", "flast", "first", "firstlast", "first_last")
+
+RELATION_WEIGHT = {"same_line": 0.30, "next_line": 0.30, "prev_line": 0.15, "jsonld": 0.35}
+
+# --------------------------------------------------------------------------
+# Logging with secret redaction
+# --------------------------------------------------------------------------
+_REDACT: list[str] = []
+
+
+def _add_redaction(value: str | None) -> None:
+    if value and len(value) >= 3 and value not in _REDACT:
+        _REDACT.append(value)
+        _REDACT.sort(key=len, reverse=True)
+
+
+def redact(text: str) -> str:
+    for value in _REDACT:
+        text = text.replace(value, "***")
+    return text
+
+
+def log(msg: str) -> None:
+    print(redact(str(msg)), file=sys.stderr, flush=True)
+
+
+def dlabel(domain: str) -> str:
+    """Domain as shown in logs. LEADFORGE_MASK_DOMAINS=1 hides the target list in public logs."""
+    if os.environ.get("LEADFORGE_MASK_DOMAINS", "") == "1":
+        return "d:" + hashlib.sha256(domain.encode()).hexdigest()[:10]
+    return domain
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+# --------------------------------------------------------------------------
+# Pure helpers: domains, robots.txt, security.txt
+# --------------------------------------------------------------------------
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
+
+
+def normalize_domain(raw: str) -> str | None:
+    """Turn a line from domains.txt into a bare lowercase domain, or None."""
+    s = raw.split("#", 1)[0].strip().lower()
+    if not s:
+        return None
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", s)
+    s = s.split("/", 1)[0].split("?", 1)[0].split(":", 1)[0].rstrip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    return s if _DOMAIN_RE.match(s) else None
+
+
+def load_domains(path: str | Path) -> list[str]:
+    seen: dict[str, None] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        d = normalize_domain(line)
+        if d:
+            seen.setdefault(d, None)
+    return list(seen)
+
+
+def plan_batches(domains: list[str], done: set[str], max_domains: int, batch_size: int) -> list[list[str]]:
+    """Drop finished domains, cap the total, split into batches."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    todo = [d for d in domains if d not in done][: max(0, max_domains)]
+    return [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
+
+
+def budget_exceeded(start: float, now: float, budget_minutes: int | None) -> bool:
+    return bool(budget_minutes) and (now - start) >= budget_minutes * 60
+
+
+def parse_robots_full(text: str, agents: tuple[str, ...] = ("*", "leadforge")) -> tuple[list[str], float | None]:
+    """Return (disallow patterns, crawl-delay) for groups matching our agents.
+
+    Groups for "*" and for "leadforge" are merged, which is stricter than
+    picking one group.
+    """
+    wanted = {a.lower() for a in agents}
+    rules: list[str] = []
+    delay: float | None = None
+    group: list[str] = []
+    in_rules = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key, val = key.strip().lower(), val.strip()
+        if key == "user-agent":
+            if in_rules:
+                group, in_rules = [], False
+            group.append(val.lower())
+            continue
+        if key in ("disallow", "allow", "crawl-delay"):
+            in_rules = True
+            if not any(a in wanted for a in group):
+                continue
+            if key == "disallow" and val:
+                rules.append(val)
+            elif key == "crawl-delay":
+                try:
+                    d = float(val)
+                    delay = d if delay is None else max(delay, d)
+                except ValueError:
+                    pass
+    return rules, delay
+
+
+def parse_robots(text: str) -> list[str]:
+    return parse_robots_full(text)[0]
+
+
+@lru_cache(maxsize=4096)
+def _robots_regex(pattern: str) -> re.Pattern:
+    anchored = pattern.endswith("$")
+    core = pattern[:-1] if anchored else pattern
+    rx = "".join(".*" if c == "*" else re.escape(c) for c in core)
+    return re.compile(rx + ("$" if anchored else ""))
+
+
+def robots_allows(rules, path: str) -> bool:
+    if not path.startswith("/"):
+        path = "/" + path
+    return not any(_robots_regex(p).match(path) for p in rules)
+
+
+def parse_security_txt(text: str) -> dict:
+    """Parse an RFC 9116 security.txt, including PGP clear-signed files."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if any(l.startswith("-----BEGIN PGP SIGNED MESSAGE-----") for l in lines):
+        body, state = [], 0
+        for l in lines:
+            if state == 0:
+                if l.startswith("-----BEGIN PGP SIGNED MESSAGE-----"):
+                    state = 1
+            elif state == 1:
+                if not l.strip():
+                    state = 2
+            elif l.startswith("-----BEGIN PGP SIGNATURE-----"):
+                break
+            else:
+                body.append(l[2:] if l.startswith("- ") else l)
+        lines = body
+    fields: dict[str, list[str]] = {}
+    for l in lines:
+        l = l.strip()
+        if not l or l.startswith("#") or ":" not in l:
+            continue
+        k, v = l.split(":", 1)
+        k, v = k.strip().lower(), v.strip()
+        if v:
+            fields.setdefault(k, []).append(v)
+    contacts = fields.get("contact", [])
+    emails = []
+    for c in contacts:
+        cand = unquote(c[7:].split("?", 1)[0]).strip() if c.lower().startswith("mailto:") else c
+        if EMAIL_RE.fullmatch(cand):
+            emails.append(cand.lower())
+    return {"contact": contacts, "hiring": fields.get("hiring", []), "emails": emails, "fields": fields}
+
+
+def parse_dmarc(txt_records: list[str]) -> str:
+    for t in txt_records:
+        if t.strip().lower().startswith("v=dmarc1"):
+            m = re.search(r"(?:^|;)\s*p\s*=\s*([a-z]+)", t, re.I)
+            return f"p={m.group(1).lower()}" if m else "present"
+    return "missing"
+
+
+# --------------------------------------------------------------------------
+# Pure helpers: emails, names, patterns, scoring
+# --------------------------------------------------------------------------
+def email_in_domain(email: str, domain: str) -> bool:
+    d = email.rsplit("@", 1)[-1].lower()
+    return d == domain or d.endswith("." + domain)
+
+
+def extract_emails(text: str, domain: str) -> set[str]:
+    out = set()
+    for m in EMAIL_RE.finditer(text):
+        e = m.group(0).strip(".").lower()
+        local = e.split("@", 1)[0]
+        if local.startswith(".") or local.endswith(".") or ".." in local:
+            continue
+        if email_in_domain(e, domain):
+            out.add(e)
+    return out
+
+
+def is_role(value: str) -> bool:
+    local = value.split("@", 1)[0].lower().split("+", 1)[0]
+    return local in ROLE_LOCALPARTS
+
+
+def is_m365(mx_hosts: list[str] | None) -> bool:
+    return bool(mx_hosts) and mx_hosts[0].lower().rstrip(".").endswith(".mail.protection.outlook.com")
+
+
+def ascii_fold(s: str) -> str:
+    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii").lower()
+
+
+def name_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", ascii_fold(s))
+
+
+def is_indian_domain(domain: str) -> bool:
+    return domain.lower().rstrip(".").endswith(".in")  # covers .co.in, .org.in, ...
+
+
+def pattern_order(domain: str) -> tuple[str, ...]:
+    return ORDER_IN if is_indian_domain(domain) else ORDER_DEFAULT
+
+
+def permutations(first: str, last: str, domain: str, learned: str | None = None, limit: int = 6) -> list[str]:
+    """Candidate addresses for a person, best first, at most `limit` (max 6)."""
+    f, l = name_key(first), name_key(last)
+    if not f or not l:
+        return []
+    order = list(pattern_order(domain))
+    if learned in PATTERNS:
+        order = [learned] + [p for p in order if p != learned]
+    out: list[str] = []
+    for key in order:
+        local = PATTERNS[key](f, l)
+        if not local or is_role(local):
+            continue
+        addr = f"{local}@{domain}"
+        if addr not in out:
+            out.append(addr)
+        if len(out) >= min(limit, 6):
+            break
+    return out
+
+
+def infer_pattern(first: str, last: str, local: str) -> str | None:
+    """Which naming pattern produced `local` for this person, if any."""
+    local = local.lower()
+    f, l = name_key(first), name_key(last)
+    if not f or not l or is_role(local):
+        return None
+    for key, fn in PATTERNS.items():
+        if fn(f, l) == local:
+            return key
+    return None
+
+
+def is_name_token(tok: str) -> bool:
+    t = tok.strip()
+    if not 2 <= len(t) <= 20 or not t[0].isupper() or t.isupper():
+        return False
+    core = t.replace("-", "").replace("'", "").replace("’", "")
+    if not core.isalpha():
+        return False
+    return t.lower() not in NAME_STOPWORDS and not TITLE_RE.fullmatch(t)
+
+
+def split_name(line: str) -> tuple[list[str], str] | None:
+    """If a line starts with a 2-3 token capitalised name, return (tokens, rest)."""
+    s = HONORIFIC_RE.sub("", line.strip())
+    tokens = s.split()
+    for n in (3, 2):
+        if len(tokens) < n:
+            continue
+        cand = tokens[:n]
+        inner_ok = all(not t.endswith((",", ";", ":")) for t in cand[:-1])
+        last = cand[-1].rstrip(",;:")
+        cand = cand[:-1] + [last]
+        if inner_ok and all(is_name_token(t) for t in cand) and not TITLE_RE.search(" ".join(cand)):
+            rest = LEADING_SEP_RE.sub("", " ".join(tokens[n:])).strip()
+            return cand, rest
+    return None
+
+
+def _is_title_line(s: str) -> bool:
+    return bool(s) and len(s) <= 100 and bool(TITLE_RE.search(s)) and split_name(s) is None
+
+
+def score_candidate(relation: str, title: str, on_team_page: bool = False,
+                    has_linkedin: bool = False, has_email: bool = False) -> float:
+    if not title or not TITLE_RE.search(title) or relation not in RELATION_WEIGHT:
+        return 0.0
+    s = 0.35 + RELATION_WEIGHT[relation]
+    if SENIOR_RE.search(title):
+        s += 0.15
+    if on_team_page:
+        s += 0.10
+    if has_linkedin:
+        s += 0.10
+    if has_email:
+        s += 0.10
+    return round(min(s, 1.0), 2)
+
+
+@dataclass
+class Person:
+    first: str
+    last: str
+    title: str
+    relation: str
+    source: str = ""
+    tokens: tuple = ()
+    on_team_page: bool = False
+    linkedin: str = ""
+    phone: str = ""
+    email: str = ""
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.first.lower(), self.last.lower())
+
+    @property
+    def full(self) -> str:
+        return " ".join(self.tokens) if self.tokens else f"{self.first} {self.last}"
+
+    @property
+    def confidence(self) -> float:
+        return score_candidate(self.relation, self.title, self.on_team_page,
+                               bool(self.linkedin), bool(self.email))
+
+
+def _clean_title(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip(" ,;:-|")[:100]
+
+
+def extract_people(lines: list[str], on_team_page: bool = False, source: str = "") -> list[Person]:
+    """Find name/title pairs in page text lines. A title must be adjacent."""
+    found: list[Person] = []
+    for i, line in enumerate(lines):
+        if len(line) > 140:
+            continue
+        sp = split_name(line)
+        if not sp:
+            continue
+        tokens, rest = sp
+        if rest:
+            if len(rest) > 100 or not TITLE_RE.search(rest):
+                continue
+            title, relation = rest, "same_line"
+        else:
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            prv = lines[i - 1] if i > 0 else ""
+            # A title above us that already sits under another bare name belongs to that name.
+            prv_claimed = i > 1 and (split_name(lines[i - 2]) or (None, "x"))[1] == ""
+            if _is_title_line(nxt):
+                title, relation = nxt, "next_line"
+            elif _is_title_line(prv) and not prv_claimed:
+                title, relation = prv, "prev_line"
+            else:
+                continue
+        found.append(Person(first=tokens[0], last=tokens[-1], title=_clean_title(title),
+                            relation=relation, source=source, tokens=tuple(tokens),
+                            on_team_page=on_team_page))
+    return found
+
+
+def person_from_jsonld(name: str, title: str, source: str, on_team_page: bool) -> Person | None:
+    sp = split_name(name)
+    if not sp or sp[1] or not TITLE_RE.search(title or ""):
+        return None
+    tokens = sp[0]
+    return Person(first=tokens[0], last=tokens[-1], title=_clean_title(title), relation="jsonld",
+                  source=source, tokens=tuple(tokens), on_team_page=on_team_page)
+
+
+def slug_matches(slug: str, first: str, last: str) -> bool:
+    parts = set(re.split(r"[-_%.]+", ascii_fold(unquote(slug))))
+    return name_key(first) in parts and name_key(last) in parts
+
+
+def clean_phone(raw: str) -> str:
+    s = re.sub(r"[^\d+()\-.\s]", "", unquote(raw)).strip()
+    digits = re.sub(r"\D", "", s)
+    return re.sub(r"\s+", " ", s) if 7 <= len(digits) <= 15 else ""
+
+
+def normalize_linkedin(url: str) -> str:
+    m = LINKEDIN_RE.search(url)
+    return f"https://www.linkedin.com/in/{m.group(1).lower()}" if m else ""
+
+
+def sanitize_cell(name: str, value) -> str:
+    """Flatten newlines and neutralise spreadsheet formula injection."""
+    v = "" if value is None else str(value)
+    v = v.replace("\r", " ").replace("\n", " ").strip()
+    if name == "phone":
+        return v if PHONE_OK_RE.fullmatch(v) else ""
+    if v[:1] in ("=", "+", "-", "@", "\t"):
+        v = "'" + v
+    return v
+
+
+def make_row(**kw) -> dict:
+    row = {f: "" for f in FIELDS}
+    row.update({k: v for k, v in kw.items() if k in row})
+    if isinstance(row["confidence"], float):
+        row["confidence"] = f"{row['confidence']:.2f}"
+    return row
+
+
+def dedupe_rows(rows: list[dict]) -> list[dict]:
+    """Dedupe on email first, then on first+last+domain. Earlier rows win."""
+    seen_email: set[str] = set()
+    seen_name: set[tuple] = set()
+    out = []
+    for r in rows:
+        email = (r.get("email") or "").strip().lower()
+        first = (r.get("first") or "").strip().lower()
+        last = (r.get("last") or "").strip().lower()
+        nk = (first, last, (r.get("domain") or "").strip().lower()) if first and last else None
+        if (email and email in seen_email) or (nk and nk in seen_name):
+            continue
+        if email:
+            seen_email.add(email)
+        if nk:
+            seen_name.add(nk)
+        out.append(r)
+    return out
+
+
+def sort_key(r: dict) -> tuple:
+    return (r.get("domain", "").lower(), r.get("last", "").lower(), r.get("first", "").lower(),
+            r.get("email", "").lower())
+
+
+# --------------------------------------------------------------------------
+# Proxy and catch-all cache
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ProxyConfig:
+    host: str = field(repr=False)
+    port: int = field(repr=False)
+    username: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
+
+
+def parse_proxy(raw: str | None) -> ProxyConfig | None:
+    """Parse host:port or user:pass@host:port (optional socks5:// prefix)."""
+    if not raw or not raw.strip():
+        return None
+    s = re.sub(r"^socks5h?://", "", raw.strip(), flags=re.I)
+    user = pw = None
+    if "@" in s:
+        cred, s = s.rsplit("@", 1)
+        if ":" not in cred:
+            return None
+        user, pw = cred.split(":", 1)
+        if not user:
+            return None
+    host, sep, port = s.rpartition(":")
+    host = host.strip("[]")
+    if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
+        return None
+    return ProxyConfig(host, int(port), user or None, pw or None)
+
+
+class CatchAllCache:
+    """One catch-all probe per domain, even with concurrent callers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._values: dict[str, str] = {}
+
+    def get(self, domain: str, probe) -> str:
+        with self._lock:
+            lk = self._locks.setdefault(domain, threading.Lock())
+        with lk:
+            if domain not in self._values:
+                self._values[domain] = probe(domain)
+            return self._values[domain]
+
+    def peek(self, domain: str) -> str | None:
+        return self._values.get(domain)
+
+
+# --------------------------------------------------------------------------
+# HTTP client with rate limits
+# --------------------------------------------------------------------------
+@dataclass
+class Fetched:
+    url: str
+    status: int
+    ctype: str
+    text: str
+
+
+class HostThrottle:
+    def __init__(self, interval: float) -> None:
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._next: dict[str, float] = {}
+        self._custom: dict[str, float] = {}
+
+    def set_interval(self, host: str, seconds: float) -> None:
+        with self._lock:
+            self._custom[host] = max(self.interval, seconds)
+
+    def wait(self, host: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next.get(host, 0.0))
+            self._next[host] = slot + self._custom.get(host, self.interval)
+        if slot > now:
+            time.sleep(slot - now)
+
+
+def contact_url() -> str:
+    explicit = os.environ.get("LEADFORGE_CONTACT_URL", "").strip()
+    if explicit:
+        return explicit
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if repo:
+        return f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{repo}"
+    return "https://github.com/"
+
+
+def user_agents(url: str) -> list[str]:
+    # Honest crawler identifiers only; never impersonate a browser.
+    return [
+        f"Mozilla/5.0 (compatible; LeadForge/{VERSION}; +{url})",
+        f"LeadForge/{VERSION} (+{url}; polite crawler, honours robots.txt)",
+        f"Mozilla/5.0 (X11; Linux x86_64; compatible; LeadForge/{VERSION}; +{url})",
+    ]
+
+
+def host_in_domain(host: str | None, domain: str) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return host == domain or host.endswith("." + domain)
+
+
+def origin_of(url: str) -> str:
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}"
+
+
+def canon_url(url: str) -> str:
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc.lower()}{p.path or '/'}"
+
+
+class HttpClient:
+    def __init__(self, max_per_domain: int, url: str | None = None) -> None:
+        if requests is None:
+            raise RuntimeError("requests is not installed: pip install -r requirements.txt")
+        self.session = requests.Session()
+        self.max = max_per_domain
+        self.counts: Counter = Counter()
+        self.throttle = HostThrottle(HTTP_INTERVAL_S)
+        self.uas = user_agents(url or contact_url())
+        self.robots_cache: dict[str, tuple] = {}
+
+    def remaining(self, domain: str) -> int:
+        return self.max - self.counts[domain]
+
+    def set_crawl_delay(self, host: str, delay: float) -> None:
+        self.throttle.set_interval(host, min(delay, HTTP_MAX_CRAWL_DELAY_S))
+
+    def get(self, domain: str, url: str, rules=None) -> Fetched | None:
+        """GET with per-domain cap, per-host pacing, robots check on every hop."""
+        for _hop in range(4):
+            if self.counts[domain] >= self.max:
+                return None
+            p = urlparse(url)
+            if p.scheme not in ("http", "https") or not host_in_domain(p.hostname, domain):
+                return None
+            path = (p.path or "/") + (f"?{p.query}" if p.query else "")
+            if rules is not None and not robots_allows(rules, path):
+                return None
+            self.counts[domain] += 1
+            self.throttle.wait(p.hostname)
+            headers = {
+                "User-Agent": random.choice(self.uas),
+                "Accept": "text/html,text/plain;q=0.9,*/*;q=0.5",
+                "Accept-Language": "en",
+            }
+            try:
+                r = self.session.get(url, headers=headers, timeout=HTTP_TIMEOUT,
+                                     stream=True, allow_redirects=False)
+            except requests.RequestException:
+                return None
+            try:
+                if r.is_redirect and r.headers.get("Location"):
+                    url = urljoin(url, r.headers["Location"])
+                    continue
+                body = _read_limited(r)
+            except requests.RequestException:
+                return None
+            finally:
+                r.close()
+            header = r.headers.get("Content-Type", "")
+            ctype = header.split(";")[0].strip().lower()
+            return Fetched(url=url, status=r.status_code, ctype=ctype,
+                           text=decode_body(body, r.encoding if "charset" in header.lower() else None))
+        return None
+
+
+def decode_body(body: bytes, declared: str | None) -> str:
+    """Use the declared charset; otherwise UTF-8, falling back to cp1252."""
+    if declared:
+        try:
+            return body.decode(declared, errors="replace")
+        except LookupError:
+            pass
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body.decode("cp1252", errors="replace")
+
+
+def _read_limited(r) -> bytes:
+    chunks, size, started = [], 0, time.monotonic()
+    for chunk in r.iter_content(16384):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= HTTP_MAX_BYTES or time.monotonic() - started > HTTP_MAX_SECONDS:
+            break
+    return b"".join(chunks)
+
+
+# --------------------------------------------------------------------------
+# Harvest
+# --------------------------------------------------------------------------
+@dataclass
+class Harvest:
+    domain: str
+    origin: str | None = None
+    company: str = ""
+    emails: dict = field(default_factory=dict)      # email -> source URL
+    phones: list = field(default_factory=list)
+    people: dict = field(default_factory=dict)      # (first, last) -> Person
+    linkedin: set = field(default_factory=set)
+    security: dict = field(default_factory=dict)
+    role_emails: set = field(default_factory=set)   # e.g. security.txt contacts: mailboxes, not people
+    note: str = ""
+
+    def add_email(self, email: str, source: str) -> None:
+        e = email.strip().lower()
+        if EMAIL_RE.fullmatch(e) and email_in_domain(e, self.domain):
+            self.emails.setdefault(e, source)
+
+    def add_person(self, p: Person) -> None:
+        cur = self.people.get(p.key)
+        if cur is None:
+            self.people[p.key] = p
+            return
+        best, other = (p, cur) if p.confidence > cur.confidence else (cur, p)
+        best.linkedin = best.linkedin or other.linkedin
+        best.phone = best.phone or other.phone
+        best.email = best.email or other.email
+        self.people[p.key] = best
+
+
+def load_robots(domain: str, http) -> tuple[str | None, tuple | list]:
+    """Fetch robots.txt once per domain (in-process cache). Returns (origin, rules)."""
+    if domain in http.robots_cache:
+        return http.robots_cache[domain]
+    result: tuple = (None, DISALLOW_ALL)
+    for base in (f"https://{domain}", f"https://www.{domain}", f"http://{domain}"):
+        if http.remaining(domain) <= 0:
+            break
+        f = http.get(domain, base + "/robots.txt", None)
+        if f is None:
+            continue
+        origin = origin_of(f.url)
+        if 200 <= f.status < 300:
+            rules, delay = parse_robots_full(f.text) if "html" not in f.ctype else ([], None)
+            if delay:
+                http.set_crawl_delay(urlparse(origin).hostname, delay)
+        elif f.status in (401, 403):
+            rules = DISALLOW_ALL            # conservative: forbidden robots.txt = stay out
+        elif 400 <= f.status < 500:
+            rules = []                      # RFC 9309: unavailable robots.txt = allowed
+        else:
+            rules = DISALLOW_ALL            # 5xx or redirect loop = stay out
+        result = (origin, rules)
+        break
+    http.robots_cache[domain] = result
+    return result
+
+
+def html_lines(soup) -> list[str]:
+    for tag in list(soup.find_all(BLOCK_TAGS)):
+        if tag.name == "br":
+            tag.replace_with("\n")
+        elif tag.parent is not None:
+            tag.insert_before("\n")
+            tag.insert_after("\n")
+    lines = (re.sub(r"\s+", " ", l).strip() for l in soup.get_text().split("\n"))
+    return [l for l in lines if l]
+
+
+def jsonld_people(soup) -> list[tuple[str, str]]:
+    out = []
+    for s in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
+        try:
+            data = json.loads(s.string or s.get_text() or "")
+        except ValueError:
+            continue
+        stack, visited = [data], 0
+        while stack and visited < 5000:
+            visited += 1
+            o = stack.pop()
+            if isinstance(o, list):
+                stack.extend(o)
+                continue
+            if not isinstance(o, dict):
+                continue
+            t = o.get("@type")
+            types = t if isinstance(t, list) else [t]
+            if "Person" in types and isinstance(o.get("name"), str) and isinstance(o.get("jobTitle"), str):
+                out.append((o["name"], o["jobTitle"]))
+            stack.extend(v for v in o.values() if isinstance(v, (dict, list)))
+    return out
+
+
+def find_card(soup, person: Person, other_names: list[str]):
+    """Smallest element around a person's name that holds only that person."""
+    rx = re.compile(r"\b" + r"\s+".join(re.escape(t) for t in (person.tokens or (person.first, person.last))) + r"\b")
+    node = soup.find(string=rx)
+    if node is None or node.parent is None:
+        return None
+    el = node.parent
+    while el.parent is not None and el.parent.name not in ("body", "html", "[document]"):
+        text = el.parent.get_text(" ", strip=True)
+        if len(text) > 400 or any(o in text for o in other_names):
+            break
+        el = el.parent
+    return el
+
+
+def process_page(h: Harvest, page: Fetched, origin: str) -> list[str]:
+    """Extract contacts from one HTML page; return same-origin team-like links."""
+    soup = BeautifulSoup(page.text, "html.parser")
+    team_page = bool(TEAM_LINK_RE.search(urlparse(page.url).path))
+    if not h.company:
+        meta = soup.find("meta", attrs={"property": "og:site_name"}) or \
+            soup.find("meta", attrs={"name": "application-name"})
+        if meta and meta.get("content"):
+            h.company = re.sub(r"\s+", " ", meta["content"]).strip()[:80]
+
+    people = [p for p in (person_from_jsonld(n, t, page.url, team_page) for n, t in jsonld_people(soup)) if p]
+    for tag in soup(["script", "style", "noscript", "template", "svg"]):
+        tag.decompose()
+
+    links: list[str] = []
+    origin_netloc = urlparse(origin).netloc.lower()
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        low = href.lower()
+        if low.startswith("mailto:"):
+            for addr in unquote(href[7:].split("?", 1)[0]).split(","):
+                h.add_email(addr, page.url)
+        elif low.startswith("tel:"):
+            ph = clean_phone(href[4:])
+            if ph and ph not in h.phones:
+                h.phones.append(ph)
+        else:
+            absu = urljoin(page.url, href)
+            p = urlparse(absu)
+            if "linkedin.com" in (p.hostname or "") and "/in/" in p.path:
+                li = normalize_linkedin(absu)
+                if li:
+                    h.linkedin.add(li)
+            elif p.scheme in ("http", "https") and p.netloc.lower() == origin_netloc \
+                    and not SKIP_LINK_RE.search(p.path) \
+                    and (TEAM_LINK_RE.search(a.get_text(" ", strip=True)) or TEAM_LINK_RE.search(p.path)):
+                links.append(canon_url(absu))
+
+    lines = html_lines(soup)
+    for e in extract_emails("\n".join(lines), h.domain):
+        h.add_email(e, page.url)
+
+    people += extract_people(lines, on_team_page=team_page, source=page.url)
+    names = [p.full for p in people]
+    for p in people[:60]:
+        card = find_card(soup, p, [n for n in names if n != p.full])
+        if card is None:
+            continue
+        for a in card.find_all("a", href=True):
+            href, low = a["href"].strip(), a["href"].strip().lower()
+            if low.startswith("mailto:"):
+                addr = unquote(href[7:].split("?", 1)[0]).strip().lower()
+                if EMAIL_RE.fullmatch(addr) and email_in_domain(addr, h.domain) and not is_role(addr):
+                    p.email = p.email or addr
+            elif low.startswith("tel:"):
+                p.phone = p.phone or clean_phone(href[4:])
+            elif "linkedin.com/in/" in low:
+                p.linkedin = p.linkedin or normalize_linkedin(href)
+        if not p.email:
+            for e in extract_emails(card.get_text(" ", strip=True), h.domain):
+                if not is_role(e):
+                    p.email = e
+                    break
+    for p in people:
+        if not p.linkedin:
+            for li in sorted(h.linkedin):
+                if slug_matches(li.rsplit("/", 1)[-1], p.first, p.last):
+                    p.linkedin = li
+                    break
+        h.add_person(p)
+    return links
+
+
+def harvest_domain(domain: str, http) -> Harvest:
+    h = Harvest(domain=domain)
+    origin, rules = load_robots(domain, http)
+    h.origin = origin
+    if origin is None:
+        h.note = "unreachable"
+        return h
+    if not robots_allows(rules, "/"):
+        h.note = "robots.txt disallows the site root"
+
+    sec = http.get(domain, origin + "/.well-known/security.txt", rules)
+    if sec and sec.status == 200 and "html" not in sec.ctype:
+        h.security = parse_security_txt(sec.text)
+        for e in h.security["emails"]:
+            h.add_email(e, sec.url)
+            h.role_emails.add(e)
+        for c in h.security["contact"]:
+            if c.lower().startswith("tel:"):
+                ph = clean_phone(c[4:])
+                if ph and ph not in h.phones:
+                    h.phones.append(ph)
+
+    pgp = http.get(domain, origin + "/.well-known/openpgpkey/", rules)
+    if pgp and pgp.status == 200:
+        for e in extract_emails(pgp.text, domain):
+            h.add_email(e, pgp.url)
+
+    queue = [origin + p for p in SEED_PATHS]
+    seen: set[str] = set()
+    while queue and http.remaining(domain) > 0:
+        url = queue.pop(0)
+        key = canon_url(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        page = http.get(domain, url, rules)
+        if page is None or page.status != 200 or "html" not in page.ctype:
+            continue
+        seen.add(canon_url(page.url))
+        for link in process_page(h, page, origin):
+            if canon_url(link) not in seen and link not in queue:
+                queue.append(link)
+    return h
+
+
+# --------------------------------------------------------------------------
+# DNS
+# --------------------------------------------------------------------------
+def dns_lookup(domain: str) -> tuple[list[str] | None, str]:
+    """Return (MX hosts by preference or None if lookup failed, DMARC flag)."""
+    try:
+        import dns.exception
+        import dns.resolver
+    except ImportError:
+        return None, ""
+    res = dns.resolver.Resolver()
+    res.lifetime = 6.0
+    try:
+        ans = res.resolve(domain, "MX")
+        recs = sorted((r.preference, str(r.exchange).rstrip(".").lower()) for r in ans)
+        mx: list[str] | None = [h for _, h in recs if h]       # null MX "." -> []
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        mx = []
+    except Exception:
+        mx = None
+    try:
+        ans = res.resolve("_dmarc." + domain, "TXT")
+        dmarc = parse_dmarc([b"".join(r.strings).decode("utf-8", "replace") for r in ans])
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        dmarc = "missing"
+    except Exception:
+        dmarc = ""
+    return mx, dmarc
+
+
+# --------------------------------------------------------------------------
+# SMTP verification (proxy or explicit --force-smtp only)
+# --------------------------------------------------------------------------
+class SmtpUnavailable(Exception):
+    pass
+
+
+class _ProxySMTP(smtplib.SMTP):
+    def __init__(self, proxy: ProxyConfig, **kw) -> None:
+        self._lf_proxy = proxy
+        super().__init__(**kw)
+
+    def _get_socket(self, host, port, timeout):
+        import socks
+        s = socks.socksocket()
+        s.set_proxy(socks.SOCKS5, self._lf_proxy.host, self._lf_proxy.port, rdns=True,
+                    username=self._lf_proxy.username, password=self._lf_proxy.password)
+        s.settimeout(timeout)
+        s.connect((host, port))
+        return s
+
+
+def classify_rcpt(code: int, message: str) -> str:
+    if 200 <= code < 300:
+        return "valid"
+    if 400 <= code < 500:
+        return "retry"
+    if code >= 500 and not SMTP_BLOCK_RE.search(message or ""):
+        return "invalid"
+    return "blocked"
+
+
+@dataclass
+class Lead:
+    row: dict
+    target: str                     # "people" or "review"
+    candidates: list = field(default_factory=list)
+    verify: bool = False
+
+
+class Verifier:
+    def __init__(self, proxy: ProxyConfig | None, helo: str, mail_from: str = "", sleep=time.sleep) -> None:
+        self.proxy = proxy
+        self.helo = helo
+        self.mail_from = mail_from
+        self.sleep = sleep
+        self.catchall = CatchAllCache()
+        self._mx_lock = threading.Lock()
+        self._mx_sems: dict[str, threading.BoundedSemaphore] = {}
+        self._pace_lock = threading.Lock()
+        self._last_connect = 0.0
+        self._err_lock = threading.Lock()
+        self._errors = 0
+        self.disabled = False
+
+    def _mx_sem(self, mx: str) -> threading.BoundedSemaphore:
+        with self._mx_lock:
+            return self._mx_sems.setdefault(mx, threading.BoundedSemaphore(SMTP_PER_MX))
+
+    def _pace(self) -> None:
+        with self._pace_lock:
+            gap = SMTP_CONNECT_GAP_S + random.uniform(0, SMTP_CONNECT_JITTER_S)
+            wait = self._last_connect + gap - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._last_connect = time.monotonic()
+
+    def _record(self, ok: bool) -> None:
+        with self._err_lock:
+            if ok:
+                self._errors = 0
+                return
+            self._errors += 1
+            if self._errors >= SMTP_BREAKER and not self.disabled:
+                self.disabled = True
+                log("SMTP switched off for the rest of this run after repeated connection "
+                    "failures (proxy down or blocked). Remaining rows stay unverified.")
+
+    def session(self, mx: str, addrs: list[str]) -> list[tuple[str, str]]:
+        """One SMTP session: EHLO, MAIL FROM, RCPT for each address until one is accepted."""
+        with self._mx_sem(mx):
+            self._pace()
+            smtp = None
+            try:
+                if self.proxy:
+                    smtp = _ProxySMTP(self.proxy, local_hostname=self.helo, timeout=SMTP_TIMEOUT_S)
+                else:
+                    smtp = smtplib.SMTP(local_hostname=self.helo, timeout=SMTP_TIMEOUT_S)
+                code, _ = smtp.connect(mx, 25)
+                if code != 220:
+                    return [(a, "retry" if 400 <= code < 500 else "blocked") for a in addrs]
+                smtp.ehlo_or_helo_if_needed()
+                code, msg = smtp.mail(self.mail_from)
+                if code != 250:
+                    return [(a, "retry" if 400 <= code < 500 else "blocked") for a in addrs]
+                out = []
+                for a in addrs:
+                    code, msg = smtp.rcpt(a)
+                    o = classify_rcpt(code, msg.decode("utf-8", "replace") if isinstance(msg, bytes) else str(msg))
+                    out.append((a, o))
+                    if o in ("valid", "blocked"):
+                        break
+                return out
+            except Exception as e:  # socket, proxy and SMTP errors; never echo details (may hold proxy info)
+                raise SmtpUnavailable(type(e).__name__) from None
+            finally:
+                if smtp is not None:
+                    try:
+                        smtp.quit()
+                    except Exception:
+                        try:
+                            smtp.close()
+                        except Exception:
+                            pass
+
+    def probe(self, mx_hosts: list[str], addrs: list[str], deadline: float) -> tuple[str, str | None]:
+        """RCPT probe with 2 retries after 60 s on 4xx. Returns (outcome, accepted address)."""
+        if self.disabled or not addrs:
+            return ("error", None)
+        pending = list(addrs)
+        for attempt in range(SMTP_RETRIES + 1):
+            results = None
+            for mx in mx_hosts[:2]:
+                try:
+                    results = self.session(mx, pending)
+                    break
+                except SmtpUnavailable:
+                    continue
+            if results is None:
+                self._record(False)
+                return ("error", None)
+            self._record(True)
+            retry = []
+            for addr, outcome in results:
+                if outcome == "valid":
+                    return ("valid", addr)
+                if outcome == "blocked":
+                    return ("error", None)
+                if outcome == "retry":
+                    retry.append(addr)
+            if not retry:
+                return ("invalid", None)
+            if attempt == SMTP_RETRIES or time.monotonic() + SMTP_RETRY_SLEEP_S > deadline:
+                break
+            self.sleep(SMTP_RETRY_SLEEP_S)
+            pending = retry
+        return ("greylist", None)
+
+    def probe_catchall(self, domain: str, mx_hosts: list[str], deadline: float) -> str:
+        addr = f"lf-{secrets.token_hex(8)}@{domain}"
+        outcome, _ = self.probe(mx_hosts, [addr], deadline)
+        return {"valid": "catchall", "invalid": "reject"}.get(outcome, outcome)
+
+    def verify_domain(self, domain: str, mx: list[str] | None, leads: list[Lead], pool, deadline: float) -> None:
+        if not leads:
+            return
+        stamp = utc_now()
+
+        def set_all(status: str) -> None:
+            for l in leads:
+                l.row["status"] = status
+                l.row["verified_at"] = stamp
+
+        if not mx or self.disabled:
+            return                                   # no MX known or SMTP off: stays unverified
+        if is_m365(mx):
+            set_all("catchall")                      # M365 RCPT answers are unreliable: treat as catch-all
+            return
+        verdict = self.catchall.get(domain, lambda d: self.probe_catchall(d, mx, deadline))
+        if verdict == "catchall":
+            set_all("catchall")
+            return
+        if verdict == "greylist":
+            set_all("greylist")
+            return
+        if verdict != "reject":
+            return                                   # error: stays unverified
+        futures = {pool.submit(self.probe, mx, l.candidates, deadline): l for l in leads}
+        for fut in cf.as_completed(futures):
+            lead = futures[fut]
+            try:
+                outcome, addr = fut.result()
+            except Exception:
+                outcome, addr = "error", None
+            if outcome == "error":
+                continue
+            lead.row["verified_at"] = utc_now()
+            if outcome == "valid":
+                lead.row.update(status="valid", email=addr)
+            elif outcome == "invalid":
+                lead.row.update(status="invalid", email="")
+            else:
+                lead.row["status"] = "greylist"
+
+
+# --------------------------------------------------------------------------
+# Leads and outputs
+# --------------------------------------------------------------------------
+def default_company(domain: str) -> str:
+    return domain.split(".", 1)[0].replace("-", " ").title()
+
+
+def build_leads(h: Harvest, dmarc: str, mx: list[str] | None) -> list[Lead]:
+    company = h.company or default_company(h.domain)
+    phone0 = h.phones[0] if h.phones else ""
+    people = sorted(h.people.values(), key=lambda p: (-p.confidence, p.last, p.first))
+    leads: list[Lead] = []
+
+    personal: dict[str, str] = {}
+    for email, src in sorted(h.emails.items()):
+        if is_role(email) or email in h.role_emails:
+            leads.append(Lead(make_row(email=email, company=company, domain=h.domain, phone=phone0,
+                                       status="role", dmarc=dmarc, confidence=1.0, source=src), "people"))
+        else:
+            personal[email] = src
+
+    learned: Counter = Counter()
+    for p in people:
+        if p.email:
+            pat = infer_pattern(p.first, p.last, p.email.split("@")[0])
+            if pat:
+                learned[pat] += 1
+    assigned = {p.email for p in people if p.email}
+    for email, src in list(personal.items()):
+        if email in assigned:
+            personal.pop(email)
+            continue
+        for p in people:
+            pat = infer_pattern(p.first, p.last, email.split("@")[0])
+            if pat:
+                learned[pat] += 1
+                if not p.email:
+                    p.email = email
+                personal.pop(email)
+                break
+    pattern = learned.most_common(1)[0][0] if learned else None
+
+    for email, src in personal.items():
+        leads.append(Lead(make_row(email=email, company=company, domain=h.domain, status="unverified",
+                                   dmarc=dmarc, confidence=0.4, source=f"{src}; email=published, no name"),
+                          "review"))
+
+    n_verify = 0
+    for p in people:
+        conf = p.confidence
+        target = "people" if conf >= CONFIDENCE_THRESHOLD else "review"
+        cands = [p.email] if p.email else permutations(p.first, p.last, h.domain, pattern)
+        how = "published" if p.email else f"guessed:{pattern or pattern_order(h.domain)[0]}"
+        row = make_row(first=p.first, last=p.last, title=p.title, company=company, domain=h.domain,
+                       linkedin=p.linkedin, phone=p.phone, dmarc=dmarc, confidence=conf,
+                       source=f"{p.source}; email={how}")
+        verify = False
+        if not cands or (mx == [] and not p.email):
+            row["status"] = "name_only"
+        else:
+            row.update(email=cands[0], status="unverified")
+            verify = target == "people" and n_verify < MAX_VERIFY_PER_DOMAIN
+            n_verify += verify
+        leads.append(Lead(row, target, cands, verify))
+    return leads
+
+
+def route_leads(leads: list[Lead]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {name: [] for name in CSV_FILES}
+    for l in leads:
+        status = l.row["status"]
+        if l.target == "review":
+            out["review.csv"].append(l.row)
+        elif status == "catchall":
+            out["catchall.csv"].append(l.row)
+        else:
+            out["people.csv"].append(l.row)
+            if status == "valid":
+                out["valid.csv"].append(l.row)
+    return out
+
+
+class Outputs:
+    """Append-only writers for the out/ directory."""
+
+    def __init__(self, out_dir: str | Path) -> None:
+        self.dir = Path(out_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def ensure(self) -> None:
+        for name in CSV_FILES:
+            p = self.dir / name
+            if not p.exists() or p.stat().st_size == 0:
+                with open(p, "w", newline="", encoding="utf-8") as fh:
+                    csv.DictWriter(fh, FIELDS, lineterminator="\n").writeheader()
+        (self.dir / DONE_FILE).touch(exist_ok=True)
+
+    def append(self, name: str, rows: list[dict]) -> None:
+        if not rows:
+            return
+        p = self.dir / name
+        new = not p.exists() or p.stat().st_size == 0
+        with open(p, "a", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, FIELDS, extrasaction="ignore", lineterminator="\n")
+            if new:
+                w.writeheader()
+            for r in rows:
+                w.writerow({k: sanitize_cell(k, r.get(k, "")) for k in FIELDS})
+
+    def read_done(self) -> set[str]:
+        p = self.dir / DONE_FILE
+        if not p.exists():
+            return set()
+        return {l.strip().lower() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()}
+
+    def mark_done(self, domain: str) -> None:
+        with open(self.dir / DONE_FILE, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(domain + "\n")
+
+
+def read_csv_rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with open(path, newline="", encoding="utf-8") as fh:
+        return [{k: (r.get(k) or "") for k in FIELDS} for r in csv.DictReader(fh)]
+
+
+def write_csv_atomic(path: Path, rows: list[dict]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, FIELDS, extrasaction="ignore", lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: sanitize_cell(k, r.get(k, "")) for k in FIELDS})
+    os.replace(tmp, path)
+
+
+def merge_outputs(out_dir: str | Path, sources: list[Path]) -> dict[str, int]:
+    """Publish merge: existing rows first (they win), then each source, deduped and sorted."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    counts = {}
+    new_rows: list[dict] = []
+    for name in CSV_FILES:
+        existing = dedupe_rows(read_csv_rows(out / name))
+        incoming = []
+        for src in sources:
+            incoming += read_csv_rows(src / name)
+        merged = dedupe_rows(existing + incoming)      # existing rows come first, so they win
+        if name in NEW_SOURCES:
+            new_rows += merged[len(existing):]
+        write_csv_atomic(out / name, sorted(merged, key=sort_key))
+        counts[name] = len(merged)
+    fresh = sorted(dedupe_rows(new_rows), key=sort_key)
+    write_csv_atomic(out / NEW_FILE, fresh)
+    counts[NEW_FILE] = len(fresh)
+    done: set[str] = set()
+    for d in [out] + list(sources):
+        p = d / DONE_FILE
+        if p.exists():
+            done |= {l.strip().lower() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()}
+    (out / DONE_FILE).write_text("".join(f"{d}\n" for d in sorted(done)), encoding="utf-8", newline="\n")
+    counts[DONE_FILE] = len(done)
+    return counts
+
+
+# --------------------------------------------------------------------------
+# Domain pipeline
+# --------------------------------------------------------------------------
+def process_domain(domain: str, http, dns_fn=dns_lookup, verifier: Verifier | None = None,
+                   pool=None, smtp_cap_s: float = DOMAIN_SMTP_CAP_S) -> dict[str, list[dict]]:
+    h = harvest_domain(domain, http)
+    if h.note:
+        log(f"[{dlabel(domain)}] {h.note}")
+    if h.origin is None:
+        return {name: [] for name in CSV_FILES}
+    mx, dmarc = dns_fn(domain)
+    leads = build_leads(h, dmarc, mx)
+    if verifier is not None and pool is not None:
+        deadline = time.monotonic() + smtp_cap_s
+        verifier.verify_domain(domain, mx, [l for l in leads if l.verify], pool, deadline)
+    routed = route_leads(leads)
+    log(f"[{dlabel(domain)}] people={len(routed['people.csv'])} valid={len(routed['valid.csv'])} "
+        f"catchall={len(routed['catchall.csv'])} review={len(routed['review.csv'])}")
+    return routed
+
+
+def load_proxy(args) -> ProxyConfig | None:
+    if not getattr(args, "proxy_env", False):
+        return None
+    raw = os.environ.get("SOCKS5_PROXY", "").strip()
+    if not raw:
+        return None
+    _add_redaction(raw)
+    proxy = parse_proxy(raw)
+    if proxy is None:
+        log("SOCKS5_PROXY is set but is not host:port or user:pass@host:port; ignoring it.")
+        return None
+    for part in (proxy.host, proxy.username, proxy.password, f"{proxy.host}:{proxy.port}"):
+        _add_redaction(part)
+    return proxy
+
+
+def cmd_run(args) -> int:
+    start = time.monotonic()
+    outputs = Outputs(args.out)
+    outputs.ensure()
+    done = outputs.read_done()
+    domains = [d for d in load_domains(args.domains) if d not in done]
+    proxy = load_proxy(args)
+    if args.no_smtp:
+        mode = None
+    elif proxy:
+        mode = "proxy"
+    elif args.force_smtp:
+        mode = "direct"
+    else:
+        mode = None
+    log(f"LeadForge {VERSION}: {len(domains)} domain(s) to process, {len(done)} already done; "
+        f"mode={'verify via SOCKS5 proxy' if mode == 'proxy' else 'verify direct (port 25)' if mode == 'direct' else 'harvest-only (status=unverified)'}")
+    if contact_url() == "https://github.com/":
+        log("Note: set LEADFORGE_CONTACT_URL so site owners can reach you from the User-Agent.")
+
+    http = HttpClient(args.max_per_domain)
+    verifier = pool = None
+    if mode:
+        helo = os.environ.get("LEADFORGE_HELO", "").strip() or socket.getfqdn()
+        verifier = Verifier(proxy if mode == "proxy" else None, helo,
+                            os.environ.get("LEADFORGE_MAIL_FROM", "").strip())
+        pool = cf.ThreadPoolExecutor(max_workers=SMTP_WORKERS, thread_name_prefix="smtp")
+    processed = 0
+    try:
+        for domain in domains:
+            if budget_exceeded(start, time.monotonic(), args.budget_minutes):
+                log(f"Budget of {args.budget_minutes} min reached; stopping cleanly. "
+                    f"{len(domains) - processed} domain(s) left for the next run.")
+                break
+            try:
+                routed = process_domain(domain, http, dns_lookup, verifier, pool)
+            except Exception as e:  # one bad domain must not end the run; not marked done
+                detail = "" if dlabel(domain) != domain else f": {str(e)[:200]}"   # messages may name the domain
+                log(f"[{dlabel(domain)}] skipped after error: {type(e).__name__}{detail}")
+                processed += 1
+                continue
+            for name, rows in routed.items():
+                outputs.append(name, rows)
+            outputs.mark_done(domain)
+            processed += 1
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+    log(f"Finished: {processed} domain(s) handled.")
+    return 0
+
+
+def cmd_plan(args) -> int:
+    done = Outputs(args.out).read_done() if Path(args.out).exists() else set()
+    batches = plan_batches(load_domains(args.domains), done, args.max_domains, args.batch_size)
+    bdir = Path(args.plan)
+    bdir.mkdir(parents=True, exist_ok=True)
+    ids = []
+    for i, batch in enumerate(batches, 1):
+        bid = f"{i:03d}"
+        (bdir / f"batch-{bid}.txt").write_text("".join(d + "\n" for d in batch), encoding="utf-8", newline="\n")
+        ids.append(bid)
+    matrix = json.dumps({"batch": ids}, separators=(",", ":"))
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"matrix={matrix}\ncount={len(ids)}\n")
+    print(matrix)
+    log(f"Planned {sum(map(len, batches))} domain(s) in {len(ids)} batch(es); {len(done)} already done.")
+    return 0
+
+
+def cmd_merge(args) -> int:
+    root = Path(args.merge_from)
+    out = Path(args.out).resolve()
+    sources = set()
+    if root.exists():
+        for name in CSV_FILES + (DONE_FILE,):
+            for p in root.rglob(name):
+                if p.parent.resolve() != out:
+                    sources.add(p.parent)
+    counts = merge_outputs(args.out, sorted(sources))
+    log(f"Merged {len(sources)} artifact dir(s): " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    return 0
+
+
+def tcp_probe(host: str, port: int, proxy: ProxyConfig | None, timeout: float = 8.0) -> tuple[bool, str]:
+    try:
+        if proxy:
+            import socks
+            s = socks.socksocket()
+            s.set_proxy(socks.SOCKS5, proxy.host, proxy.port, rdns=True,
+                        username=proxy.username, password=proxy.password)
+            s.settimeout(timeout)
+            s.connect((host, port))
+        else:
+            s = socket.create_connection((host, port), timeout=timeout)
+    except Exception as e:
+        return False, type(e).__name__
+    try:
+        s.settimeout(timeout)
+        banner = s.recv(512).decode("utf-8", "replace")
+        try:
+            s.sendall(b"QUIT\r\n")
+        except OSError:
+            pass
+        return True, f"banner {banner[:3]}" if banner[:3].isdigit() else "connected"
+    except Exception as e:
+        return True, f"connected, no banner ({type(e).__name__})"
+    finally:
+        s.close()
+
+
+def cmd_selftest(args) -> int:
+    print(f"LeadForge {VERSION} self-test on Python {sys.version.split()[0]}")
+    for mod, pkg in (("requests", "requests"), ("bs4", "beautifulsoup4"), ("dns", "dnspython"), ("socks", "PySocks")):
+        print(f"  dependency {pkg}: {'ok' if importlib.util.find_spec(mod) else 'MISSING'}")
+    proxy = load_proxy(args)
+    raw_set = bool(os.environ.get("SOCKS5_PROXY", "").strip()) and args.proxy_env
+    print(f"  SOCKS5 proxy: {'configured' if proxy else 'set but malformed' if raw_set else 'not configured'}")
+    host = os.environ.get("LEADFORGE_SELFTEST_HOST", SELFTEST_HOST)
+    ok_direct, detail = tcp_probe(host, 25, None)
+    print(f"  port 25 direct to {host}: {'REACHABLE' if ok_direct else 'BLOCKED or unreachable'} ({detail})")
+    ok = ok_direct
+    if proxy:
+        ok, detail = tcp_probe(host, 25, proxy)
+        print(f"  port 25 via SOCKS5 proxy: {'REACHABLE' if ok else 'unreachable'} ({detail})")
+    if ok:
+        print("Result: port 25 reachable. SMTP verification is possible.")
+        return 0
+    print("Result: port 25 NOT reachable. Runs will be harvest-only (status=unverified).")
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="leadforge", description="Harvest and verify published decision-maker contacts.")
+    p.add_argument("--domains", help="file with one bare domain per line (required for runs and --plan)")
+    p.add_argument("--out", default="./out", help="output directory (default ./out)")
+    p.add_argument("--selftest", action="store_true", help="report whether port 25 is reachable; exit 1 if not")
+    p.add_argument("--no-smtp", action="store_true", help="never verify over SMTP")
+    p.add_argument("--force-smtp", action="store_true", help="verify over direct port 25 when no proxy is set")
+    p.add_argument("--budget-minutes", type=int, default=None, help="stop cleanly before a domain once exceeded")
+    p.add_argument("--max-per-domain", type=int, default=12, help="HTTP request cap per domain (default 12)")
+    p.add_argument("--proxy-env", action="store_true", help="read SOCKS5_PROXY from the environment")
+    p.add_argument("--plan", metavar="DIR", help="workflow helper: write batch files to DIR and print the matrix")
+    p.add_argument("--max-domains", type=int, default=300, help="--plan: cap on domains (default 300)")
+    p.add_argument("--batch-size", type=int, default=40, help="--plan: domains per batch (default 40)")
+    p.add_argument("--merge-from", metavar="DIR", help="workflow helper: merge artifact dirs under DIR into --out")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.selftest:
+        return cmd_selftest(args)
+    if args.merge_from:
+        return cmd_merge(args)
+    if not args.domains:
+        parser.error("--domains is required")
+    if args.plan:
+        return cmd_plan(args)
+    if args.max_per_domain < 3:
+        parser.error("--max-per-domain must be at least 3")
+    if args.no_smtp and args.force_smtp:
+        parser.error("--no-smtp and --force-smtp cannot be combined")
+    return cmd_run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

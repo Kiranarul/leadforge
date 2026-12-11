@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+batches/
+artifacts/
+plain/
+sealed/
+run-out/
+# Target list and results belong in the private data repo, never in this one.
+domains.txt
+out/
+data/

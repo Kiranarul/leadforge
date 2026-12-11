@@ -1,0 +1,342 @@
+# LeadForge
+
+LeadForge reads `domains.txt` (one bare domain per line) and builds CSVs of named
+decision-makers at those companies, such as CISOs, security directors and heads of GRC.
+It finds them only in sources the company published itself, guesses their email address
+from common naming patterns, and, where an SMTP path exists, checks whether the mail
+server accepts that address.
+
+It **never sends email**. It uses no API keys, no paid services and no database. It does
+not scrape LinkedIn or Google.
+
+> **Read the [Legal position](#legal-position) and [Before you run this in a public repo](#before-you-run-this-in-a-public-repo)
+> sections before turning on the schedule.**
+
+**Two repos.** This repo holds only code. The domain list and every CSV live in a separate
+**private data repo** that the workflow reaches with a deploy key (see
+[Private data repo setup](#private-data-repo-setup)). Nothing about targets or people is
+committed here, uploaded as a readable artifact, or printed in the public logs.
+
+## Quick start
+
+```bash
+cp domains.example.txt domains.txt                  # local list, git-ignored
+python -m pip install -r requirements.txt
+python leadforge.py --selftest                      # is port 25 reachable from here?
+python leadforge.py --domains domains.txt           # harvest-only, unless a proxy is configured
+SOCKS5_PROXY=user:pass@host:1080 python leadforge.py --domains domains.txt --proxy-env
+python -m pip install pytest && python -m pytest -q tests
+```
+
+## CLI
+
+| Flag | Meaning |
+|---|---|
+| `--domains PATH` | Domain list. Required for runs and `--plan`. |
+| `--out DIR` | Output directory, default `./out`. |
+| `--selftest` | Checks dependencies and whether TCP port 25 is reachable (direct, and through the proxy when `--proxy-env` is set and the proxy is configured). Exits 1 if the path that would be used is not reachable. |
+| `--no-smtp` | Never verify, even when a proxy is set. |
+| `--force-smtp` | Verify over **direct** port 25 when no proxy is set. Use this only on a machine whose ISP allows outbound port 25 and whose IP has a sane PTR record. |
+| `--budget-minutes INT` | Checked before each domain. When exceeded, the run stops and exits 0. Unfinished domains are picked up next time. |
+| `--max-per-domain INT` | HTTP request cap per domain, default 12. Covers robots.txt, every redirect hop and every page. |
+| `--proxy-env` | Read `SOCKS5_PROXY` from the environment. Without this flag the variable is ignored. |
+| `--plan DIR`, `--max-domains`, `--batch-size` | Workflow helper (added): drops done domains, caps, writes `DIR/batch-NNN.txt`, prints the matrix JSON and writes `matrix`/`count` to `$GITHUB_OUTPUT`. |
+| `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`. |
+
+Optional environment variables (these are not secrets; in Actions set them as repository **variables**):
+
+| Variable | Purpose |
+|---|---|
+| `LEADFORGE_CONTACT_URL` | Contact URL put in the User-Agent. In Actions it defaults to the repo URL. |
+| `LEADFORGE_HELO` | EHLO name for SMTP probes. Should be a domain you control whose A/PTR matches the proxy's IP, otherwise many servers refuse you. Default: the machine's FQDN. |
+| `LEADFORGE_MAIL_FROM` | `MAIL FROM` address for probes. Default: the null sender `<>`. |
+| `LEADFORGE_SELFTEST_HOST` | Host used by `--selftest`, default `gmail-smtp-in.l.google.com`. |
+| `LEADFORGE_MASK_DOMAINS` | `1` replaces domain names in logs with `d:<10 hex of SHA-256>` and drops error messages that could contain them. The workflow always sets it. |
+
+## Port 25 and the proxy requirement
+
+GitHub-hosted runners **block outbound TCP port 25**, so direct SMTP verification cannot
+work there. Verification happens only through a SOCKS5 proxy given in the `SOCKS5_PROXY`
+repository secret (`host:port` or `user:pass@host:port`, optional `socks5://` prefix).
+
+* **No proxy (or a malformed one):** harvest-only mode. Rows get `status=unverified` and
+  the best-guess email. Nothing crashes. The self-test step in the workflow reports
+  "blocked" and is marked `continue-on-error`.
+* **Proxy set:** MX lookup, catch-all probe, RCPT probes as described below.
+* **Proxy dies mid-run:** after 5 consecutive connection failures SMTP is switched off for
+  the rest of the run, and the remaining rows stay `unverified`.
+* The proxy value is never printed. Logs pass through a redaction filter for the full
+  value and its host, user and password. SMTP and proxy errors are logged only by exception
+  type, because their messages can contain the proxy address.
+
+The proxy's exit IP needs port 25 open, a PTR record, and a clean reputation. Residential
+and many cloud IPs are blocklisted by large mail providers. When an RCPT is refused for
+policy or blocklist reasons, LeadForge marks the row `unverified`, never `invalid`.
+
+## Pipeline
+
+1. **robots.txt**: fetched once per domain (tries `https://domain`, then
+   `https://www.domain`, then `http://domain`) and cached in-process. Disallow rules for
+   `*` **and** for `LeadForge` are merged. `*` wildcards and `$` anchors are supported.
+   Every page and every redirect hop is checked. `Crawl-delay` is honoured, up to 20 s.
+2. **Harvest**: `/.well-known/security.txt` (RFC 9116, PGP clear-signed files included;
+   `Contact:` and `Hiring:` parsed), `/.well-known/openpgpkey/`, then `/ /contact /about
+   /team /leadership /security`, plus same-origin links whose text or href matches
+   `team|leadership|about|staff|people`. Extracts `mailto:`, `tel:`, emails at the target
+   domain, LinkedIn `/in/` URLs **as linked from the company's own site**, schema.org
+   `Person` JSON-LD, and name/title pairs.
+3. **Names**: only 2-3 capitalised tokens (after stripping Dr./Mr./Ms./Shri/Smt…), with a
+   title from the fixed regex
+   `ciso|cio|cto|vp|director|head of|manager|lead|architect|soc|devsecops|grc|dpo|information security|infosec`
+   on the same line or the line directly below or above. Confidence:
+
+   | Signal | Points |
+   |---|---|
+   | Base | 0.35 |
+   | Title on the same line / next line / JSON-LD / previous line | +0.30 / +0.30 / +0.35 / +0.15 |
+   | Senior title (CISO, CIO, CTO, VP, Director, Head of, DPO, Chief) | +0.15 |
+   | Found on a team, about or people page | +0.10 |
+   | LinkedIn URL in the person's card | +0.10 |
+   | Published email in the person's card | +0.10 |
+
+   A score of **0.60 or higher** goes to `people.csv`. Below that goes to `review.csv`,
+   which is never SMTP-probed.
+4. **Patterns**: at most 6 per person. `.in` domains (including `.co.in`) try
+   `first.last`, `first`, `firstlast`, `flast`, `f.last`, `first_last`. Others try
+   `f.last`, `first.last`, `flast`, `first`, `firstlast`, `first_last`. If the site
+   publishes a personal address that matches a known name, that pattern is learned and
+   moved to the front for that domain. A published address in a person's card is used as is.
+5. **Verification** (proxy or `--force-smtp` only): MX lookup, DMARC policy (a soft
+   `dmarc` column: `p=reject`, `p=quarantine`, `p=none`, `missing`), M365 MX
+   (`*.mail.protection.outlook.com`) treated as catch-all, one catch-all probe per domain
+   (random `lf-<hex>` address, cached), then RCPT probes. Any 4xx gets 2 retries 60 s apart.
+6. **Output**: see below.
+
+## Rate limits
+
+| Limit | Value |
+|---|---|
+| HTTP per host | 1 request per 2 s, or the robots `Crawl-delay` if higher (max 20 s) |
+| HTTP per domain | `--max-per-domain` (default 12), redirect hops included |
+| SMTP worker pool | 3, global |
+| SMTP per MX host | max 2 concurrent connections |
+| SMTP connect pacing | ≥ 0.4 s between connects + 0-0.3 s jitter, global |
+| SMTP per domain | max 25 people probed; max 8 min of SMTP time, after which the rest stay `unverified` |
+| User-Agent | rotated across 3 honest `LeadForge/1.0 (+contact URL)` strings. It never pretends to be a browser. |
+| Budget | `--budget-minutes` checked before each domain |
+
+## Output
+
+All files share one schema:
+
+```
+email,first,last,title,company,domain,linkedin,phone,status,dmarc,confidence,source,verified_at
+```
+
+| File | Contents |
+|---|---|
+| `people.csv` | Everything accepted except catch-all: `valid`, `invalid`, `greylist`, `unverified`, `name_only`, `role` |
+| `valid.csv` | `valid` rows only (also in `people.csv`) |
+| `catchall.csv` | `catchall` rows (domain accepts any address, or is M365) |
+| `review.csv` | Below the confidence threshold, plus published personal addresses with no name attached |
+| `new-leads.csv` | Rewritten by every publish merge: only the `people.csv` + `catchall.csv` rows that did not exist before this run. Use it as the weekly import for your CRM. |
+| `done.txt` | Domains finished |
+
+Status meanings: `valid` (RCPT accepted on a non-catch-all domain), `catchall`, `greylist`
+(4xx after 2 retries), `invalid` (every candidate rejected with 5xx; email left blank),
+`name_only` (name and title found but no candidate email, for example the domain has no MX),
+`role` (shared mailbox; also every `security.txt` contact), `unverified` (no SMTP path, or
+SMTP was inconclusive). `source` holds the page URL and how the email was obtained
+(`email=published` or `email=guessed:<pattern>`). Cells are sanitised against spreadsheet
+formula injection.
+
+## Resume and idempotency
+
+* Each domain's rows are appended, then the domain is appended to `done.txt`. Anything in
+  `done.txt` is skipped on start, so two runs never reprocess a domain.
+* Existing rows are never rewritten. The only rewrite is the publish merge, where
+  **existing rows win**: a later run cannot change an earlier row's status.
+* If a run dies between writing rows and writing `done.txt`, the domain is redone and the
+  merge dedupes it (email first, then first+last+domain).
+* To redo a domain, remove it from `done.txt` **and** delete its rows.
+* A domain that errors unexpectedly is logged and *not* marked done. An unreachable
+  domain *is* marked done.
+
+**What if the same data is found again?** Three layers stop duplicates:
+
+1. `done.txt`: a finished domain is never crawled again, so the weekly run only touches
+   new domains you add to `domains.txt`.
+2. The merge dedupes on email, then on first+last+domain. If the same person turns up again
+   (same domain listed twice, a domain redone after a crash), the old row stays and the new
+   one is dropped.
+3. `new-leads.csv` holds only rows that were genuinely new in this run, so re-importing
+   never double-loads a CRM. Merging the same artifacts twice gives an empty `new-leads.csv`
+   (tested).
+
+The flip side: data is never refreshed. People change jobs; after a year a good share of
+rows will be stale. See [Roadmap](#roadmap).
+
+## Workflow (`.github/workflows/leadforge.yml`)
+
+Triggers: Mondays at 03:00 UTC, and `workflow_dispatch` with `max_domains` (300) and
+`batch_size` (40). Concurrency group `leadforge`, no cancel-in-progress. This repo needs
+only `contents: read`: all writes go to the data repo through its deploy key.
+
+| Job | Timeout | What it does |
+|---|---|---|
+| `test` *(added)* | 10 min | Runs the offline unit tests. Nothing harvests if they fail. |
+| `prepare` | 10 min | Fails with a clear message if `DATA_REPO`, `DATA_REPO_SSH_KEY` or `ARTIFACT_PASSPHRASE` is missing. Checks out the data repo, `--plan` (drop done domains, cap, split), outputs only the batch numbers and the data commit SHA. |
+| `run` | 90 min × batch | Matrix, max-parallel 10, fail-fast off. Checks out the data repo **at that same SHA** and re-plans, so every job gets the identical split without the domain list ever being uploaded. Informational self-test, `--budget-minutes 75`, masked logs. Results are tarred and encrypted (AES-256-CBC, PBKDF2 200k) before `out-<n>` is uploaded with `always()`. |
+| `publish` | 15 min | Unless cancelled: decrypt `out-*`, merge into the data repo's `out/`, dedupe, sort, rewrite `done.txt` and `new-leads.csv`, commit `[skip ci]`, `pull --rebase --autostash`, push to the data repo. No changes means exit 0 with no commit. |
+
+Worst case for one batch: 75 min budget + at most ~3 min of HTTP + 8 min of SMTP for the
+last domain stays under the 90 min job timeout. The default 40 domains per batch normally
+finishes far sooner.
+
+## Private data repo setup
+
+Why the extra steps: in a public repo, **artifacts and logs are public**, not only the
+code. The design keeps three things out of view: the target list (stays in the private
+repo), the results (encrypted artifacts, pushed only to the private repo) and domain names
+(masked in logs).
+
+1. **Create the data repo** (private), e.g. `you/leadforge-data`, with this layout:
+
+   ```
+   domains.txt      one domain per line (format: domains.example.txt)
+   out/             created by the first publish
+   ```
+
+2. **Create a deploy key** (an SSH key that opens only that one repo):
+
+   ```bash
+   ssh-keygen -t ed25519 -N "" -C leadforge-bot -f leadforge_deploy
+   ```
+
+   * Data repo → Settings → Deploy keys → Add: paste `leadforge_deploy.pub`, tick
+     **Allow write access**.
+   * Code repo → Settings → Secrets and variables → Actions → **Secret**
+     `DATA_REPO_SSH_KEY`: paste the private key `leadforge_deploy` (whole file).
+   * Delete both local files afterwards.
+
+   A deploy key beats a personal access token here: if it leaks, the attacker reaches one
+   repo, not your account.
+
+3. **Secrets** in the code repo:
+
+   | Secret | Required | Value |
+   |---|---|---|
+   | `DATA_REPO_SSH_KEY` | yes | private deploy key from step 2 |
+   | `ARTIFACT_PASSPHRASE` | yes | long random string, e.g. `openssl rand -base64 32`. Keep a copy if you want to decrypt artifacts by hand. |
+   | `SOCKS5_PROXY` | no | `user:pass@host:port`. Without it runs are harvest-only. |
+
+4. **Variables** in the code repo:
+
+   | Variable | Required | Value |
+   |---|---|---|
+   | `DATA_REPO` | yes | `owner/name` of the data repo |
+   | `LEADFORGE_CONTACT_URL` | recommended | a page that explains the crawler and how to opt out. Defaults to the code repo URL. |
+   | `LEADFORGE_HELO`, `LEADFORGE_MAIL_FROM` | with a proxy | see [CLI](#cli) |
+
+5. Actions → leadforge → **Run workflow** with a small `max_domains` (e.g. 5) and check the
+   data repo for a new commit.
+
+Decrypting an artifact by hand:
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ARTIFACT_PASSPHRASE \
+  -in out-001.tgz.enc | tar -xzf -
+```
+
+**Simpler alternative:** make the code repo itself private and skip all of this. Private
+repos get 2,000 free Actions minutes a month (Free plan). A rough estimate for 300 domains a
+week is ~650 minutes a month, but measure your first runs before relying on that.
+
+## Before you run this in a public repo
+
+The brief targets a public repo for unlimited minutes. Two consequences you should weigh:
+
+1. **The CSVs are personal data.** Names, titles, guessed work emails and phone numbers of
+   identifiable people. Under GDPR and India's DPDP Act, publicly available does not mean
+   free to republish. That is why results go only to the private data repo. What remains
+   visible in the public repo: the code, run timings, row counts, and hashed domain labels
+   in logs. Run metadata is also visible to anyone, so do not put real names into commit
+   messages or workflow inputs.
+2. **GitHub's terms for Actions** restrict using runners for work unrelated to building,
+   testing, deploying or publishing the repository's software. A scheduled lead-harvesting
+   job may fall outside that. Check the current GitHub Terms for Additional Products before
+   relying on it.
+
+## Legal position
+
+This is not legal advice.
+
+* **security.txt** and **public git metadata** are the cleanest sources: the operator
+  published them precisely so people can make contact. LeadForge treats `security.txt`
+  contacts as role mailboxes, not people.
+* **Company websites** are read politely (robots.txt, low rate, honest User-Agent). That
+  still does not create consent to market to the people listed.
+* **LinkedIn and Apollo**: automated scraping breaches their terms of service. LeadForge
+  does not do it. It only records LinkedIn URLs that the company's own pages link to.
+* **Google search results**: scraping SERPs breaches Google's terms. Use Google's official
+  search API instead. LeadForge does neither.
+* **SMTP RCPT probing** is a grey area. Some operators treat it as abuse and blocklist the
+  source IP. Keep the rates low (the defaults are) and use an IP you are accountable for.
+
+## What it does not do downstream
+
+LeadForge produces lists. It does **not** handle:
+
+* suppression lists or opt-outs / unsubscribe handling,
+* CAN-SPAM, GDPR, PECR or DPDP requirements for outreach (sender identity, physical
+  address, working opt-out link in the footer, lawful basis, notices, retention, erasure
+  requests),
+* sending email of any kind.
+
+Those obligations sit with whatever system you use to send.
+
+## Conservative choices made (where the brief was silent)
+
+* robots.txt: `*` and `LeadForge` groups merged; 401/403 and 5xx treated as "disallow
+  all"; other 4xx as "allow all" (RFC 9309). Every redirect hop counts against the
+  per-domain cap and is robots-checked. Redirects that leave the domain are not followed.
+* Obfuscated emails (`name [at] example.com`) are **not** decoded: people who obfuscate are
+  asking not to be harvested. Off-domain emails are dropped.
+* Role list is the brief's 8 plus common shared mailboxes (`security`, `privacy`, `contact`,
+  `hello`, `noreply`, `dpo`, `grievance`, …). Every `security.txt` contact is a role.
+* Phones only come from `tel:` links (no free-text phone regex). A person gets a phone only
+  if the `tel:` link is inside that person's own card. Role rows get the site's first one.
+* `review.csv` rows and anything beyond 25 people per domain are never SMTP-probed.
+* An SMTP 5xx mentioning block, spam, policy, RBL and similar is treated as "we are
+  blocked" (`unverified`), not as `invalid`.
+* No MX record means `name_only`. LeadForge does not fall back to probing the A record.
+* MX and DMARC lookups (plain DNS, no SMTP) also run in harvest-only mode, to fill the
+  `dmarc` column and detect `name_only`.
+* The merge keeps the earliest row on duplicates and never upgrades a status.
+* A `test` job gates the pipeline, and `--plan` and `--merge-from` were added so the
+  workflow logic is testable Python instead of inline shell.
+* TLS certificates are always verified.
+
+## Tests
+
+`tests/test_units.py` (pytest) has 38 tests covering security.txt parsing, robots
+matching, pattern order per locale, role detection, name/title scoring, catch-all caching,
+greylist retries, valid/catch-all splitting, CSV dedupe and merge, `new-leads.csv` deltas,
+log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse
+fixture makes any socket connect or DNS lookup fail the test, so CI provably runs with zero
+network access.
+
+## Roadmap
+
+Ideas in rough priority order. None are built yet.
+
+1. **Suppression list**: `suppress.txt` in the data repo (emails, domains, or people who
+   opted out), applied at merge so they never reappear. Needed before any real outreach.
+2. **Refresh**: re-crawl domains older than N days (e.g. 90) and re-verify, marking people
+   who disappeared from the site as `left`, instead of keeping them forever.
+3. **Failure alerts**: open an issue in the data repo when a batch fails or a run finds 0
+   rows.
+4. **CRM export**: a `--export hubspot|csv` format from `new-leads.csv`.
+5. **Better extraction**: per-site fixes for common CMS team-page layouts, measured against
+   a small labelled sample.
+6. **Data retention**: delete rows older than a set age, to match a retention policy.

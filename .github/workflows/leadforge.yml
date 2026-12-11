@@ -1,0 +1,215 @@
+name: leadforge
+
+# Code lives in this (public) repo. Domains and results live in a PRIVATE data repo
+# (vars.DATA_REPO), reached with a deploy key (secrets.DATA_REPO_SSH_KEY).
+# Artifacts are encrypted (secrets.ARTIFACT_PASSPHRASE) because artifacts and logs of a
+# public repo are visible to anyone. Domain names are masked in logs.
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      max_domains:
+        description: "Maximum domains to process in this run"
+        required: false
+        default: 300
+        type: number
+      batch_size:
+        description: "Domains per batch (one matrix job each)"
+        required: false
+        default: 40
+        type: number
+
+# Pushes go to the data repo through the deploy key, so this repo only needs read access.
+permissions:
+  contents: read
+
+concurrency:
+  group: leadforge
+  cancel-in-progress: false
+
+env:
+  MAX_DOMAINS: ${{ inputs.max_domains || 300 }}
+  BATCH_SIZE: ${{ inputs.batch_size || 40 }}
+  LEADFORGE_MASK_DOMAINS: "1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests
+
+  prepare:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      data_sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Check configuration
+        env:
+          DATA_REPO: ${{ vars.DATA_REPO }}
+          HAS_KEY: ${{ secrets.DATA_REPO_SSH_KEY != '' }}
+          HAS_PASS: ${{ secrets.ARTIFACT_PASSPHRASE != '' }}
+        run: |
+          missing=""
+          [ -n "$DATA_REPO" ] || missing="$missing variable DATA_REPO;"
+          [ "$HAS_KEY" = "true" ] || missing="$missing secret DATA_REPO_SSH_KEY;"
+          [ "$HAS_PASS" = "true" ] || missing="$missing secret ARTIFACT_PASSPHRASE;"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing configuration:$missing see README > Private data repo"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ssh-key: ${{ secrets.DATA_REPO_SSH_KEY }}
+          path: data
+          fetch-depth: 1
+          persist-credentials: false
+      - id: sha
+        run: |
+          test -f data/domains.txt || { echo "::error::domains.txt not found in the data repo"; exit 1; }
+          echo "sha=$(git -C data rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Only batch numbers leave this job. Each run job re-plans from the same data commit,
+      # so the domain list is never uploaded as a (public) artifact.
+      - id: plan
+        run: >-
+          python leadforge.py --plan batches --domains data/domains.txt --out data/out
+          --max-domains "$MAX_DOMAINS" --batch-size "$BATCH_SIZE"
+
+  run:
+    needs: prepare
+    if: needs.prepare.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ssh-key: ${{ secrets.DATA_REPO_SSH_KEY }}
+          ref: ${{ needs.prepare.outputs.data_sha }}
+          path: data
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Re-create this job's batch (same data commit = same split)
+        run: >-
+          python leadforge.py --plan batches --domains data/domains.txt --out data/out
+          --max-domains "$MAX_DOMAINS" --batch-size "$BATCH_SIZE" > /dev/null
+      - name: Self-test (informational, port 25 is blocked on hosted runners)
+        continue-on-error: true
+        env:
+          SOCKS5_PROXY: ${{ secrets.SOCKS5_PROXY }}
+        run: python leadforge.py --selftest --proxy-env
+      - name: Harvest and verify
+        env:
+          SOCKS5_PROXY: ${{ secrets.SOCKS5_PROXY }}
+          LEADFORGE_HELO: ${{ vars.LEADFORGE_HELO }}
+          LEADFORGE_MAIL_FROM: ${{ vars.LEADFORGE_MAIL_FROM }}
+          LEADFORGE_CONTACT_URL: ${{ vars.LEADFORGE_CONTACT_URL }}
+          BATCH: ${{ matrix.batch }}
+        run: >-
+          python leadforge.py --domains "batches/batch-${BATCH}.txt" --out run-out
+          --budget-minutes 75 --proxy-env
+      - name: Encrypt results
+        if: always()
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+          BATCH: ${{ matrix.batch }}
+        run: |
+          set -o pipefail
+          mkdir -p run-out sealed
+          tar -czf - run-out | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -pass env:ARTIFACT_PASSPHRASE -out "sealed/out-${BATCH}.tgz.enc"
+          rm -rf run-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.batch }}
+          path: sealed/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  publish:
+    needs: [prepare, run]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ssh-key: ${{ secrets.DATA_REPO_SSH_KEY }}
+          path: data
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: out-*
+          path: artifacts
+      - name: Decrypt results
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          set -o pipefail
+          shopt -s nullglob
+          mkdir -p plain
+          for f in artifacts/*/*.tgz.enc; do
+            d="plain/$(basename "$f" .tgz.enc)"
+            mkdir -p "$d"
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ARTIFACT_PASSPHRASE \
+              -in "$f" | tar -xzf - -C "$d"
+          done
+      - name: Merge, dedupe and sort
+        run: python leadforge.py --merge-from plain --out data/out
+      - name: Commit and push to the data repo
+        working-directory: data
+        run: |
+          git config user.name "leadforge-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add out/
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "leadforge: update outputs [skip ci]"
+          git pull --rebase --autostash
+          git push
