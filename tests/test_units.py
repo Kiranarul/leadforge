@@ -435,3 +435,94 @@ def test_run_twice_does_not_reprocess(tmp_path, monkeypatch):
     assert lf.main(argv) == 0
     assert seen == ["acme.com", "zed.io"]
     assert (tmp_path / "out" / "people.csv").read_text().startswith("email,first,last")
+
+
+# ---------------------------------------------------------------- verify-only mode
+def _people_out(tmp_path, rows):
+    out = tmp_path / "out"
+    o = lf.Outputs(out)
+    o.ensure()
+    o.append("people.csv", rows)
+    lf.write_csv_atomic(out / lf.NEW_FILE, rows)
+    return out
+
+
+def _read(path):
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def test_pending_leads_rebuilds_candidates_and_skips_done_rows():
+    rows = [
+        lf.make_row(email="j.doe@acme.com", first="Jane", last="Doe", domain="acme.com",
+                    status="unverified", source="https://acme.com/team; email=guessed:f.last"),
+        lf.make_row(email="sam@acme.com", first="Sam", last="Lee", domain="acme.com",
+                    status="unverified", source="https://acme.com/team; email=published"),
+        lf.make_row(email="t.tried@acme.com", first="Tom", last="Tried", domain="acme.com",
+                    status="unverified", source="x; email=guessed:f.last", verified_at="2026-01-01T00:00:00Z"),
+        lf.make_row(email="v.ok@acme.com", first="Val", last="Ok", domain="acme.com", status="valid"),
+        lf.make_row(email="info@acme.com", domain="acme.com", status="role"),
+    ]
+    groups = lf.pending_leads(rows)
+    cands = {l.row["email"]: l.candidates for l in groups["acme.com"]}
+    assert set(cands) == {"j.doe@acme.com", "sam@acme.com"}
+    assert cands["j.doe@acme.com"][0] == "j.doe@acme.com" and len(cands["j.doe@acme.com"]) == 6
+    assert "jane.doe@acme.com" in cands["j.doe@acme.com"]
+    assert cands["sam@acme.com"] == ["sam@acme.com"]                     # published: exactly that one
+    assert len(lf.pending_leads(rows, retry=True)["acme.com"]) == 3     # retry includes tried rows
+
+
+def test_verify_pending_updates_files_and_is_idempotent(tmp_path):
+    out = _people_out(tmp_path, [
+        lf.make_row(email="j.doe@acme.com", first="Jane", last="Doe", domain="acme.com",
+                    status="unverified", source="p; email=guessed:f.last"),
+        lf.make_row(email="a.b@zed.io", first="Al", last="Bee", domain="zed.io",
+                    status="unverified", source="p; email=guessed:f.last"),
+        lf.make_row(email="info@acme.com", domain="acme.com", status="role"),
+    ])
+
+    def rcpt(addrs):
+        if addrs[0].startswith("lf-"):
+            return [(addrs[0], "invalid")]                            # acme.com is not catch-all
+        return [(a, "valid" if a == "jane.doe@acme.com" else "invalid") for a in addrs]
+
+    mx = {"acme.com": ["mx.acme.com"], "zed.io": ["zed-io.mail.protection.outlook.com"]}
+    v = ScriptedVerifier([rcpt] * 10)
+    with cf.ThreadPoolExecutor(1) as pool:
+        counts = lf.verify_pending(out, v, pool, dns_fn=lambda d: (mx[d], "p=reject"))
+    assert counts == {"valid": 1, "catchall": 1}
+    people = _read(out / "people.csv")
+    assert [(r["email"], r["status"]) for r in people] == [("info@acme.com", "role"),
+                                                           ("jane.doe@acme.com", "valid")]
+    assert people[1]["verified_at"]
+    assert [r["email"] for r in _read(out / "valid.csv")] == ["jane.doe@acme.com"]
+    assert [(r["email"], r["status"]) for r in _read(out / "catchall.csv")] == [("a.b@zed.io", "catchall")]
+    new = {r["first"]: r["status"] for r in _read(out / lf.NEW_FILE) if r["first"]}
+    assert new == {"Jane": "valid", "Al": "catchall"}
+    before = {n: (out / n).read_bytes() for n in ("people.csv", "valid.csv", "catchall.csv", lf.NEW_FILE)}
+    with cf.ThreadPoolExecutor(1) as pool:
+        assert lf.verify_pending(out, ScriptedVerifier([]), pool, dns_fn=lambda d: (mx[d], "")) == {}
+    assert before == {n: (out / n).read_bytes() for n in before}       # nothing pending: no rewrite
+
+
+def test_verify_pending_marks_inconclusive_but_not_when_smtp_down(tmp_path):
+    row = dict(email="j.doe@acme.com", first="Jane", last="Doe", domain="acme.com",
+               status="unverified", source="p; email=guessed:f.last")
+    out = _people_out(tmp_path / "a", [lf.make_row(**row)])
+    blocked = lambda a: [(a[0], "invalid")] if a[0].startswith("lf-") else [(a[0], "blocked")]
+    with cf.ThreadPoolExecutor(1) as pool:
+        lf.verify_pending(out, ScriptedVerifier([blocked] * 5), pool, dns_fn=lambda d: (["mx"], ""))
+    r = _read(out / "people.csv")[0]
+    assert r["status"] == "unverified" and r["verified_at"]           # tried; skipped next time
+    assert lf.pending_leads([r]) == {}
+
+    out2 = _people_out(tmp_path / "b", [lf.make_row(**row)])
+    with cf.ThreadPoolExecutor(1) as pool:
+        lf.verify_pending(out2, ScriptedVerifier(["down"] * 20), pool, dns_fn=lambda d: (["mx"], ""))
+    r2 = _read(out2 / "people.csv")[0]
+    assert r2["status"] == "unverified" and not r2["verified_at"]     # never reached: stays pending
+
+
+def test_verify_pending_cli_requires_smtp_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("SOCKS5_PROXY", raising=False)
+    assert lf.main(["--verify-pending", "--out", str(tmp_path / "out")]) == 2

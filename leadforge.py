@@ -1177,9 +1177,10 @@ class Verifier:
         outcome, _ = self.probe(mx_hosts, [addr], deadline)
         return {"valid": "catchall", "invalid": "reject"}.get(outcome, outcome)
 
-    def verify_domain(self, domain: str, mx: list[str] | None, leads: list[Lead], pool, deadline: float) -> None:
+    def verify_domain(self, domain: str, mx: list[str] | None, leads: list[Lead], pool, deadline: float) -> str:
+        """Verify leads in place. Returns skipped | catchall | greylist | error | probed."""
         if not leads:
-            return
+            return "skipped"
         stamp = utc_now()
 
         def set_all(status: str) -> None:
@@ -1188,19 +1189,19 @@ class Verifier:
                 l.row["verified_at"] = stamp
 
         if not mx or self.disabled:
-            return                                   # no MX known or SMTP off: stays unverified
+            return "skipped"                         # no MX known or SMTP off: stays unverified
         if is_m365(mx):
             set_all("catchall")                      # M365 RCPT answers are unreliable: treat as catch-all
-            return
+            return "catchall"
         verdict = self.catchall.get(domain, lambda d: self.probe_catchall(d, mx, deadline))
         if verdict == "catchall":
             set_all("catchall")
-            return
+            return "catchall"
         if verdict == "greylist":
             set_all("greylist")
-            return
+            return "greylist"
         if verdict != "reject":
-            return                                   # error: stays unverified
+            return "error"                           # stays unverified
         futures = {pool.submit(self.probe, mx, l.candidates, deadline): l for l in leads}
         for fut in cf.as_completed(futures):
             lead = futures[fut]
@@ -1217,6 +1218,7 @@ class Verifier:
                 lead.row.update(status="invalid", email="")
             else:
                 lead.row["status"] = "greylist"
+        return "probed"
 
 
 # --------------------------------------------------------------------------
@@ -1386,6 +1388,87 @@ def merge_outputs(out_dir: str | Path, sources: list[Path]) -> dict[str, int]:
 
 
 # --------------------------------------------------------------------------
+# Verify-only mode: check rows a harvest-only run left unverified
+# --------------------------------------------------------------------------
+GUESSED_RE = re.compile(r"email=guessed:([a-z_.]+)")
+
+
+def person_key(r: dict) -> tuple:
+    return tuple((r.get(k) or "").strip().lower() for k in ("first", "last", "domain"))
+
+
+def pending_leads(rows: list[dict], retry: bool = False) -> dict[str, list[Lead]]:
+    """people.csv rows still `unverified` and never tried (or all, with retry), grouped by domain."""
+    groups: dict[str, list[Lead]] = {}
+    for r in rows:
+        if r.get("status") != "unverified" or not r.get("email") or not r.get("domain"):
+            continue
+        if r.get("verified_at") and not retry:
+            continue                                  # tried before, server would not say
+        domain = r["domain"].strip().lower()
+        email = r["email"].strip().lower()
+        m = GUESSED_RE.search(r.get("source") or "")
+        if m and r.get("first") and r.get("last"):
+            cands = permutations(r["first"], r["last"], domain, m.group(1))
+            cands = [email] + [c for c in cands if c != email]
+        else:
+            cands = [email]                           # published address: check exactly that one
+        lst = groups.setdefault(domain, [])
+        if len(lst) < MAX_VERIFY_PER_DOMAIN:
+            lst.append(Lead(r, "people", cands[:6], True))
+    return groups
+
+
+def verify_pending(out_dir: str | Path, verifier: Verifier, pool, dns_fn=dns_lookup,
+                   budget_minutes: int | None = None, retry: bool = False,
+                   smtp_cap_s: float = DOMAIN_SMTP_CAP_S) -> Counter:
+    """Verify pending rows in place and rewrite people/valid/catchall/new-leads atomically."""
+    out = Path(out_dir)
+    people = read_csv_rows(out / "people.csv")
+    groups = pending_leads(people, retry)
+    counts: Counter = Counter()
+    start = time.monotonic()
+    log(f"Verify-only: {sum(map(len, groups.values()))} row(s) pending across {len(groups)} domain(s).")
+    for domain, leads in sorted(groups.items()):
+        if verifier.disabled:
+            counts["not_reached"] += len(leads)
+            continue
+        if budget_exceeded(start, time.monotonic(), budget_minutes):
+            log(f"Budget of {budget_minutes} min reached; the rest stays pending for next time.")
+            counts["not_reached"] += len(leads)
+            continue
+        mx, _ = dns_fn(domain)
+        if mx is None:
+            counts["dns_error"] += len(leads)         # transient: retried next time
+            continue
+        outcome = verifier.verify_domain(domain, mx, leads, pool, time.monotonic() + smtp_cap_s)
+        if (outcome == "probed" or mx == []) and not verifier.disabled:
+            stamp = utc_now()
+            for l in leads:                           # server answered but would not confirm: mark as tried
+                if l.row["status"] == "unverified":
+                    l.row["verified_at"] = stamp
+        for l in leads:
+            counts[l.row["status"]] += 1
+        log(f"[{dlabel(domain)}] " + ", ".join(f"{s}={sum(1 for l in leads if l.row['status'] == s)}"
+                                               for s in sorted({l.row['status'] for l in leads})))
+
+    if not groups:
+        return counts
+    moved = [r for r in people if r["status"] == "catchall"]
+    keep = [r for r in people if r["status"] != "catchall"]
+    write_csv_atomic(out / "people.csv", sorted(dedupe_rows(keep), key=sort_key))
+    for name, extra in (("catchall.csv", moved), ("valid.csv", [r for r in keep if r["status"] == "valid"])):
+        rows = dedupe_rows(read_csv_rows(out / name) + extra)
+        write_csv_atomic(out / name, sorted(rows, key=sort_key))
+    new_path = out / NEW_FILE
+    if new_path.exists():
+        updated = {person_key(l.row): l.row for ls in groups.values() for l in ls if l.row.get("first")}
+        rows = [updated.get(person_key(r), r) if r.get("first") else r for r in read_csv_rows(new_path)]
+        write_csv_atomic(new_path, rows)
+    return counts
+
+
+# --------------------------------------------------------------------------
 # Domain pipeline
 # --------------------------------------------------------------------------
 def process_domain(domain: str, http, dns_fn=dns_lookup, verifier: Verifier | None = None,
@@ -1471,6 +1554,26 @@ def cmd_run(args) -> int:
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
     log(f"Finished: {processed} domain(s) handled.")
+    return 0
+
+
+def cmd_verify(args) -> int:
+    proxy = load_proxy(args)
+    if not proxy and not args.force_smtp:
+        log("--verify-pending needs a SOCKS5 proxy (--proxy-env) or --force-smtp (direct port 25).")
+        return 2
+    helo = os.environ.get("LEADFORGE_HELO", "").strip() or socket.getfqdn()
+    verifier = Verifier(proxy, helo, os.environ.get("LEADFORGE_MAIL_FROM", "").strip())
+    log(f"LeadForge {VERSION}: verify-only, {'via SOCKS5 proxy' if proxy else 'direct port 25'}.")
+    pool = cf.ThreadPoolExecutor(max_workers=SMTP_WORKERS, thread_name_prefix="smtp")
+    try:
+        counts = verify_pending(args.out, verifier, pool, dns_lookup, args.budget_minutes,
+                                args.retry_unverified)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    log("Verify-only finished: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing pending"))
+    if verifier.disabled:
+        log("SMTP stopped after repeated connection failures; untouched rows stay pending.")
     return 0
 
 
@@ -1570,6 +1673,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-domains", type=int, default=300, help="--plan: cap on domains (default 300)")
     p.add_argument("--batch-size", type=int, default=40, help="--plan: domains per batch (default 40)")
     p.add_argument("--merge-from", metavar="DIR", help="workflow helper: merge artifact dirs under DIR into --out")
+    p.add_argument("--verify-pending", action="store_true",
+                   help="verify-only: SMTP-check unverified rows already in --out (needs --force-smtp or a proxy)")
+    p.add_argument("--retry-unverified", action="store_true",
+                   help="--verify-pending: also retry rows tried before that stayed unverified")
     return p
 
 
@@ -1580,6 +1687,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_selftest(args)
     if args.merge_from:
         return cmd_merge(args)
+    if args.verify_pending:
+        if args.no_smtp:
+            parser.error("--verify-pending cannot be combined with --no-smtp")
+        return cmd_verify(args)
     if not args.domains:
         parser.error("--domains is required")
     if args.plan:

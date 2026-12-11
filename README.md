@@ -42,6 +42,8 @@ python -m pip install pytest && python -m pytest -q tests
 | `--proxy-env` | Read `SOCKS5_PROXY` from the environment. Without this flag the variable is ignored. |
 | `--plan DIR`, `--max-domains`, `--batch-size` | Workflow helper (added): drops done domains, caps, writes `DIR/batch-NNN.txt`, prints the matrix JSON and writes `matrix`/`count` to `$GITHUB_OUTPUT`. |
 | `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`. |
+| `--verify-pending` | Verify-only (added): no crawling. Checks rows in `--out` that are `status=unverified` with an empty `verified_at`, rebuilds guessed candidates from the `source` column, and rewrites `people.csv`, `valid.csv`, `catchall.csv` and `new-leads.csv` in place. Needs a proxy or `--force-smtp`. Safe to run twice. |
+| `--retry-unverified` | With `--verify-pending`: also retry rows already tried once (inconclusive, `verified_at` set). |
 
 Optional environment variables (these are not secrets; in Actions set them as repository **variables**):
 
@@ -72,6 +74,32 @@ repository secret (`host:port` or `user:pass@host:port`, optional `socks5://` pr
 The proxy's exit IP needs port 25 open, a PTR record, and a clean reputation. Residential
 and many cloud IPs are blocklisted by large mail providers. When an RCPT is refused for
 policy or blocklist reasons, LeadForge marks the row `unverified`, never `invalid`.
+
+### Option A (recommended): verify on your own PC
+
+Keep GitHub Actions harvest-only and verify afterwards from a computer whose network allows
+outbound port 25 (many office and home lines do; check with `--selftest`).
+
+1. Clone the private data repo next to this one (`..\leadforge-data`).
+2. After a harvest run has finished, double-click `verify-local.cmd` (Windows). It runs
+   `verify-local.ps1`, which pulls the data repo, runs `--selftest` and stops if port 25 is
+   blocked, picks an EHLO name (reverse DNS of the public IP when there is one, otherwise the
+   PC name), runs `--verify-pending --force-smtp --budget-minutes 60`, then commits
+   `out/` with `[skip ci]` and pushes.
+3. Options: `-NoPush` (check only, commit nothing), `-RetryUnverified`, `-BudgetMinutes N`,
+   `-DataDir PATH`, `-Python PATH`.
+
+Do not run it while a workflow run is still publishing; the script rebases before pushing,
+but two writers to the same CSV can still conflict. Without a PTR record some providers
+(often Microsoft 365, which LeadForge treats as catch-all anyway) refuse probes; those rows
+stay `unverified` with `verified_at` set, meaning "tried, inconclusive".
+
+### Option B: a SOCKS5 proxy on a small VPS
+
+`proxy/setup-socks5.sh` installs Dante on a fresh Debian/Ubuntu VPS whose provider allows
+port 25: username auth, forwards to port 25 only, firewall on, credentials saved to
+`/root/socks5_proxy.txt` (never printed). Put the value in the `SOCKS5_PROXY` secret. Untested
+on a real server.
 
 ## Pipeline
 
@@ -319,10 +347,10 @@ Those obligations sit with whatever system you use to send.
 
 ## Tests
 
-`tests/test_units.py` (pytest) has 38 tests covering security.txt parsing, robots
+`tests/test_units.py` (pytest) has 42 tests covering security.txt parsing, robots
 matching, pattern order per locale, role detection, name/title scoring, catch-all caching,
 greylist retries, valid/catch-all splitting, CSV dedupe and merge, `new-leads.csv` deltas,
-log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse
+verify-only mode, log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse
 fixture makes any socket connect or DNS lookup fail the test, so CI provably runs with zero
 network access.
 
