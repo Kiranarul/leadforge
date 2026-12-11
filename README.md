@@ -101,6 +101,44 @@ port 25: username auth, forwards to port 25 only, firewall on, credentials saved
 `/root/socks5_proxy.txt` (never printed). Put the value in the `SOCKS5_PROXY` secret. Untested
 on a real server.
 
+## Dashboard (Cloudflare Worker)
+
+`dashboard/` is a password-protected control room that runs the whole flow from one page:
+
+```
+domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) -> email check (PC agent) -> leads
+```
+
+* **Domains**: edit `domains.txt` in the private data repo; shows total / harvested / new.
+* **Harvest**: starts the workflow (`workflow_dispatch`), shows the live stage per job and an
+  ETA, can cancel the run.
+* **Email check**: queues a job for the PC agent (`agent.py`), shows progress per domain,
+  ETA and the live log, can cancel. A port-25 self-test button is included.
+* **Run full flow**: harvest, then the email check starts automatically when the run
+  succeeds. The flow advances on every status poll (no cron).
+* **Leads**: counts, searchable preview of each CSV, download.
+* **Estimates** start from defaults (30 s per domain to harvest, 15 s per domain to check)
+  and are re-learned from every finished run (moving average stored in D1).
+
+Pieces:
+
+| Piece | Where | Notes |
+|---|---|---|
+| Worker + static UI | `dashboard/src/index.js`, `dashboard/public/` | strict CSP, all lead data rendered as text |
+| State | Cloudflare D1 `leadforge-dashboard` (`dashboard/schema.sql`) | jobs, flows, events, learned timings |
+| PC agent | `agent.py` + `start-agent.cmd` | outbound HTTPS polling only; runs `verify-local.ps1`; one per PC |
+
+Worker secrets (`wrangler secret put`): `DASH_PASSWORD`, `SESSION_SECRET`, `AGENT_TOKEN`,
+`GH_DATA_TOKEN` (Contents read/write on the data repo), `GH_RUN_TOKEN` (Actions read/write
+on the repo that runs the workflow). Sessions are HMAC-signed HttpOnly SameSite=Strict
+cookies for 7 days; changing `DASH_PASSWORD` signs everyone out; 8 wrong passwords per IP
+lock login for 15 minutes. The agent reads its URL and token file path from
+`agent.config.json` (git-ignored).
+
+Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id in
+`wrangler.jsonc`), `npx wrangler d1 execute leadforge-dashboard --remote --file schema.sql`,
+`npx wrangler deploy`, then set the secrets.
+
 ## Pipeline
 
 1. **robots.txt**: fetched once per domain (tries `https://domain`, then
@@ -113,7 +151,7 @@ on a real server.
    `team|leadership|about|staff|people`. Extracts `mailto:`, `tel:`, emails at the target
    domain, LinkedIn `/in/` URLs **as linked from the company's own site**, schema.org
    `Person` JSON-LD, and name/title pairs.
-3. **Names**: only 2-3 capitalised tokens (after stripping Dr./Mr./Ms./Shri/Smt…), with a
+3. **Names**: only 2-3 capitalised tokens (after stripping Dr./Mr./Ms./Shri/Smtâ€¦), with a
    title from the fixed regex
    `ciso|cio|cto|vp|director|head of|manager|lead|architect|soc|devsecops|grc|dpo|information security|infosec`
    on the same line or the line directly below or above. Confidence:
@@ -148,7 +186,7 @@ on a real server.
 | HTTP per domain | `--max-per-domain` (default 12), redirect hops included |
 | SMTP worker pool | 3, global |
 | SMTP per MX host | max 2 concurrent connections |
-| SMTP connect pacing | ≥ 0.4 s between connects + 0-0.3 s jitter, global |
+| SMTP connect pacing | â‰¥ 0.4 s between connects + 0-0.3 s jitter, global |
 | SMTP per domain | max 25 people probed; max 8 min of SMTP time, after which the rest stay `unverified` |
 | User-Agent | rotated across 3 honest `LeadForge/1.0 (+contact URL)` strings. It never pretends to be a browser. |
 | Budget | `--budget-minutes` checked before each domain |
@@ -214,7 +252,7 @@ only `contents: read`: all writes go to the data repo through its deploy key.
 |---|---|---|
 | `test` *(added)* | 10 min | Runs the offline unit tests. Nothing harvests if they fail. |
 | `prepare` | 10 min | Fails with a clear message if `DATA_REPO`, `DATA_REPO_SSH_KEY` or `ARTIFACT_PASSPHRASE` is missing. Checks out the data repo, `--plan` (drop done domains, cap, split), outputs only the batch numbers and the data commit SHA. |
-| `run` | 90 min × batch | Matrix, max-parallel 10, fail-fast off. Checks out the data repo **at that same SHA** and re-plans, so every job gets the identical split without the domain list ever being uploaded. Informational self-test, `--budget-minutes 75`, masked logs. Results are tarred and encrypted (AES-256-CBC, PBKDF2 200k) before `out-<n>` is uploaded with `always()`. |
+| `run` | 90 min Ã— batch | Matrix, max-parallel 10, fail-fast off. Checks out the data repo **at that same SHA** and re-plans, so every job gets the identical split without the domain list ever being uploaded. Informational self-test, `--budget-minutes 75`, masked logs. Results are tarred and encrypted (AES-256-CBC, PBKDF2 200k) before `out-<n>` is uploaded with `always()`. |
 | `publish` | 15 min | Unless cancelled: decrypt `out-*`, merge into the data repo's `out/`, dedupe, sort, rewrite `done.txt` and `new-leads.csv`, commit `[skip ci]`, `pull --rebase --autostash`, push to the data repo. No changes means exit 0 with no commit. |
 
 Worst case for one batch: 75 min budget + at most ~3 min of HTTP + 8 min of SMTP for the
@@ -241,9 +279,9 @@ repo), the results (encrypted artifacts, pushed only to the private repo) and do
    ssh-keygen -t ed25519 -N "" -C leadforge-bot -f leadforge_deploy
    ```
 
-   * Data repo → Settings → Deploy keys → Add: paste `leadforge_deploy.pub`, tick
+   * Data repo â†’ Settings â†’ Deploy keys â†’ Add: paste `leadforge_deploy.pub`, tick
      **Allow write access**.
-   * Code repo → Settings → Secrets and variables → Actions → **Secret**
+   * Code repo â†’ Settings â†’ Secrets and variables â†’ Actions â†’ **Secret**
      `DATA_REPO_SSH_KEY`: paste the private key `leadforge_deploy` (whole file).
    * Delete both local files afterwards.
 
@@ -266,7 +304,7 @@ repo), the results (encrypted artifacts, pushed only to the private repo) and do
    | `LEADFORGE_CONTACT_URL` | recommended | a page that explains the crawler and how to opt out. Defaults to the code repo URL. |
    | `LEADFORGE_HELO`, `LEADFORGE_MAIL_FROM` | with a proxy | see [CLI](#cli) |
 
-5. Actions → leadforge → **Run workflow** with a small `max_domains` (e.g. 5) and check the
+5. Actions â†’ leadforge â†’ **Run workflow** with a small `max_domains` (e.g. 5) and check the
    data repo for a new commit.
 
 Decrypting an artifact by hand:
@@ -331,7 +369,7 @@ Those obligations sit with whatever system you use to send.
 * Obfuscated emails (`name [at] example.com`) are **not** decoded: people who obfuscate are
   asking not to be harvested. Off-domain emails are dropped.
 * Role list is the brief's 8 plus common shared mailboxes (`security`, `privacy`, `contact`,
-  `hello`, `noreply`, `dpo`, `grievance`, …). Every `security.txt` contact is a role.
+  `hello`, `noreply`, `dpo`, `grievance`, â€¦). Every `security.txt` contact is a role.
 * Phones only come from `tel:` links (no free-text phone regex). A person gets a phone only
   if the `tel:` link is inside that person's own card. Role rows get the site's first one.
 * `review.csv` rows and anything beyond 25 people per domain are never SMTP-probed.
@@ -347,7 +385,7 @@ Those obligations sit with whatever system you use to send.
 
 ## Tests
 
-`tests/test_units.py` (pytest) has 42 tests covering security.txt parsing, robots
+`tests/test_units.py` (pytest) has 43 tests covering security.txt parsing, robots
 matching, pattern order per locale, role detection, name/title scoring, catch-all caching,
 greylist retries, valid/catch-all splitting, CSV dedupe and merge, `new-leads.csv` deltas,
 verify-only mode, log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse

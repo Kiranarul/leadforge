@@ -472,6 +472,19 @@ def test_pending_leads_rebuilds_candidates_and_skips_done_rows():
     assert len(lf.pending_leads(rows, retry=True)["acme.com"]) == 3     # retry includes tried rows
 
 
+def test_verify_pending_logs_progress_for_every_domain(tmp_path, capsys):
+    rows = [lf.make_row(email=f"j.doe@d{i}.com", first="Jane", last="Doe", domain=f"d{i}.com",
+                        status="unverified", source="p; email=published") for i in range(3)]
+    out = _people_out(tmp_path, rows)
+    mx = {"d0.com": ["mx.d0.com"], "d1.com": None, "d2.com": ["mx.d2.com"]}
+    rcpt = lambda a: [(x, "invalid" if x.startswith("lf-") else "valid") for x in a]
+    with cf.ThreadPoolExecutor(1) as pool:
+        lf.verify_pending(out, ScriptedVerifier([rcpt] * 10), pool, dns_fn=lambda d: (mx[d], ""))
+    err = capsys.readouterr().err
+    assert [l for l in err.splitlines() if l.startswith("PROGRESS")] == \
+        ["PROGRESS 1/3", "PROGRESS 2/3", "PROGRESS 3/3"]
+
+
 def test_verify_pending_updates_files_and_is_idempotent(tmp_path):
     out = _people_out(tmp_path, [
         lf.make_row(email="j.doe@acme.com", first="Jane", last="Doe", domain="acme.com",

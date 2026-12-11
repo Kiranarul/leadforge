@@ -11,3 +11,9 @@ run-out/
 domains.txt
 out/
 data/
+# Local PC agent config (dashboard URL + token file path) and Wrangler state.
+agent.config.json
+agent.log
+dashboard/.wrangler/
+dashboard/node_modules/
+agent.err.log

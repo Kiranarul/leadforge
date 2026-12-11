@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "leadforge-dashboard",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "leadforge-dashboard", "database_id": "75037b6b-5bfe-4414-9251-7b8456f784ff" }
+  ],
+  "vars": {
+    "DATA_REPO": "Kiranarul/leadforge-data",
+    "DATA_BRANCH": "main",
+    "RUN_REPO": "mpowerindiaorgin-a11y/leadforge",
+    "RUN_BRANCH": "main",
+    "WORKFLOW_FILE": "leadforge.yml"
+  },
+  "observability": { "enabled": true }
+  // Secrets (wrangler secret put): DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN
+}

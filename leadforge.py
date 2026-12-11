@@ -1429,17 +1429,21 @@ def verify_pending(out_dir: str | Path, verifier: Verifier, pool, dns_fn=dns_loo
     counts: Counter = Counter()
     start = time.monotonic()
     log(f"Verify-only: {sum(map(len, groups.values()))} row(s) pending across {len(groups)} domain(s).")
-    for domain, leads in sorted(groups.items()):
+    total = len(groups)
+    for i, (domain, leads) in enumerate(sorted(groups.items()), 1):
         if verifier.disabled:
             counts["not_reached"] += len(leads)
+            log(f"PROGRESS {i}/{total}")
             continue
         if budget_exceeded(start, time.monotonic(), budget_minutes):
             log(f"Budget of {budget_minutes} min reached; the rest stays pending for next time.")
-            counts["not_reached"] += len(leads)
-            continue
+            counts["not_reached"] += sum(len(v) for _, v in sorted(groups.items())[i - 1:])
+            log(f"PROGRESS {total}/{total}")
+            break
         mx, _ = dns_fn(domain)
         if mx is None:
             counts["dns_error"] += len(leads)         # transient: retried next time
+            log(f"PROGRESS {i}/{total}")
             continue
         outcome = verifier.verify_domain(domain, mx, leads, pool, time.monotonic() + smtp_cap_s)
         if (outcome == "probed" or mx == []) and not verifier.disabled:
@@ -1451,6 +1455,7 @@ def verify_pending(out_dir: str | Path, verifier: Verifier, pool, dns_fn=dns_loo
             counts[l.row["status"]] += 1
         log(f"[{dlabel(domain)}] " + ", ".join(f"{s}={sum(1 for l in leads if l.row['status'] == s)}"
                                                for s in sorted({l.row['status'] for l in leads})))
+        log(f"PROGRESS {i}/{total}")
 
     if not groups:
         return counts

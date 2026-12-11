@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>LeadForge</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="loginForm" class="card login-card">
+    <h1>LeadForge</h1>
+    <p class="muted">Sign in to control the lead pipeline.</p>
+    <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
+    <button type="submit" class="primary">Sign in</button>
+    <p id="loginErr" class="err"></p>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="brand">LeadForge <span class="muted">control room</span></div>
+    <div class="hdr-right">
+      <span id="agentPill" class="pill">PC agent: …</span>
+      <span id="updated" class="muted small"></span>
+      <button id="refreshBtn" class="ghost">Refresh</button>
+      <button id="logoutBtn" class="ghost">Sign out</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <section class="card">
+    <div class="row between">
+      <h2>Pipeline</h2>
+      <div id="flowState" class="muted"></div>
+    </div>
+    <div class="pipeline">
+      <div class="step" id="st-domains"><div class="step-n">1</div><div class="step-t">Domains</div><div class="step-s"></div><div class="step-d muted small"></div></div>
+      <div class="arrow">→</div>
+      <div class="step" id="st-harvest"><div class="step-n">2</div><div class="step-t">Harvest <span class="muted small">GitHub</span></div><div class="step-s"></div><div class="bar"><i></i></div><div class="step-d muted small"></div></div>
+      <div class="arrow">→</div>
+      <div class="step" id="st-verify"><div class="step-n">3</div><div class="step-t">Email check <span class="muted small">this PC</span></div><div class="step-s"></div><div class="bar"><i></i></div><div class="step-d muted small"></div></div>
+      <div class="arrow">→</div>
+      <div class="step" id="st-leads"><div class="step-n">4</div><div class="step-t">Leads ready</div><div class="step-s"></div><div class="step-d muted small"></div></div>
+    </div>
+    <div class="controls">
+      <label>Max domains <input id="maxDomains" type="number" min="1" max="5000" value="300"></label>
+      <label>Batch size <input id="batchSize" type="number" min="5" max="200" value="40"></label>
+      <label>Check time limit (min) <input id="budget" type="number" min="5" max="600" value="60"></label>
+      <label class="chk"><input id="retry" type="checkbox"> Re-try inconclusive emails</label>
+    </div>
+    <div class="row gap">
+      <button id="flowBtn" class="primary big">Run full flow</button>
+      <button id="flowCancelBtn" class="danger hidden">Cancel flow</button>
+      <span id="flowEst" class="muted"></span>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1 · Domains</h2>
+      <div id="domainStats" class="stats"></div>
+      <textarea id="domainsText" spellcheck="false" placeholder="One company website per line, e.g.&#10;acme.com&#10;example.org"></textarea>
+      <div class="row gap">
+        <button id="saveDomainsBtn">Save domains</button>
+        <span id="domainsMsg" class="muted small"></span>
+      </div>
+      <p class="muted small">Lines starting with # are notes. Domains already harvested are skipped automatically.</p>
+    </section>
+
+    <section class="card">
+      <h2>2 · Harvest <span class="muted small">GitHub Actions</span></h2>
+      <div id="harvestNow"></div>
+      <div class="row gap">
+        <button id="harvestBtn">Start harvest only</button>
+        <button id="harvestCancelBtn" class="danger hidden">Cancel run</button>
+      </div>
+      <h3>Recent runs</h3>
+      <ul id="runs" class="list"></ul>
+    </section>
+
+    <section class="card">
+      <h2>3 · Email check <span class="muted small">on this PC</span></h2>
+      <div id="verifyNow"></div>
+      <div class="row gap">
+        <button id="verifyBtn">Check emails only</button>
+        <button id="selftestBtn" class="ghost">Test port 25</button>
+        <button id="verifyCancelBtn" class="danger hidden">Cancel check</button>
+      </div>
+      <details>
+        <summary>Live log</summary>
+        <pre id="log"></pre>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>Activity</h2>
+      <ul id="events" class="list"></ul>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="row between wrap">
+      <h2>4 · Leads</h2>
+      <div class="row gap wrap">
+        <div id="tabs" class="tabs"></div>
+        <input id="search" type="search" placeholder="Search…">
+        <button id="downloadBtn">Download CSV</button>
+      </div>
+    </div>
+    <div id="leadCounts" class="stats"></div>
+    <div class="table-wrap"><table id="leadsTable"></table></div>
+    <p id="leadsMeta" class="muted small"></p>
+  </section>
+  <footer class="muted small">Times are estimates that improve after each run.</footer>
+</div>
+</body>
+</html>
