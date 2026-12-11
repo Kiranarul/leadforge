@@ -78,11 +78,11 @@ function toast(msg, bad = false) {
   setTimeout(() => t.remove(), bad ? 9000 : 6000);
 }
 function opts() {
-  return { max_domains: +$("#maxDomains").value || 300, batch_size: +$("#batchSize").value || 40, budget_minutes: +$("#budget").value || 60, retry: $("#retry").checked };
+  return { max_domains: +$("#maxDomains").value || 300, batch_size: +$("#batchSize").value || 30, budget_minutes: +$("#budget").value || 60, retry: $("#retry").checked };
 }
 function harvestPlan(n, bs, L) {
   const batches = Math.max(1, Math.ceil(n / bs)), per = Math.ceil(n / batches);
-  const batchDur = Math.min(L.job_setup + per * L.harvest_spd, 5400);
+  const batchDur = Math.min(L.job_setup + Math.max(60, per * L.harvest_spd), 5400);
   return { n, batches, total_s: L.job_test + L.job_prepare + Math.ceil(batches / MAX_PARALLEL) * batchDur + L.job_publish };
 }
 
@@ -143,6 +143,7 @@ $("#saveDomainsBtn").addEventListener("click", (e) => act(e.currentTarget, async
 $("#search").addEventListener("input", () => { clearTimeout($("#search").t); $("#search").t = setTimeout(() => loadLeads(true), 350); });
 $("#segSel").addEventListener("change", () => loadLeads(true));
 $("#dmOnly").addEventListener("change", () => loadLeads(true));
+$("#sizeSel").addEventListener("change", () => loadLeads(true));
 $("#downloadBtn").addEventListener("click", () => { window.location.href = `/api/download?file=${encodeURIComponent(leadsFile)}`; });
 
 // ------------------------------------------------------------------ loading
@@ -350,7 +351,7 @@ async function loadLeads(force = false) {
   if (!force && leadsSha === S.data.sha) return;
   const q = $("#search").value.trim();
   try {
-    const r = await call(`/api/leads?file=${encodeURIComponent(leadsFile)}&limit=300&q=${encodeURIComponent(q)}&seg=${encodeURIComponent($("#segSel").value)}&dm=${$("#dmOnly").checked ? 1 : 0}`);
+    const r = await call(`/api/leads?file=${encodeURIComponent(leadsFile)}&limit=300&q=${encodeURIComponent(q)}&seg=${encodeURIComponent($("#segSel").value)}&dm=${$("#dmOnly").checked ? 1 : 0}&size=${encodeURIComponent($("#sizeSel").value)}`);
     leadsSha = S.data.sha;
     renderLeads(r);
   } catch (e) { $("#leadsMeta").textContent = e.message; }
@@ -367,21 +368,40 @@ function renderLeads(r) {
       if (i === ti && r.dm[n]) td.append(el("span", { class: "star", title: "Decision maker", text: "★" }));
       td.append(row[i] || "");
       return td;
-    }), el("td", { class: "segtag", text: seg ? `${seg.industry} · ${seg.region}` : "" }));
+    }), el("td", { class: "segtag", text: seg ? [seg.industry, seg.region, seg.size ? `${SIZE_TEXT[seg.size] || seg.size} staff` : ""].filter(Boolean).join(" · ") : "" }));
   }));
   fill($("#leadsTable"), thead, tbody);
   $("#leadsMeta").textContent = r.total ? `Showing ${r.rows.length} of ${r.matched}${r.matched !== r.total ? ` matches (${r.total} rows)` : " rows"}. ★ = decision maker. Download for the full file.` : "No rows in this file yet.";
 }
 
 // ------------------------------------------------------------------ finder
-const finder = { running: false, steps: [], search: null, cands: [], sel: new Set(), filter: "new", etaText: "" };
+const finder = { running: false, steps: [], search: null, cands: [], sel: new Set(), filter: "new", etaText: "", sizes: new Set(), sizeUnknown: true };
+const SIZE_BANDS = ["1-10", "11-50", "51-200", "201-1000", "1001+"];
+const SIZE_TEXT = { "1-10": "1–10", "11-50": "11–50", "51-200": "51–200", "201-1000": "201–1,000", "1001+": "1,000+" };
+const formSizes = new Set();
+function sizePicks(box, set, onChange) {
+  fill(box, ...SIZE_BANDS.map((k) => {
+    const b = el("button", { type: "button", class: "pick" + (set.has(k) ? " on" : ""), text: SIZE_TEXT[k] });
+    b.addEventListener("click", () => { set.has(k) ? set.delete(k) : set.add(k); b.classList.toggle("on", set.has(k)); onChange && onChange(); });
+    return b;
+  }));
+}
+sizePicks($("#fSizes"), formSizes);
+// A company passes the team-size filter when its band is picked, or its size is unknown and unknowns are kept.
+const sizeOk = (x) => !finder.sizes.size || (x.size ? finder.sizes.has(x.size) : finder.sizeUnknown);
+function sizeEl(x) {
+  if (!x.size) return el("span", { class: "muted", title: x.size_src === "none" ? "AI could not tell" : "Not estimated yet", text: "?" });
+  const t = SIZE_TEXT[x.size] || x.size;
+  return el("span", { class: "size", title: x.size_src === "count" && x.employees ? `${num(x.employees)} employees (Wikidata)` : "AI estimate" },
+    x.size_src === "count" && x.employees ? num(x.employees) : t, x.size_src === "ai" ? el("span", { class: "est", text: "est." }) : null);
+}
 const FSTEPS = [
   { k: "plan", label: "Understand the brief", est: 8 },
   { k: "map", label: "OpenStreetMap places", est: 40 },
   { k: "wikidata", label: "Wikidata organisations", est: 10 },
   { k: "ai", label: "AI suggestions", est: 15 },
   { k: "check", label: "Remove duplicates, check mail servers", est: 10 },
-  { k: "score", label: "Rank by fit (AI)", est: 15 },
+  { k: "score", label: "Rank by fit and team size (AI)", est: 15 },
 ];
 let finderLoaded = false;
 async function loadFinder() {
@@ -457,8 +477,10 @@ $("#findForm").addEventListener("submit", async (ev) => {
     seller: $("#fSeller").value, offering: $("#fOffering").value, industry: $("#fIndustry").value, region: $("#fRegion").value, count: +$("#fCount").value,
     sources: { map: $("#sMap").checked, wikidata: $("#sWiki").checked, ai: $("#sAi").checked },
     skip_chains: $("#oChains").checked, skip_gov: $("#oGov").checked, score: $("#oScore").checked,
+    sizes: [...formSizes], size_unknown: $("#oSizeUnknown").checked,
   };
   if (!body.sources.map && !body.sources.wikidata && !body.sources.ai) return toast("Pick at least one source.", true);
+  if (body.sizes.length && !body.score && !$("#oScore").disabled) { body.score = true; $("#oScore").checked = true; toast("Team size is estimated during AI ranking, so ranking was switched on."); }
   runFinder(body);
 });
 
@@ -513,7 +535,7 @@ async function runFinder(body) {
         const r = await call("/api/finder/score", { method: "POST", body: { id: s.id } });
         if (r.error) { stepState("score", "bad", r.error); break; }
         scored += r.scored; scoreLeft = r.remaining;
-        stepState("score", "run", `Scored ${scored}${r.remaining ? `, ${r.remaining} to go` : ""}`);
+        stepState("score", "run", `Scored and sized ${scored}${r.remaining ? `, ${r.remaining} to go` : ""}`);
         if (!r.remaining) { stepState("score", "ok", `Scored ${scored} companies`); break; }
       }
       if (finder.steps.find((x) => x.k === "score").st === "run") stepState("score", "ok", `Scored the top ${scored}; the rest are unscored`);
@@ -539,7 +561,11 @@ async function openSearch(id, scroll) {
     const r = await call(`/api/finder/search?id=${id}`);
     finder.search = r.search; finder.cands = r.candidates;
     // Pre-select the best matches, up to the number asked for (the list is already sorted by fit).
-    finder.sel = new Set(r.candidates.filter((c) => c.status === "new").slice(0, (r.search.params && r.search.params.count) || 100).map((c) => c.domain));
+    const prm = r.search.params || {};
+    finder.sizes = new Set((prm.sizes || []).filter((k) => SIZE_BANDS.includes(k)));
+    finder.sizeUnknown = prm.size_unknown !== false;
+    $("#resUnknown").checked = finder.sizeUnknown;
+    finder.sel = new Set(r.candidates.filter((c) => c.status === "new" && sizeOk(c)).slice(0, prm.count || 100).map((c) => c.domain));
     finder.filter = r.candidates.some((c) => c.status === "new") ? "new" : "all";
     if (!finder.running && !finder.steps.length) renderPlan(r.search);
     renderResults();
@@ -559,20 +585,25 @@ function renderResults() {
   $("#resTitle").textContent = `#${s.id} · ${s.label}`;
   const c = s.counts || {};
   $("#resSub").textContent = `${all.length} companies found · ${c.new || 0} new · ${(c.in_list || 0) + (c.harvested || 0)} already in your lists (duplicates removed) · ${s.added || 0} added · best ${(s.params && s.params.count) || 100} pre-selected`;
+  sizePicks($("#resSizes"), finder.sizes, sizeChanged);
+  const unsized = all.filter((x) => ["new", "added"].includes(x.status) && !x.size_src).length;
+  $("#sizeBtn").classList.toggle("hidden", !unsized || !(S && S.ai) || finder.running);
+  const hiddenBySize = all.filter((x) => inFilter(x, finder.filter) && !sizeOk(x)).length;
+  $("#sizeMsg").textContent = [unsized ? `${unsized} without a size estimate` : "", hiddenBySize ? `${hiddenBySize} hidden by team size` : ""].filter(Boolean).join(" · ");
   fill($("#resTabs"), ...FILTERS.map(([k, label]) => {
-    const n = all.filter((x) => inFilter(x, k)).length;
+    const n = all.filter((x) => inFilter(x, k) && sizeOk(x)).length;
     const b = el("button", { class: finder.filter === k ? "active" : "", text: `${label} · ${n}` });
     b.addEventListener("click", () => { finder.filter = k; renderResults(); });
     return b;
   }));
   const q = $("#resSearch").value.trim().toLowerCase();
-  const rows = all.filter((x) => inFilter(x, finder.filter) && (!q || `${x.domain} ${x.name || ""} ${x.category || ""} ${x.city || ""}`.toLowerCase().includes(q)));
+  const rows = all.filter((x) => inFilter(x, finder.filter) && sizeOk(x) && (!q || `${x.domain} ${x.name || ""} ${x.category || ""} ${x.city || ""}`.toLowerCase().includes(q)));
   const shown = rows.slice(0, 1000);
   const selectable = (x) => x.status === "new";
   const allBox = el("input", { type: "checkbox", title: "Select all shown" });
   allBox.checked = shown.some(selectable) && shown.filter(selectable).every((x) => finder.sel.has(x.domain));
   allBox.addEventListener("change", () => { for (const x of shown.filter(selectable)) allBox.checked ? finder.sel.add(x.domain) : finder.sel.delete(x.domain); renderResults(); });
-  const thead = el("thead", {}, el("tr", {}, el("th", {}, allBox), ...["Company", "Domain", "Fit", "Why", "Type", "Where", "Found by", "Mail", "Status"].map((h) => el("th", { text: h }))));
+  const thead = el("thead", {}, el("tr", {}, el("th", {}, allBox), ...["Company", "Domain", "Fit", "Team size", "Why", "Type", "Where", "Found by", "Mail", "Status"].map((h) => el("th", { text: h }))));
   const tbody = el("tbody", {}, ...shown.map((x) => {
     const box = el("input", { type: "checkbox", disabled: !selectable(x) });
     box.checked = finder.sel.has(x.domain);
@@ -582,9 +613,10 @@ function renderResults() {
       el("td", { title: x.name || "", text: x.name || "" }),
       el("td", {}, el("a", { href: `https://${x.domain}`, target: "_blank", rel: "noopener noreferrer", text: x.domain })),
       el("td", {}, fitEl(x.fit)),
+      el("td", {}, sizeEl(x)),
       el("td", { class: "muted", title: x.fit_reason || "", text: x.fit_reason || "" }),
       el("td", { text: x.category || "" }),
-      el("td", { text: [x.city, x.locations > 1 ? `${x.locations} locations` : "", x.employees ? `${num(x.employees)} staff` : ""].filter(Boolean).join(" · ") }),
+      el("td", { text: [x.city, x.locations > 1 ? `${x.locations} locations` : ""].filter(Boolean).join(" · ") }),
       el("td", {}, ...(x.sources || "").split(",").filter(Boolean).map((src) => el("span", { class: "chip" + (src === "ai" ? " ai" : ""), text: src === "map" ? "Map" : src === "wikidata" ? "Wikidata" : "AI" }))),
       el("td", { class: "muted", text: x.mail || "" }),
       el("td", {}, el("span", { class: "st " + x.status, title: x.reason || "", text: STATUS_TXT[x.status] || x.status })));
@@ -601,8 +633,36 @@ function updateSel() {
   $("#addRunBtn").disabled = !n || busy;
 }
 $("#resSearch").addEventListener("input", () => { clearTimeout($("#resSearch").t); $("#resSearch").t = setTimeout(renderResults, 200); });
-$("#selNew").addEventListener("click", () => { finder.sel = new Set(finder.cands.filter((c) => c.status === "new").map((c) => c.domain)); renderResults(); });
-$("#selFit").addEventListener("click", () => { finder.sel = new Set(finder.cands.filter((c) => c.status === "new" && c.fit >= 4).map((c) => c.domain)); renderResults(); });
+$("#selNew").addEventListener("click", () => { finder.sel = new Set(finder.cands.filter((c) => c.status === "new" && sizeOk(c)).map((c) => c.domain)); renderResults(); });
+$("#selFit").addEventListener("click", () => { finder.sel = new Set(finder.cands.filter((c) => c.status === "new" && c.fit >= 4 && sizeOk(c)).map((c) => c.domain)); renderResults(); });
+// Changing the team-size filter also unticks companies it now hides, so "Add selected" adds only what you see.
+function sizeChanged() {
+  for (const c of finder.cands) if (finder.sel.has(c.domain) && !sizeOk(c)) finder.sel.delete(c.domain);
+  renderResults();
+}
+$("#resUnknown").addEventListener("change", () => { finder.sizeUnknown = $("#resUnknown").checked; sizeChanged(); });
+// Older searches (or ones run without AI ranking) have no size estimates yet: fill them in on request.
+$("#sizeBtn").addEventListener("click", async () => {
+  if (!finder.search || finder.running) return;
+  const btn = $("#sizeBtn"); btn.disabled = true;
+  try {
+    let done = 0;
+    for (let i = 0; i < 20; i++) {
+      $("#sizeMsg").textContent = `Estimating team sizes… ${done} done`;
+      const r = await call("/api/finder/score", { method: "POST", body: { id: finder.search.id } });
+      if (r.error) throw new Error(r.error);
+      done += r.scored;
+      if (!r.remaining || !r.scored) break;
+    }
+    toast(`Estimated team size for ${done} companies.`);
+    const keepSizes = new Set(finder.sizes), keepUnknown = finder.sizeUnknown, keepSel = finder.sel;
+    await openSearch(finder.search.id, false);
+    finder.sizes = keepSizes; finder.sizeUnknown = keepUnknown; $("#resUnknown").checked = keepUnknown;
+    finder.sel = new Set([...keepSel].filter((d) => finder.cands.some((c) => c.domain === d && c.status === "new")));
+    renderResults();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+});
 $("#selNone").addEventListener("click", () => { finder.sel = new Set(); renderResults(); });
 async function addSelected(thenRun) {
   if (busy || !finder.search) return;

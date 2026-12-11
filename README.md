@@ -39,6 +39,7 @@ python -m pip install pytest && python -m pytest -q tests
 | `--force-smtp` | Verify over **direct** port 25 when no proxy is set. Use this only on a machine whose ISP allows outbound port 25 and whose IP has a sane PTR record. |
 | `--budget-minutes INT` | Checked before each domain. When exceeded, the run stops and exits 0. Unfinished domains are picked up next time. |
 | `--max-per-domain INT` | HTTP request cap per domain, default 12. Covers robots.txt, every redirect hop and every page. |
+| `--workers INT` | Sites crawled at the same time (added), default 4, max 16. Each site still gets its own 1-request-per-2-s limit and `Crawl-delay`; only different sites run side by side. Results are written by one thread. |
 | `--proxy-env` | Read `SOCKS5_PROXY` from the environment. Without this flag the variable is ignored. |
 | `--plan DIR`, `--max-domains`, `--batch-size` | Workflow helper (added): drops done domains, caps, writes `DIR/batch-NNN.txt`, prints the matrix JSON and writes `matrix`/`count` to `$GITHUB_OUTPUT`. |
 | `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`. |
@@ -126,7 +127,15 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
      before), drops shared platforms (Facebook, Wix, Google Sites…), government sites and
      consumer chains (pharmacy, shop and restaurant chains), and checks every remaining
      domain for a mail server (DNS-over-HTTPS MX lookup, which also shows the mail provider);
-  5. ranks what is left by fit (1 to 5 stars with a short reason) with Workers AI.
+  5. ranks what is left by fit (1 to 5 stars with a short reason) with Workers AI, and
+     gives each company a **team size** band (1–10, 11–50, 51–200, 201–1,000, 1,000+).
+     A real headcount from Wikidata wins; otherwise the size is an AI estimate, marked "est.".
+
+  **Team size filter.** Pick one or more bands before searching (none = any size). The AI
+  suggestions then favour that size, the best matches inside it are pre-selected, and the
+  results page has the same toggles to change it afterwards (plus "show unknown"). Older
+  searches get sizes with **Estimate team sizes with AI**. **Leads** can filter by the team
+  size of the company too.
 
   You tick the companies you want and press **Add to domain list** (or **Add & run full
   flow**). The add step checks for duplicates again, appends them to `domains.txt` under a
@@ -147,8 +156,12 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
 * **Run full flow**: harvest, then the email check starts automatically when the run
   succeeds. The flow advances on every status poll (no cron).
 * **Leads**: counts, searchable preview of each CSV, download.
-* **Estimates** start from defaults (30 s per domain to harvest, 15 s per domain to check)
-  and are re-learned from every finished run (moving average stored in D1).
+* **Estimates** start from defaults (7 s per domain per batch to harvest, with 8 sites crawled
+  at once, and 15 s per domain to check) and are re-learned from the slowest batch of every
+  finished run (moving average stored in D1).
+* **Runner code**: before each harvest the dashboard asks GitHub to sync the runner fork
+  (`RUN_REPO`) with this repo (`merge-upstream`), so code changes reach Actions without a
+  manual "Sync fork". If the token may not do that, the run still starts and an event says so.
 
 Pieces:
 
@@ -182,7 +195,7 @@ Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id
    `team|leadership|about|staff|people`. Extracts `mailto:`, `tel:`, emails at the target
    domain, LinkedIn `/in/` URLs **as linked from the company's own site**, schema.org
    `Person` JSON-LD, and name/title pairs.
-3. **Names**: only 2-3 capitalised tokens (after stripping Dr./Mr./Ms./Shri/Smtâ€¦), with a
+3. **Names**: only 2-3 capitalised tokens (after stripping Dr./Mr./Ms./Shri/Smt…), with a
    title from the fixed regex
    `ciso|cio|cto|vp|director|head of|manager|lead|architect|soc|devsecops|grc|dpo|information security|infosec`
    on the same line or the line directly below or above. Confidence:
@@ -217,9 +230,10 @@ Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id
 | HTTP per domain | `--max-per-domain` (default 12), redirect hops included |
 | SMTP worker pool | 3, global |
 | SMTP per MX host | max 2 concurrent connections |
-| SMTP connect pacing | â‰¥ 0.4 s between connects + 0-0.3 s jitter, global |
+| SMTP connect pacing | ≥ 0.4 s between connects + 0-0.3 s jitter, global |
 | SMTP per domain | max 25 people probed; max 8 min of SMTP time, after which the rest stay `unverified` |
 | User-Agent | rotated across 3 honest `LeadForge/1.0 (+contact URL)` strings. It never pretends to be a browser. |
+| Sites in parallel | `--workers` (default 4; the workflow uses 8). Limits above are per host, so this does not hit any one site harder. |
 | Budget | `--budget-minutes` checked before each domain |
 
 ## Output
@@ -276,19 +290,24 @@ rows will be stale. See [Roadmap](#roadmap).
 ## Workflow (`.github/workflows/leadforge.yml`)
 
 Trigger: manual only (no schedule), `workflow_dispatch` with `max_domains` (300) and
-`batch_size` (40). Concurrency group `leadforge`, no cancel-in-progress. This repo needs
+`batch_size` (30). Each job crawls 8 sites at once (`WORKERS`). Concurrency group `leadforge`, no cancel-in-progress. This repo needs
 only `contents: read`: all writes go to the data repo through its deploy key.
 
 | Job | Timeout | What it does |
 |---|---|---|
 | `test` *(added)* | 10 min | Runs the offline unit tests. Nothing harvests if they fail. |
 | `prepare` | 10 min | Fails with a clear message if `DATA_REPO`, `DATA_REPO_SSH_KEY` or `ARTIFACT_PASSPHRASE` is missing. Checks out the data repo, `--plan` (drop done domains, cap, split), outputs only the batch numbers and the data commit SHA. |
-| `run` | 90 min Ã— batch | Matrix, max-parallel 10, fail-fast off. Checks out the data repo **at that same SHA** and re-plans, so every job gets the identical split without the domain list ever being uploaded. Informational self-test, `--budget-minutes 75`, masked logs. Results are tarred and encrypted (AES-256-CBC, PBKDF2 200k) before `out-<n>` is uploaded with `always()`. |
+| `run` | 90 min × batch | Matrix, max-parallel 10, fail-fast off. Checks out the data repo **at that same SHA** and re-plans, so every job gets the identical split without the domain list ever being uploaded. Informational self-test, `--budget-minutes 75`, masked logs. Results are tarred and encrypted (AES-256-CBC, PBKDF2 200k) before `out-<n>` is uploaded with `always()`. |
 | `publish` | 15 min | Unless cancelled: decrypt `out-*`, merge into the data repo's `out/`, dedupe, sort, rewrite `done.txt` and `new-leads.csv`, commit `[skip ci]`, `pull --rebase --autostash`, push to the data repo. No changes means exit 0 with no commit. |
 
 Worst case for one batch: 75 min budget + at most ~3 min of HTTP + 8 min of SMTP for the
-last domain stays under the 90 min job timeout. The default 40 domains per batch normally
-finishes far sooner.
+last domain stays under the 90 min job timeout. The default 30 domains per batch, 8 at a
+time, normally finishes in 3 to 5 minutes; 300 domains fill all 10 parallel jobs in one wave.
+
+Speed history: run #3 (100 domains, 3 batches, one site at a time) took 21.5 min. A site
+takes about 20 s (12 requests at 1 per 2 s), but 13 of 100 sites asked for a 10 s
+`Crawl-delay` and took 90 to 100 s each, which was 44% of all crawl time. Crawling several
+sites at once hides that wait without making any single site busier.
 
 ## Private data repo setup
 
@@ -310,9 +329,9 @@ repo), the results (encrypted artifacts, pushed only to the private repo) and do
    ssh-keygen -t ed25519 -N "" -C leadforge-bot -f leadforge_deploy
    ```
 
-   * Data repo â†’ Settings â†’ Deploy keys â†’ Add: paste `leadforge_deploy.pub`, tick
+   * Data repo → Settings → Deploy keys → Add: paste `leadforge_deploy.pub`, tick
      **Allow write access**.
-   * Code repo â†’ Settings â†’ Secrets and variables â†’ Actions â†’ **Secret**
+   * Code repo → Settings → Secrets and variables → Actions → **Secret**
      `DATA_REPO_SSH_KEY`: paste the private key `leadforge_deploy` (whole file).
    * Delete both local files afterwards.
 
@@ -335,7 +354,7 @@ repo), the results (encrypted artifacts, pushed only to the private repo) and do
    | `LEADFORGE_CONTACT_URL` | recommended | a page that explains the crawler and how to opt out. Defaults to the code repo URL. |
    | `LEADFORGE_HELO`, `LEADFORGE_MAIL_FROM` | with a proxy | see [CLI](#cli) |
 
-5. Actions â†’ leadforge â†’ **Run workflow** with a small `max_domains` (e.g. 5) and check the
+5. Actions → leadforge → **Run workflow** with a small `max_domains` (e.g. 5) and check the
    data repo for a new commit.
 
 Decrypting an artifact by hand:
@@ -400,7 +419,7 @@ Those obligations sit with whatever system you use to send.
 * Obfuscated emails (`name [at] example.com`) are **not** decoded: people who obfuscate are
   asking not to be harvested. Off-domain emails are dropped.
 * Role list is the brief's 8 plus common shared mailboxes (`security`, `privacy`, `contact`,
-  `hello`, `noreply`, `dpo`, `grievance`, â€¦). Every `security.txt` contact is a role.
+  `hello`, `noreply`, `dpo`, `grievance`, …). Every `security.txt` contact is a role.
 * Phones only come from `tel:` links (no free-text phone regex). A person gets a phone only
   if the `tel:` link is inside that person's own card. Role rows get the site's first one.
 * `review.csv` rows and anything beyond 25 people per domain are never SMTP-probed.
@@ -416,10 +435,15 @@ Those obligations sit with whatever system you use to send.
 * The company finder never adds anything by itself: it pre-selects the best matches up to the
   number you asked for, and only **Add** writes to `domains.txt`. It skips government sites and
   consumer chains by default, and skips any domain without a mail server.
+* Team size is a filter, not a hard rule: companies whose size is unknown are kept unless you
+  untick "Keep companies whose size is unknown". AI sizes are estimates for the whole
+  organisation, not one office.
+* Crawling runs 4 sites at a time by default (8 in the workflow) and never raises the
+  per-site request rate.
 
 ## Tests
 
-`tests/test_units.py` (pytest) has 43 tests covering security.txt parsing, robots
+`tests/test_units.py` (pytest) has 45 tests covering security.txt parsing, robots
 matching, pattern order per locale, role detection, name/title scoring, catch-all caching,
 greylist retries, valid/catch-all splitting, CSV dedupe and merge, `new-leads.csv` deltas,
 verify-only mode, log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse

@@ -186,3 +186,12 @@ td.wrapcell { white-space: normal; min-width: 180px; }
   .pipeline { grid-template-columns: 1fr; }
   .grid2 { grid-template-columns: 1fr; }
 }
+
+/* team size toggles */
+.picks { margin: 6px 0; }
+.pick { font: inherit; font-size: 12px; padding: 4px 11px; border-radius: 99px; border: 1px solid var(--line2); background: var(--bg2); color: var(--muted); cursor: pointer; }
+.pick:hover { color: var(--text); }
+.pick.on { border-color: var(--accent2); color: #fff; background: rgba(34,211,238,.14); }
+.sizebar { margin-top: 10px; }
+.sizebar .picks { margin: 0; }
+.size .est { color: var(--muted); font-size: 11px; margin-left: 4px; }

@@ -17,7 +17,7 @@ on:
       batch_size:
         description: "Domains per batch (one matrix job each)"
         required: false
-        default: 40
+        default: 30
         type: number
 
 # Pushes go to the data repo through the deploy key, so this repo only needs read access.
@@ -30,7 +30,8 @@ concurrency:
 
 env:
   MAX_DOMAINS: ${{ inputs.max_domains || 300 }}
-  BATCH_SIZE: ${{ inputs.batch_size || 40 }}
+  BATCH_SIZE: ${{ inputs.batch_size || 30 }}
+  WORKERS: 8                          # sites crawled at once inside each job
   LEADFORGE_MASK_DOMAINS: "1"
 
 jobs:
@@ -141,7 +142,7 @@ jobs:
           BATCH: ${{ matrix.batch }}
         run: >-
           python leadforge.py --domains "batches/batch-${BATCH}.txt" --out run-out
-          --budget-minutes 75 --proxy-env
+          --budget-minutes 75 --workers "$WORKERS" --proxy-env
       - name: Encrypt results
         if: always()
         env:

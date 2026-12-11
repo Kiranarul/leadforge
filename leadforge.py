@@ -162,8 +162,13 @@ def redact(text: str) -> str:
     return text
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log(msg: str) -> None:
-    print(redact(str(msg)), file=sys.stderr, flush=True)
+    line = redact(str(msg))
+    with _LOG_LOCK:                     # domains run in parallel threads; keep lines whole
+        print(line, file=sys.stderr, flush=True)
 
 
 def dlabel(domain: str) -> str:
@@ -690,12 +695,19 @@ class HttpClient:
     def __init__(self, max_per_domain: int, url: str | None = None) -> None:
         if requests is None:
             raise RuntimeError("requests is not installed: pip install -r requirements.txt")
-        self.session = requests.Session()
+        self._local = threading.local()     # one Session per thread: Sessions are not thread-safe
         self.max = max_per_domain
         self.counts: Counter = Counter()
         self.throttle = HostThrottle(HTTP_INTERVAL_S)
         self.uas = user_agents(url or contact_url())
         self.robots_cache: dict[str, tuple] = {}
+
+    @property
+    def session(self):
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._local.session = requests.Session()
+        return s
 
     def remaining(self, domain: str) -> int:
         return self.max - self.counts[domain]
@@ -1537,25 +1549,55 @@ def cmd_run(args) -> int:
         verifier = Verifier(proxy if mode == "proxy" else None, helo,
                             os.environ.get("LEADFORGE_MAIL_FROM", "").strip())
         pool = cf.ThreadPoolExecutor(max_workers=SMTP_WORKERS, thread_name_prefix="smtp")
-    processed = 0
+    # Several sites are crawled at once. Politeness is per host (HostThrottle and robots
+    # Crawl-delay), so running different sites side by side does not hit any one site harder.
+    workers = max(1, min(args.workers, 16))
+    if workers > 1:
+        log(f"Crawling up to {workers} sites at a time.")
+    processed = started = 0
+    stopped = False
+    queue = iter(domains)
+    dpool = cf.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="site")
+    running: dict = {}
+
+    def submit_next() -> bool:
+        nonlocal started, stopped
+        if stopped:
+            return False
+        domain = next(queue, None)
+        if domain is None:
+            return False
+        if budget_exceeded(start, time.monotonic(), args.budget_minutes):
+            stopped = True
+            log(f"Budget of {args.budget_minutes} min reached; stopping cleanly. "
+                f"{len(domains) - started} domain(s) left for the next run.")
+            return False
+        running[dpool.submit(process_domain, domain, http, dns_lookup, verifier, pool)] = domain
+        started += 1
+        return True
+
     try:
-        for domain in domains:
-            if budget_exceeded(start, time.monotonic(), args.budget_minutes):
-                log(f"Budget of {args.budget_minutes} min reached; stopping cleanly. "
-                    f"{len(domains) - processed} domain(s) left for the next run.")
+        for _ in range(workers):
+            if not submit_next():
                 break
-            try:
-                routed = process_domain(domain, http, dns_lookup, verifier, pool)
-            except Exception as e:  # one bad domain must not end the run; not marked done
-                detail = "" if dlabel(domain) != domain else f": {str(e)[:200]}"   # messages may name the domain
-                log(f"[{dlabel(domain)}] skipped after error: {type(e).__name__}{detail}")
+        while running:
+            finished, _ = cf.wait(list(running), return_when=cf.FIRST_COMPLETED)
+            for fut in finished:
+                domain = running.pop(fut)
                 processed += 1
-                continue
-            for name, rows in routed.items():
-                outputs.append(name, rows)
-            outputs.mark_done(domain)
-            processed += 1
+                try:
+                    routed = fut.result()
+                except Exception as e:  # one bad domain must not end the run; not marked done
+                    detail = "" if dlabel(domain) != domain else f": {str(e)[:200]}"   # messages may name the domain
+                    log(f"[{dlabel(domain)}] skipped after error: {type(e).__name__}{detail}")
+                else:
+                    # Results are written here, on the main thread only.
+                    for name, rows in routed.items():
+                        outputs.append(name, rows)
+                    outputs.mark_done(domain)
+                submit_next()
     finally:
+        dpool.shutdown(wait=True, cancel_futures=True)
         if pool is not None:
             pool.shutdown(wait=True, cancel_futures=True)
     log(f"Finished: {processed} domain(s) handled.")
@@ -1673,6 +1715,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-smtp", action="store_true", help="verify over direct port 25 when no proxy is set")
     p.add_argument("--budget-minutes", type=int, default=None, help="stop cleanly before a domain once exceeded")
     p.add_argument("--max-per-domain", type=int, default=12, help="HTTP request cap per domain (default 12)")
+    p.add_argument("--workers", type=int, default=4,
+                   help="sites crawled at the same time (default 4, max 16); per-site limits still apply")
     p.add_argument("--proxy-env", action="store_true", help="read SOCKS5_PROXY from the environment")
     p.add_argument("--plan", metavar="DIR", help="workflow helper: write batch files to DIR and print the matrix")
     p.add_argument("--max-domains", type=int, default=300, help="--plan: cap on domains (default 300)")

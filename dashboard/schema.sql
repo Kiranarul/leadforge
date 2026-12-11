@@ -48,9 +48,11 @@ CREATE TABLE IF NOT EXISTS candidates (
   chain INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending',   -- pending | new | in_list | harvested | no_mail | skipped | added
   reason TEXT, mail TEXT, fit INTEGER, fit_reason TEXT,
+  size TEXT,                          -- team size band: 1-10 | 11-50 | 51-200 | 201-1000 | 1001+
+  size_src TEXT,                      -- count (Wikidata headcount) | ai (estimate) | none
   PRIMARY KEY (search_id, domain)
 );
 CREATE TABLE IF NOT EXISTS prospects (
-  domain TEXT PRIMARY KEY, search_id INTEGER, name TEXT, industry TEXT, region TEXT, added INTEGER
+  domain TEXT PRIMARY KEY, search_id INTEGER, name TEXT, industry TEXT, region TEXT, added INTEGER, size TEXT
 );
 CREATE INDEX IF NOT EXISTS prospects_search ON prospects (search_id);

@@ -2,11 +2,11 @@
 //   domains.txt (private data repo) -> harvest (GitHub Actions on RUN_REPO)
 //   -> email check (local PC agent, port 25) -> results (private data repo).
 // Secrets: DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN.
-import { finderApi, lastSearch, targetTitles } from "./finder.js";
+import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 
 const GH = "https://api.github.com";
 const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv"];
-const DEFAULTS = { harvest_spd: 30, verify_spd: 15, job_test: 90, job_prepare: 60, job_publish: 90, job_setup: 75 };
+const DEFAULTS = { harvest_spd: 7, verify_spd: 15, job_test: 90, job_prepare: 60, job_publish: 90, job_setup: 75 };
 const AGENT_ONLINE_S = 60;
 const AGENT_LOST_S = 300;
 const MAX_PARALLEL = 10;           // workflow max-parallel
@@ -232,7 +232,7 @@ async function dataStats(env, force = false) {
 function harvestPlan(n, batchSize, L) {
   const batches = Math.max(1, Math.ceil(n / batchSize));
   const per = Math.ceil(n / batches);
-  const batchDur = Math.min(L.job_setup + per * L.harvest_spd, 90 * 60);
+  const batchDur = Math.min(L.job_setup + Math.max(60, per * L.harvest_spd), 90 * 60);
   const waves = Math.ceil(batches / MAX_PARALLEL);
   return { n, batches, per, batch_s: Math.round(batchDur), total_s: Math.round(L.job_test + L.job_prepare + waves * batchDur + L.job_publish) };
 }
@@ -241,7 +241,7 @@ const jobKind = (name) => (name === "test" ? "test" : name === "prepare" ? "prep
 function harvestProgress(jobs, meta, L) {
   const t = now();
   const plan = meta ? harvestPlan(meta.n, meta.batch_size, L) : null;
-  const batchDur = plan ? plan.batch_s : L.job_setup + 40 * L.harvest_spd;
+  const batchDur = plan ? plan.batch_s : L.job_setup + 30 * L.harvest_spd;
   const left = (j, dur) => (!j ? dur : j.status === "completed" ? 0 : j.status === "in_progress" && j.started ? Math.max(15, dur - (t - j.started)) : dur);
   const find = (k) => jobs.find((j) => jobKind(j.name) === k);
   const test = find("test"); const prep = find("prepare"); const pub = find("publish");
@@ -318,7 +318,8 @@ async function learnFromRun(env, run) {
       setup.push(j.completed - j.started - (s.completed - s.started));
     }
     if (harvest.length) {
-      L.harvest_spd = Math.max(3, Math.round(ema(L.harvest_spd, avg(harvest) / per) * 10) / 10);
+      // The slowest batch decides when the run ends, so learn from it (seconds per domain, sites crawled in parallel).
+      L.harvest_spd = Math.max(2, Math.round(ema(L.harvest_spd, Math.max(...harvest) / per) * 10) / 10);
       L.job_setup = Math.round(ema(L.job_setup, avg(setup)));
     }
   }
@@ -330,9 +331,31 @@ async function activeJob(env) {
   return env.DB.prepare("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 1").first();
 }
 
+// The runner repo is a fork of the code repo. Bring it up to date before each run so code
+// changes reach GitHub Actions without a manual "Sync fork". Best effort: a run still starts if this fails.
+async function syncRunner(env) {
+  try {
+    const r = await fetch(`https://api.github.com/repos/${env.RUN_REPO}/merge-upstream`, {
+      method: "POST", body: JSON.stringify({ branch: env.RUN_BRANCH || "main" }),
+      headers: { authorization: `Bearer ${env.GH_RUN_TOKEN}`, accept: "application/vnd.github+json", "user-agent": "leadforge-dashboard", "content-type": "application/json" },
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      if (j.merge_type && j.merge_type !== "none") await addEvent(env, "Runner code updated to the latest version before the run");
+      await kvPut(env, "runner_sync", { ts: now(), ok: true, merge_type: j.merge_type || "none" });
+      return true;
+    }
+    await kvPut(env, "runner_sync", { ts: now(), ok: false, status: r.status });
+    await addEvent(env, `Could not update the runner code automatically (GitHub said ${r.status}). Use "Sync fork" on the runner repo if code changed.`);
+  } catch (e) {
+    await kvPut(env, "runner_sync", { ts: now(), ok: false, status: "network" });
+  }
+  return false;
+}
+
 async function startHarvest(env, opts) {
   const max = clampInt(opts.max_domains, 1, 5000, 300);
-  const bs = clampInt(opts.batch_size, 5, 200, 40);
+  const bs = clampInt(opts.batch_size, 5, 200, 30);
   const runs = await listRuns(env, 5);
   if (runs.some((r) => r.status !== "completed")) throw new HttpError(409, "A harvest run is already in progress.");
   const job = await activeJob(env);
@@ -340,6 +363,7 @@ async function startHarvest(env, opts) {
   const stats = await dataStats(env, true);
   const n = Math.min(max, stats.pending_domains);
   if (n === 0) throw new HttpError(409, "No new domains to harvest. Add domains first.");
+  await syncRunner(env);
   const t = now();
   const path = `${wfPath(env)}/dispatches`;
   const payload = { ref: env.RUN_BRANCH, inputs: { max_domains: String(max), batch_size: String(bs) } };
@@ -418,7 +442,7 @@ async function setFlow(env, id, stage, message = null) {
 async function startFlow(env, opts) {
   if (await activeFlow(env)) throw new HttpError(409, "A full flow is already running.");
   const o = {
-    max_domains: clampInt(opts.max_domains, 1, 5000, 300), batch_size: clampInt(opts.batch_size, 5, 200, 40),
+    max_domains: clampInt(opts.max_domains, 1, 5000, 300), batch_size: clampInt(opts.batch_size, 5, 200, 30),
     budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60), retry: !!opts.retry,
   };
   const t = now();
@@ -508,6 +532,7 @@ async function leads(env, url) {
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
   const seg = clampInt(url.searchParams.get("seg"), 0, 1e9, 0);
   const dmOnly = url.searchParams.get("dm") === "1";
+  const sizes = (url.searchParams.get("size") || "").split(",").filter((x) => SIZE_BANDS.includes(x));
   const sha = (await dataStats(env)).sha;
   const rows = parseCSV(await dataRaw(env, `out/${file}`, sha));
   const header = rows.shift() || [];
@@ -515,6 +540,10 @@ async function leads(env, url) {
   let hit = q ? rows.filter((r) => r.join(" ").toLowerCase().includes(q)) : rows;
   if (seg && di >= 0) {
     const set = new Set((await env.DB.prepare("SELECT domain FROM prospects WHERE search_id = ?").bind(seg).all()).results.map((x) => x.domain));
+    hit = hit.filter((r) => set.has((r[di] || "").toLowerCase()));
+  }
+  if (sizes.length && di >= 0) {
+    const set = new Set((await env.DB.prepare(`SELECT domain FROM prospects WHERE size IN (${sizes.map(() => "?").join(",")})`).bind(...sizes).all()).results.map((x) => x.domain));
     hit = hit.filter((r) => set.has((r[di] || "").toLowerCase()));
   }
   const titles = await targetTitles(env, seg || null);
@@ -525,8 +554,8 @@ async function leads(env, url) {
   const segments = {};
   for (let i = 0; i < doms.length; i += 90) {
     const part = doms.slice(i, i + 90);
-    const r = await env.DB.prepare(`SELECT domain, industry, region, search_id FROM prospects WHERE domain IN (${part.map(() => "?").join(",")})`).bind(...part).all();
-    for (const x of r.results) segments[x.domain] = { industry: x.industry, region: x.region, search_id: x.search_id };
+    const r = await env.DB.prepare(`SELECT domain, industry, region, search_id, size FROM prospects WHERE domain IN (${part.map(() => "?").join(",")})`).bind(...part).all();
+    for (const x of r.results) segments[x.domain] = { industry: x.industry, region: x.region, search_id: x.search_id, size: x.size };
   }
   const dm = ti >= 0 ? page.map((r) => isDm(r[ti])) : [];
   return { file, header, total: rows.length, matched: hit.length, rows: page, segments, dm };
@@ -594,7 +623,7 @@ async function status(env) {
       // harvest time left + email check of (already pending + ~70% of the new domains), capped by its budget
       const h = out.harvest && out.harvest.active;
       const n = (h && h.meta && h.meta.n) || 0;
-      const harvestLeft = h ? h.eta_s : harvestPlan(Math.max(1, n), flow.options.batch_size || 40, L).total_s;
+      const harvestLeft = h ? h.eta_s : harvestPlan(Math.max(1, n), flow.options.batch_size || 30, L).total_s;
       const verifyDomains = ((out.data && out.data.to_verify_domains) || 0) + n * 0.7;
       const verifyS = Math.min(30 + verifyDomains * L.verify_spd, (flow.options.budget_minutes || 60) * 60 + 60);
       flow.eta_s = Math.round(harvestLeft + verifyS);

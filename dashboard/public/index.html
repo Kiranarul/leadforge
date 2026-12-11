@@ -78,7 +78,7 @@
           <summary><i data-icon="sliders"></i>Run settings</summary>
           <div class="controls">
             <label>Max domains per run <input id="maxDomains" type="number" min="1" max="5000" value="300"></label>
-            <label>Batch size <input id="batchSize" type="number" min="5" max="200" value="40"></label>
+            <label>Batch size <input id="batchSize" type="number" min="5" max="200" value="30"></label>
             <label>Email check time limit (min) <input id="budget" type="number" min="5" max="600" value="60"></label>
             <label class="chk"><input id="retry" type="checkbox"> Re-try inconclusive emails</label>
           </div>
@@ -131,6 +131,9 @@
             <label class="chk"><input id="oChains" type="checkbox" checked> Skip shop, pharmacy and restaurant chains</label>
             <label class="chk"><input id="oGov" type="checkbox" checked> Skip government sites</label>
             <label class="chk"><input id="oScore" type="checkbox" checked> Rank by fit with AI</label>
+            <div class="muted small">Team size <span class="muted">(employees · pick none for any size)</span></div>
+            <div id="fSizes" class="chips picks"></div>
+            <label class="chk"><input id="oSizeUnknown" type="checkbox" checked> Keep companies whose size is unknown</label>
           </div>
           <button id="findBtn" type="submit" class="btn primary block"><i data-icon="search"></i>Find companies</button>
           <p class="muted small">Every company is checked against your existing domain list and everything already harvested, so nothing is added twice.</p>
@@ -163,6 +166,13 @@
           <button id="selNone" class="btn ghost sm">Clear</button>
           <span id="selCount" class="muted small"></span>
         </div>
+        <div class="row gap wrap sizebar">
+          <span class="muted small">Team size</span>
+          <div id="resSizes" class="chips picks"></div>
+          <label class="chk small"><input id="resUnknown" type="checkbox" checked> show unknown</label>
+          <button id="sizeBtn" class="btn ghost sm hidden">Estimate team sizes with AI</button>
+          <span id="sizeMsg" class="muted small"></span>
+        </div>
         <div class="table-wrap"><table id="resTable"></table></div>
         <p id="resMeta" class="muted small"></p>
       </div>
@@ -187,6 +197,11 @@
           <div id="tabs" class="seg"></div>
           <div class="row gap wrap">
             <select id="segSel"><option value="">All segments</option></select>
+            <select id="sizeSel" title="Team size of the company (from Find companies)">
+              <option value="">Any team size</option><option value="1-10">1–10 staff</option><option value="11-50">11–50 staff</option>
+              <option value="51-200">51–200 staff</option><option value="201-1000">201–1,000 staff</option><option value="1001+">1,000+ staff</option>
+              <option value="51-200,201-1000,1001+">51 or more</option><option value="201-1000,1001+">201 or more</option>
+            </select>
             <label class="chk"><input id="dmOnly" type="checkbox"> Decision makers only</label>
             <input id="search" type="search" placeholder="Search leads…">
             <button id="downloadBtn" class="btn"><i data-icon="download"></i>CSV</button>

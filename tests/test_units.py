@@ -433,8 +433,65 @@ def test_run_twice_does_not_reprocess(tmp_path, monkeypatch):
     argv = ["--domains", str(domains), "--out", str(tmp_path / "out"), "--proxy-env"]
     assert lf.main(argv) == 0
     assert lf.main(argv) == 0
-    assert seen == ["acme.com", "zed.io"]
+    assert sorted(seen) == ["acme.com", "zed.io"]
     assert (tmp_path / "out" / "people.csv").read_text().startswith("email,first,last")
+
+
+def test_run_crawls_sites_in_parallel_and_writes_every_result(tmp_path, monkeypatch):
+    import threading as th
+    names = [f"site{i}.com" for i in range(12)]
+    domains = tmp_path / "domains.txt"
+    domains.write_text("\n".join(names) + "\n")
+    active, peak, lock = [0], [0], th.Lock()
+
+    def fake_process(domain, *_a, **_k):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        if domain == "site3.com":
+            raise RuntimeError("boom")
+        return {name: [] for name in lf.CSV_FILES}
+
+    class DummyHttp:
+        def __init__(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(lf, "process_domain", fake_process)
+    monkeypatch.setattr(lf, "HttpClient", DummyHttp)
+    out = tmp_path / "out"
+    assert lf.main(["--domains", str(domains), "--out", str(out), "--workers", "4"]) == 0
+    assert 1 < peak[0] <= 4
+    done = set((out / lf.DONE_FILE).read_text().split())
+    assert done == set(names) - {"site3.com"}      # a failing site is not marked done
+
+
+def test_run_budget_stops_starting_new_sites(tmp_path, monkeypatch):
+    domains = tmp_path / "domains.txt"
+    domains.write_text("a.com\nb.com\nc.com\n")
+    seen = []
+    calls = [0]
+
+    def clock():                                # start, then every check is over budget
+        calls[0] += 1
+        return 0.0 if calls[0] == 1 else 10_000.0
+
+    def fake_process(domain, *_a, **_k):
+        seen.append(domain)
+        return {name: [] for name in lf.CSV_FILES}
+
+    class DummyHttp:
+        def __init__(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(lf, "process_domain", fake_process)
+    monkeypatch.setattr(lf, "HttpClient", DummyHttp)
+    monkeypatch.setattr(lf.time, "monotonic", clock)
+    assert lf.main(["--domains", str(domains), "--out", str(tmp_path / "out"),
+                    "--budget-minutes", "1", "--workers", "2"]) == 0
+    assert seen == []
 
 
 # ---------------------------------------------------------------- verify-only mode

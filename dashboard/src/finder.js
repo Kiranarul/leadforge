@@ -223,6 +223,23 @@ async function geocode(env, q) {
   return g;
 }
 
+// ---------------------------------------------------------------- team size
+// Bands by total employees. Exact counts come from Wikidata when known; otherwise the AI estimates a band.
+export const SIZE_BANDS = ["1-10", "11-50", "51-200", "201-1000", "1001+"];
+export const SIZE_TEXT = { "1-10": "1–10", "11-50": "11–50", "51-200": "51–200", "201-1000": "201–1,000", "1001+": "1,000+" };
+export function bandOf(n) {
+  n = Number(n);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n <= 10 ? "1-10" : n <= 50 ? "11-50" : n <= 200 ? "51-200" : n <= 1000 ? "201-1000" : "1001+";
+}
+function normBand(v) {
+  const t = String(v || "").toLowerCase().replace(/[\s,–—]/g, "").replace(/to/g, "-");
+  if (SIZE_BANDS.includes(t)) return t;
+  if (/^(1000\+|1001\+|>1000|1000plus)$/.test(t)) return "1001+";
+  if (t === "201-1000" || t === "200-1000") return "201-1000";
+  return null;
+}
+
 // ---------------------------------------------------------------- search records
 async function getSearch(env, id) {
   const s = await env.DB.prepare("SELECT * FROM searches WHERE id = ?").bind(Number(id) || 0).first();
@@ -239,15 +256,17 @@ async function counts(env, id) {
 const searchLabel = (s) => `${s.params.offering || "?"} → ${s.plan.industry_label || s.params.industry} in ${s.region.name || s.params.region}`;
 
 async function saveCandidates(env, id, source, list) {
-  const stmt = env.DB.prepare(`INSERT INTO candidates (search_id, domain, name, category, city, sources, locations, employees, chain)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const stmt = env.DB.prepare(`INSERT INTO candidates (search_id, domain, name, category, city, sources, locations, employees, chain, size, size_src)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(search_id, domain) DO UPDATE SET
       sources = CASE WHEN instr(candidates.sources, excluded.sources) > 0 THEN candidates.sources ELSE candidates.sources || ',' || excluded.sources END,
       locations = MAX(candidates.locations, excluded.locations), employees = COALESCE(candidates.employees, excluded.employees),
+      size = CASE WHEN excluded.size_src = 'count' THEN excluded.size ELSE COALESCE(candidates.size, excluded.size) END,
+      size_src = CASE WHEN excluded.size_src = 'count' THEN 'count' ELSE COALESCE(candidates.size_src, excluded.size_src) END,
       chain = MAX(candidates.chain, excluded.chain), name = COALESCE(candidates.name, excluded.name),
       category = CASE WHEN candidates.category IS NULL OR candidates.category = 'AI suggestion' THEN COALESCE(excluded.category, candidates.category) ELSE candidates.category END, city = COALESCE(candidates.city, excluded.city)`);
   const rows = list.slice(0, MAX_PER_SOURCE).map((c) => stmt.bind(id, c.domain, c.name || null, c.category || null, c.city || null,
-    source, c.locations || 1, c.employees || null, c.chain ? 1 : 0));
+    source, c.locations || 1, c.employees || null, c.chain ? 1 : 0, bandOf(c.employees), bandOf(c.employees) ? "count" : null));
   for (let i = 0; i < rows.length; i += 100) await env.DB.batch(rows.slice(i, i + 100));
   return rows.length;
 }
@@ -370,11 +389,16 @@ async function sourceWikidata(env, s) {
   return { found: n, message: `${n} organisations from Wikidata.` };
 }
 
+function sizeHint(p) {
+  const b = (p.sizes || []).filter((x) => SIZE_BANDS.includes(x));
+  return b.length ? `Only organizations with about ${b.map((x) => SIZE_TEXT[x]).join(" or ")} employees.` : "Prefer mid-size and large organizations.";
+}
+
 async function sourceAi(env, s) {
   const p = s.params;
   const out = await aiJSON(env, "You are a careful B2B market researcher. Only list real organizations you are sure exist. Answer only with JSON.",
     `List up to 40 real organizations in the ${s.plan.industry_label || p.industry} industry that are based in, or have a large office in, ${s.region.display || p.region}.
-They are prospects for: ${p.offering}. Prefer mid-size and large organizations. For each, give the name and its official website domain only (like example.com). Do not invent domains; skip any you are unsure of.
+They are prospects for: ${p.offering}. ${sizeHint(p)} For each, give the name and its official website domain only (like example.com). Do not invent domains; skip any you are unsure of.
 Answer with JSON only, in exactly this shape: {"orgs":[{"name":"Example Health","domain":"examplehealth.org"}]}`,
     null, 2000);
   const list = [];
@@ -444,7 +468,7 @@ async function check(env, s) {
 }
 
 async function score(env, s) {
-  const rows = (await env.DB.prepare("SELECT domain, name, category, locations, employees FROM candidates WHERE search_id = ? AND status = 'new' AND fit IS NULL ORDER BY locations DESC, domain LIMIT ?")
+  const rows = (await env.DB.prepare("SELECT domain, name, category, locations, employees, size_src FROM candidates WHERE search_id = ? AND status IN ('new', 'added') AND (fit IS NULL OR size_src IS NULL) ORDER BY locations DESC, domain LIMIT ?")
     .bind(s.id, SCORE_CHUNK).all()).results;
   if (!rows.length) return { scored: 0, remaining: 0 };
   const lines = rows.map((r) => `${r.domain} | ${str(r.name, 80)} | ${r.category || ""} | ${r.locations > 1 ? r.locations + " locations" : ""}${r.employees ? " | " + r.employees + " employees" : ""}`).join("\n");
@@ -454,20 +478,28 @@ async function score(env, s) {
       `Seller offer: ${s.params.offering}. Target: ${s.plan.industry_label || s.params.industry} in ${s.region.name || s.params.region}.
 Why they need it: ${s.plan.pitch || ""}
 Score each organization below from 1 (poor fit) to 5 (great fit) as a buyer of the offer. Larger organizations, regulated data, and many locations mean a better fit; tiny single-person practices or unrelated businesses mean a worse fit. Give a reason of at most 10 words.
+Also estimate the whole organization's total number of employees as one band: "1-10", "11-50", "51-200", "201-1000" or "1001+". Use "unknown" if you have no idea.
 Format of each line: domain | name | type | size
 ${lines}
-Score every line. Answer with JSON only, in exactly this shape: {"scores":[{"domain":"example.org","fit":4,"reason":"large hospital network with patient data"}]}`, null, 2600);
+Score every line. Answer with JSON only, in exactly this shape: {"scores":[{"domain":"example.org","fit":4,"size":"201-1000","reason":"large hospital network with patient data"}]}`, null, 3200);
   } catch (e) {
     return { scored: 0, remaining: 0, error: e.message };
   }
   const byDomain = new Map((out.scores || []).map((x) => [String(x.domain || "").toLowerCase().trim(), x]));
-  const upd = env.DB.prepare("UPDATE candidates SET fit = ?, fit_reason = ? WHERE search_id = ? AND domain = ?");
+  // size_src: 'count' = real headcount (Wikidata), 'ai' = AI estimate, 'none' = asked, no answer (so it is not asked again)
+  const upd = env.DB.prepare(`UPDATE candidates SET fit = CASE WHEN COALESCE(fit, 0) = 0 THEN ?1 ELSE fit END,
+    fit_reason = CASE WHEN COALESCE(fit, 0) = 0 THEN ?2 ELSE fit_reason END,
+    size = CASE WHEN size_src = 'count' THEN size ELSE ?3 END, size_src = CASE WHEN size_src = 'count' THEN 'count' ELSE ?4 END
+    WHERE search_id = ?5 AND domain = ?6`);
   await env.DB.batch(rows.map((r) => {
     const x = byDomain.get(r.domain);
     const fit = x ? Math.min(5, Math.max(1, Math.round(Number(x.fit) || 3))) : 0;
-    return upd.bind(fit, x ? str(x.reason, 100) : "not scored", s.id, r.domain);
+    const band = x ? normBand(x.size) : null;   // added companies keep their fit; only the size is filled in
+    return upd.bind(fit, x ? str(x.reason, 100) : "not scored", band, band ? "ai" : "none", s.id, r.domain);
   }));
-  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM candidates WHERE search_id = ? AND status = 'new' AND fit IS NULL").bind(s.id).first();
+  // Companies already added to the domain list carry their size into the Leads filter.
+  await env.DB.prepare("UPDATE prospects SET size = (SELECT c.size FROM candidates c WHERE c.search_id = prospects.search_id AND c.domain = prospects.domain) WHERE search_id = ? AND size IS NULL").bind(s.id).run();
+  const { n } = await env.DB.prepare("SELECT COUNT(*) AS n FROM candidates WHERE search_id = ? AND status IN ('new', 'added') AND (fit IS NULL OR size_src IS NULL)").bind(s.id).first();
   return { scored: rows.length, remaining: n };
 }
 
@@ -490,9 +522,10 @@ async function addDomains(env, s, body) {
   const seg = { industry: str(s.plan.industry_label || s.params.industry, 60), region: str(s.region.name || s.params.region, 60) };
   const st = [];
   const up = env.DB.prepare("UPDATE candidates SET status = 'added' WHERE search_id = ? AND domain = ?");
-  const pr = env.DB.prepare(`INSERT INTO prospects (domain, search_id, name, industry, region, added) VALUES (?, ?, (SELECT name FROM candidates WHERE search_id = ? AND domain = ?), ?, ?, ?)
-    ON CONFLICT(domain) DO UPDATE SET search_id = excluded.search_id, name = excluded.name, industry = excluded.industry, region = excluded.region, added = excluded.added`);
-  for (const d of add) { st.push(up.bind(s.id, d)); st.push(pr.bind(d, s.id, s.id, d, seg.industry, seg.region, t)); }
+  const pr = env.DB.prepare(`INSERT INTO prospects (domain, search_id, name, industry, region, added, size)
+    SELECT ?, ?, name, ?, ?, ?, size FROM candidates WHERE search_id = ? AND domain = ?
+    ON CONFLICT(domain) DO UPDATE SET search_id = excluded.search_id, name = excluded.name, industry = excluded.industry, region = excluded.region, added = excluded.added, size = excluded.size`);
+  for (const d of add) { st.push(up.bind(s.id, d)); st.push(pr.bind(d, s.id, seg.industry, seg.region, t, s.id, d)); }
   for (let i = 0; i < st.length; i += 100) await env.DB.batch(st.slice(i, i + 100));
   await env.DB.prepare("UPDATE searches SET added = added + ? WHERE id = ?").bind(add.length, s.id).run();
   await H.addEvent(env, `Finder #${s.id}: added ${add.length} new domain(s) (${seg.industry}, ${seg.region})`);
@@ -506,6 +539,8 @@ async function plan(env, body) {
     count: Math.min(500, Math.max(10, parseInt(body.count, 10) || 100)),
     sources: { map: body.sources ? !!body.sources.map : true, wikidata: body.sources ? !!body.sources.wikidata : true, ai: body.sources ? !!body.sources.ai : true },
     skip_chains: body.skip_chains !== false, skip_gov: body.skip_gov !== false, score: body.score !== false,
+    sizes: (Array.isArray(body.sizes) ? body.sizes : []).filter((x) => SIZE_BANDS.includes(x)),
+    size_unknown: body.size_unknown !== false,
   };
   if (!p.offering || !p.industry || !p.region) throw new H.HttpError(400, "Fill in what you sell, the industry and the region.");
   await H.kvPut(env, "finder_profile", { seller: p.seller, offering: p.offering });
@@ -568,13 +603,13 @@ export async function finderApi(req, env, url, helpers) {
       s.params = JSON.parse(s.params || "{}"); s.plan = JSON.parse(s.plan || "{}"); s.region = JSON.parse(s.region || "{}");
       searches.push(slimSearch(s, await counts(env, s.id)));
     }
-    return H.json({ ai: !!env.AI, profile: (await H.kvGet(env, "finder_profile")) || {}, searches });
+    return H.json({ ai: !!env.AI, profile: (await H.kvGet(env, "finder_profile")) || {}, searches, sizes: SIZE_BANDS.map((k) => ({ k, label: SIZE_TEXT[k] })) });
   }
   if (p === "/api/finder/plan" && m === "POST") return H.json(await plan(env, body));
   const id = Number(body.id || url.searchParams.get("id")) || 0;
   const s = await getSearch(env, id);
   if (p === "/api/finder/search" && m === "GET") {
-    const c = (await env.DB.prepare("SELECT domain, name, category, city, sources, locations, employees, chain, status, reason, mail, fit, fit_reason FROM candidates WHERE search_id = ? ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'added' THEN 1 ELSE 2 END, COALESCE(fit, 0) DESC, locations DESC, domain LIMIT 2000")
+    const c = (await env.DB.prepare("SELECT domain, name, category, city, sources, locations, employees, chain, status, reason, mail, fit, fit_reason, size, size_src FROM candidates WHERE search_id = ? ORDER BY CASE status WHEN 'new' THEN 0 WHEN 'added' THEN 1 ELSE 2 END, COALESCE(fit, 0) DESC, locations DESC, domain LIMIT 2000")
       .bind(s.id).all()).results;
     return H.json({ search: slimSearch(s, await counts(env, s.id)), candidates: c });
   }
