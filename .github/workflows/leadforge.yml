@@ -5,9 +5,8 @@ name: leadforge
 # Artifacts are encrypted (secrets.ARTIFACT_PASSPHRASE) because artifacts and logs of a
 # public repo are visible to anyone. Domain names are masked in logs.
 
+# Manual runs only (Actions tab > leadforge > Run workflow). No schedule.
 on:
-  schedule:
-    - cron: "0 3 * * 1"
   workflow_dispatch:
     inputs:
       max_domains:

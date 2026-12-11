@@ -10,7 +10,7 @@ It **never sends email**. It uses no API keys, no paid services and no database.
 not scrape LinkedIn or Google.
 
 > **Read the [Legal position](#legal-position) and [Before you run this in a public repo](#before-you-run-this-in-a-public-repo)
-> sections before turning on the schedule.**
+> sections before the first run.**
 
 **Two repos.** This repo holds only code. The domain list and every CSV live in a separate
 **private data repo** that the workflow reaches with a deploy key (see
@@ -139,7 +139,7 @@ email,first,last,title,company,domain,linkedin,phone,status,dmarc,confidence,sou
 | `valid.csv` | `valid` rows only (also in `people.csv`) |
 | `catchall.csv` | `catchall` rows (domain accepts any address, or is M365) |
 | `review.csv` | Below the confidence threshold, plus published personal addresses with no name attached |
-| `new-leads.csv` | Rewritten by every publish merge: only the `people.csv` + `catchall.csv` rows that did not exist before this run. Use it as the weekly import for your CRM. |
+| `new-leads.csv` | Rewritten by every publish merge: only the `people.csv` + `catchall.csv` rows that did not exist before this run. Use it as the per-run import for your CRM. |
 | `done.txt` | Domains finished |
 
 Status meanings: `valid` (RCPT accepted on a non-catch-all domain), `catchall`, `greylist`
@@ -164,7 +164,7 @@ formula injection.
 
 **What if the same data is found again?** Three layers stop duplicates:
 
-1. `done.txt`: a finished domain is never crawled again, so the weekly run only touches
+1. `done.txt`: a finished domain is never crawled again, so each run only touches
    new domains you add to `domains.txt`.
 2. The merge dedupes on email, then on first+last+domain. If the same person turns up again
    (same domain listed twice, a domain redone after a crash), the old row stays and the new
@@ -178,7 +178,7 @@ rows will be stale. See [Roadmap](#roadmap).
 
 ## Workflow (`.github/workflows/leadforge.yml`)
 
-Triggers: Mondays at 03:00 UTC, and `workflow_dispatch` with `max_domains` (300) and
+Trigger: manual only (no schedule), `workflow_dispatch` with `max_domains` (300) and
 `batch_size` (40). Concurrency group `leadforge`, no cancel-in-progress. This repo needs
 only `contents: read`: all writes go to the data repo through its deploy key.
 
@@ -263,7 +263,7 @@ The brief targets a public repo for unlimited minutes. Two consequences you shou
    in logs. Run metadata is also visible to anyone, so do not put real names into commit
    messages or workflow inputs.
 2. **GitHub's terms for Actions** restrict using runners for work unrelated to building,
-   testing, deploying or publishing the repository's software. A scheduled lead-harvesting
+   testing, deploying or publishing the repository's software. A lead-harvesting
    job may fall outside that. Check the current GitHub Terms for Additional Products before
    relying on it.
 
