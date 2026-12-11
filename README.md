@@ -98,7 +98,8 @@ outbound port 25 (many office and home lines do; check with `--selftest`).
 
 1. Clone the private data repo next to this one (`..\leadforge-data`).
 2. After a harvest run has finished, double-click `verify-local.cmd` (Windows). It runs
-   `verify-local.ps1`, which pulls the data repo, runs `--selftest` and stops if port 25 is
+   `verify-local.ps1`, which pulls the data repo, installs any missing Python libraries
+   from `requirements.txt`, runs `--selftest` and stops if port 25 is
    blocked, picks an EHLO name (reverse DNS of the public IP when there is one, otherwise the
    PC name), runs `--verify-pending --force-smtp --budget-minutes 60`, then commits
    `out/` with `[skip ci]` and pushes.
@@ -160,7 +161,14 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
   request; the page runs the steps, retries a busy source up to 3 times and shows time left.
 * **Limits of the finder.** Workers AI free tier: 10,000 neurons a day; a full search uses
   roughly 100 to 300. The public OpenStreetMap and Wikidata servers are sometimes busy; a
-  source that fails is shown in red and the other sources still count. AI suggestions are
+  source that fails is shown in red and the other sources still count. OpenStreetMap is
+  asked through several public Overpass mirrors in turn (maps.mail.ru first, because
+  overpass-api.de often does not answer Cloudflare at all), with a bounding box around the
+  region instead of the boundary area (cheaper, and some mirrors fail on area queries). A
+  mirror that fails is skipped for 30 minutes (2 minutes when it only says "too busy"), so
+  later searches do not wait on it again. When no mirror answers the Worker, the page asks
+  them straight from your browser (they allow it; the hosts are listed in `connect-src`) and
+  posts the plain-text answer back to `/api/finder/osm-text`, which parses it the same way. AI suggestions are
   only as good as the model's knowledge, so they are never added without a mail server and
   your tick. Data credits: OpenStreetMap contributors (ODbL), Wikidata (CC0).
 * **Domains**: edit `domains.txt` in the private data repo; shows total / harvested / new.
@@ -235,6 +243,8 @@ Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id
    `dmarc` column: `p=reject`, `p=quarantine`, `p=none`, `missing`), M365 MX
    (`*.mail.protection.outlook.com`) treated as catch-all, one catch-all probe per domain
    (random `lf-<hex>` address, cached), then RCPT probes. Any 4xx gets 2 retries 60 s apart.
+   DNS servers from the system list that do not answer a quick test are skipped for the
+   whole run (a dead first server used to add about 4 s to every domain).
 6. **Output**: see below.
 
 ## Rate limits
@@ -243,7 +253,7 @@ Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id
 |---|---|
 | HTTP per host | 1 request per 2 s, or the robots `Crawl-delay` if higher (max 20 s) |
 | HTTP per domain | `--max-per-domain` (default 12), redirect hops included |
-| SMTP worker pool | 3, global |
+| SMTP worker pool | 3, global (6 for `--verify-pending`, where up to 4 companies are checked side by side so one greylisting server's 60 s waits do not hold up the rest) |
 | SMTP per MX host | max 2 concurrent connections |
 | SMTP connect pacing | ≥ 0.4 s between connects + 0-0.3 s jitter, global |
 | SMTP per domain | max 25 people probed; max 8 min of SMTP time, after which the rest stay `unverified` |
@@ -594,10 +604,10 @@ acceptance cases (switchboard gives C, Indian mobile in the same node gives A, D
 `unbound.csv`, a second run makes zero HTTP requests), directories, tenders, the registry
 and header migration.
 
-`tests/test_units.py` (pytest) has 45 tests covering security.txt parsing, robots
+`tests/test_units.py` (pytest) has 47 tests covering security.txt parsing, robots
 matching, pattern order per locale, role detection, name/title scoring, catch-all caching,
 greylist retries, valid/catch-all splitting, CSV dedupe and merge, `new-leads.csv` deltas,
-verify-only mode, log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse
+verify-only mode (companies checked side by side), skipping dead DNS servers, log masking, proxy parsing, batching, resume, and an offline end-to-end harvest. An autouse
 fixture makes any socket connect or DNS lookup fail the test, so CI provably runs with zero
 network access.
 

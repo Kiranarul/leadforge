@@ -593,6 +593,42 @@ def test_verify_pending_marks_inconclusive_but_not_when_smtp_down(tmp_path):
     assert r2["status"] == "unverified" and not r2["verified_at"]     # never reached: stays pending
 
 
+def test_verify_pending_checks_domains_side_by_side(tmp_path):
+    rows = [lf.make_row(email=f"j.doe@d{i}.com", first="Jane", last="Doe", domain=f"d{i}.com",
+                        status="unverified", source="p; email=published") for i in range(4)]
+    out = _people_out(tmp_path, rows)
+
+    def slow_dns(_d):                      # stands in for a slow mail server or greylist wait
+        time.sleep(0.4)
+        return None, ""
+
+    t = time.monotonic()
+    with cf.ThreadPoolExecutor(1) as pool:
+        counts = lf.verify_pending(out, ScriptedVerifier([]), pool, dns_fn=slow_dns)
+    assert counts == {"dns_error": 4}
+    assert time.monotonic() - t < 1.2        # one after another would take 1.6 s
+
+
+def test_dead_dns_server_is_skipped(monkeypatch):
+    dns_resolver = pytest.importorskip("dns.resolver")
+
+    class FakeResolver:
+        def __init__(self, configure=True):
+            self.nameservers = ["10.0.0.1", "8.8.8.8"] if configure else []
+            self.timeout = self.lifetime = 0
+
+        def resolve(self, *_a):
+            if self.nameservers == ["10.0.0.1"]:
+                raise dns_resolver.LifetimeTimeout(timeout=1.5, errors=[])
+            return []
+
+    monkeypatch.setattr(dns_resolver, "Resolver", FakeResolver)
+    monkeypatch.setattr(lf, "_RESOLVER", None)
+    assert lf._resolver().nameservers == ["8.8.8.8"]
+    assert lf._resolver() is lf._resolver()                           # probed once per run
+    monkeypatch.setattr(lf, "_RESOLVER", None)
+
+
 def test_verify_pending_cli_requires_smtp_path(tmp_path, monkeypatch):
     monkeypatch.delenv("SOCKS5_PROXY", raising=False)
     assert lf.main(["--verify-pending", "--out", str(tmp_path / "out")]) == 2

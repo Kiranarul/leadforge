@@ -5,11 +5,18 @@
 
 const UA = "LeadForge-dashboard/1.0 (company research tool)";
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+// Public Overpass servers, tried in order. overpass-api.de refuses connections from Cloudflare
+// (521/522 after ~20 s each), so the VK mirror goes first. A server that fails is skipped for
+// a while (OVERPASS_REST_S) so one dead mirror does not add its timeout to every search.
 const OVERPASS = [
+  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
   "https://overpass.private.coffee/api/interpreter",
 ];
+const OVERPASS_TIMEOUT_MS = 45000;
+const OVERPASS_REST_S = 30 * 60;  // unreachable or broken server
+const OVERPASS_BUSY_S = 2 * 60;   // "too busy" answer: back off briefly
 const CHECK_CHUNK = 40;           // DoH lookups per request (free plan: 50 subrequests)
 const SCORE_CHUNK = 40;
 const MAX_PER_SOURCE = 400;
@@ -278,9 +285,14 @@ function overpassQuery(tags, g, limit) {
     if (!byKey.has(k)) byKey.set(k, new Set());
     byKey.get(k).add(v);
   }
+  // A bounding box, not the exact boundary: area lookups need a separate area database that
+  // the working mirrors often lack or time out on ("osm3s_areas ... timeout"). The box can
+  // include a little of the next town; the region check on each candidate is unchanged.
   let scope;
-  if (g.osm_type === "relation") scope = `area(${3600000000 + Number(g.osm_id)})->.a;`;
-  else if (g.osm_type === "way") scope = `area(${2400000000 + Number(g.osm_id)})->.a;`;
+  if (!Array.isArray(g.bbox) || g.bbox.length !== 4) {
+    if (g.osm_type === "relation") scope = `area(${3600000000 + Number(g.osm_id)})->.a;`;
+    else if (g.osm_type === "way") scope = `area(${2400000000 + Number(g.osm_id)})->.a;`;
+  }
   const where = scope ? "(area.a)" : `(${g.bbox[0]},${g.bbox[2]},${g.bbox[1]},${g.bbox[3]})`;
   const parts = [];
   for (const [k, vals] of byKey) {
@@ -288,29 +300,70 @@ function overpassQuery(tags, g, limit) {
     for (const w of ["website", "contact:website"]) parts.push(`nwr${sel}["${w}"]${where};`);
   }
   const cols = '::type,name,website,"contact:website",amenity,healthcare,office,shop,craft,tourism,industrial,man_made,"addr:city","addr:suburb",brand,"brand:wikidata",operator';
-  return `[out:csv(${cols};false;"\t")][timeout:55];${scope || ""}(${parts.join("")});out tags ${limit};`;
+  return `[out:csv(${cols};false;"\t")][timeout:40];${scope || ""}(${parts.join("")});out tags ${limit};`;
+}
+
+// Run one Overpass query on the first healthy server. Remembers failures in the kv table.
+async function overpassFetch(env, q) {
+  const health = (await H.kvGet(env, "overpass_health").catch(() => null)) || {};
+  const t0 = Math.floor(Date.now() / 1000);
+  const until = (u) => health[new URL(u).hostname] || 0;
+  const resting = (u) => until(u) > t0;
+  // Healthy servers first, in the listed order; resting ones last, soonest back first.
+  const order = [...OVERPASS.filter((u) => !resting(u)), ...OVERPASS.filter(resting).sort((a, b) => until(a) - until(b))];
+  const fails = [];
+  let text = null, changed = false;
+  for (const u of order) {
+    const host = new URL(u).hostname;
+    let why, busy = false;
+    try {
+      const r = await fetch(u, { method: "POST", body: "data=" + encodeURIComponent(q), signal: AbortSignal.timeout(OVERPASS_TIMEOUT_MS),
+        headers: { "user-agent": UA, "content-type": "application/x-www-form-urlencoded" } });
+      const t = await r.text();
+      const head = t.slice(0, 1500);
+      if (r.ok && !t.startsWith("<") && !/runtime error|rate_limited/i.test(head)) { text = t; }
+      else {
+        why = r.ok ? (/too busy|timeout/i.test(head) ? "too busy" : "database error") : String(r.status);
+        busy = [429, 502, 503, 504].includes(r.status) || why === "too busy";
+      }
+    } catch (e) { why = e.name === "TimeoutError" ? `no answer in ${OVERPASS_TIMEOUT_MS / 1000} s` : e.message; }
+    if (text != null) {
+      if (health[host]) { delete health[host]; changed = true; }
+      break;
+    }
+    fails.push(`${host}: ${why}`);
+    health[host] = t0 + (busy ? OVERPASS_BUSY_S : OVERPASS_REST_S); changed = true;
+  }
+  if (changed) await H.kvPut(env, "overpass_health", health).catch(() => {});
+  if (text == null) {
+    console.log("overpass failed", fails.join("; "));
+    throw new H.HttpError(502, `All OpenStreetMap servers failed (${fails.join("; ")}). Try again later; Wikidata and AI suggestions still work.`);
+  }
+  return text;
 }
 
 const RETAIL_AMENITY = /^(pharmacy|fast_food|restaurant|cafe|fuel|car_rental|post_office|bureau_de_change|money_transfer|atm|vending_machine|ice_cream|pub|bar)$/;
-async function sourceOsm(env, s) {
+function osmQueryFor(s) {
   const tags = (s.plan.osm_tags || []).filter(([k, v]) => OSM_KEYS.has(k) && /^(\*|[a-z0-9_]{1,40})$/.test(v));
-  if (!tags.length) return { found: 0, message: "No map categories for this industry." };
-  const q = overpassQuery(tags, s.region, Math.min(900, Math.max(200, s.params.count * 4)));
-  let text = null; const fails = [];
-  for (const u of OVERPASS) {
-    const host = new URL(u).hostname;
-    try {
-      const r = await fetch(u, { method: "POST", body: "data=" + encodeURIComponent(q),
-        headers: { "user-agent": UA, "content-type": "application/x-www-form-urlencoded" } });
-      const t = await r.text();
-      if (r.ok && !t.startsWith("<") && !/runtime error|rate_limited/i.test(t.slice(0, 400))) { text = t; break; }
-      fails.push(`${host} ${r.ok ? "error page" : r.status}`);
-    } catch (e) { fails.push(`${host} ${e.message}`); }
-  }
-  if (text == null) {
-    console.log("overpass failed", fails.join("; "));
-    throw new H.HttpError(502, `OpenStreetMap servers are busy right now (${fails[0] || "no answer"}).`);
-  }
+  return tags.length ? overpassQuery(tags, s.region, Math.min(900, Math.max(200, s.params.count * 4))) : null;
+}
+
+async function sourceOsm(env, s) {
+  const q = osmQueryFor(s);
+  if (!q) return { found: 0, message: "No map categories for this industry." };
+  return saveOsm(env, s, await overpassFetch(env, q));
+}
+
+// The answer the page fetched itself (overpass-api.de refuses Cloudflare but answers browsers).
+const OSM_TEXT_MAX = 600000;
+function osmTextFromPage(t) {
+  if (typeof t !== "string" || !t.trim()) throw new H.HttpError(400, "Empty map answer");
+  if (t.length > OSM_TEXT_MAX) t = t.slice(0, t.lastIndexOf("\n", OSM_TEXT_MAX));
+  if (t.startsWith("<") || /runtime error|rate_limited/i.test(t.slice(0, 1500))) throw new H.HttpError(400, "That is a map server error page, not results");
+  return t;
+}
+
+async function saveOsm(env, s, text) {
   const map = new Map();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -619,6 +672,9 @@ export async function finderApi(req, env, url, helpers) {
     if (!fn) throw new H.HttpError(400, "Unknown source");
     return H.json(await fn(env, s));
   }
+  // Fallback when no map server answers Cloudflare: the page runs this query itself and posts the answer back.
+  if (p === "/api/finder/osm-query" && m === "POST") return H.json({ query: osmQueryFor(s) });
+  if (p === "/api/finder/osm-text" && m === "POST") return H.json(await saveOsm(env, s, osmTextFromPage(body.text)));
   if (p === "/api/finder/check" && m === "POST") return H.json(await check(env, s));
   if (p === "/api/finder/score" && m === "POST") return H.json(await score(env, s));
   if (p === "/api/finder/finish" && m === "POST") {

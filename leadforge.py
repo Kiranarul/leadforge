@@ -84,6 +84,7 @@ SMTP_CONNECT_GAP_S = 0.4
 SMTP_CONNECT_JITTER_S = 0.3
 SMTP_WORKERS = 3
 SMTP_PER_MX = 2
+VERIFY_DOMAIN_WORKERS = 4           # verify-only: domains checked at the same time
 SMTP_RETRIES = 2
 SMTP_RETRY_SLEEP_S = 60
 SMTP_BREAKER = 5                    # consecutive connection failures before SMTP is switched off
@@ -1168,6 +1169,49 @@ def harvest_phone_extras(h: Harvest, http, rules, opts: PhoneOptions) -> None:
 # --------------------------------------------------------------------------
 # DNS
 # --------------------------------------------------------------------------
+_RESOLVER = None
+_RESOLVER_LOCK = threading.Lock()
+
+
+def _resolver():
+    """The system resolver minus nameservers that do not answer.
+
+    A PC on a VPN or office network often lists a DNS server first that is unreachable from
+    where it is now; every query then waits the full timeout (2 s) before the next server is
+    tried, so two lookups per domain cost ~4 s. Each nameserver is probed once per run."""
+    global _RESOLVER
+    with _RESOLVER_LOCK:
+        if _RESOLVER is not None:
+            return _RESOLVER
+        import dns.resolver
+        res = dns.resolver.Resolver()
+        res.timeout = 2.0
+        res.lifetime = 6.0
+        alive = []
+
+        def answers(ns: str) -> bool:
+            r = dns.resolver.Resolver(configure=False)
+            r.nameservers = [ns]
+            r.lifetime = 1.5
+            try:
+                r.resolve("example.com", "A")
+                return True
+            except dns.resolver.NXDOMAIN:
+                return True
+            except Exception:
+                return False
+
+        if len(res.nameservers) > 1:
+            with cf.ThreadPoolExecutor(max_workers=len(res.nameservers)) as ex:
+                alive = [ns for ns, ok in zip(res.nameservers, ex.map(answers, res.nameservers)) if ok]
+            dropped = len(res.nameservers) - len(alive)
+            if alive and dropped:
+                res.nameservers = alive
+                log(f"DNS: skipping {dropped} nameserver(s) that did not answer.")
+        _RESOLVER = res
+        return res
+
+
 def dns_lookup(domain: str) -> tuple[list[str] | None, str]:
     """Return (MX hosts by preference or None if lookup failed, DMARC flag)."""
     try:
@@ -1175,8 +1219,7 @@ def dns_lookup(domain: str) -> tuple[list[str] | None, str]:
         import dns.resolver
     except ImportError:
         return None, ""
-    res = dns.resolver.Resolver()
-    res.lifetime = 6.0
+    res = _resolver()
     try:
         ans = res.resolve(domain, "MX")
         recs = sorted((r.preference, str(r.exchange).rstrip(".").lower()) for r in ans)
@@ -1657,32 +1700,52 @@ def verify_pending(out_dir: str | Path, verifier: Verifier, pool, dns_fn=dns_loo
     start = time.monotonic()
     log(f"Verify-only: {sum(map(len, groups.values()))} row(s) pending across {len(groups)} domain(s).")
     total = len(groups)
-    for i, (domain, leads) in enumerate(sorted(groups.items()), 1):
+    done = 0
+
+    def one(domain: str, leads: list[Lead]) -> str:
+        """Verify one domain's rows in place. Returns a counts key for rows not reached, or ''."""
         if verifier.disabled:
-            counts["not_reached"] += len(leads)
-            log(f"PROGRESS {i}/{total}")
-            continue
+            return "not_reached"
         if budget_exceeded(start, time.monotonic(), budget_minutes):
-            log(f"Budget of {budget_minutes} min reached; the rest stays pending for next time.")
-            counts["not_reached"] += sum(len(v) for _, v in sorted(groups.items())[i - 1:])
-            log(f"PROGRESS {total}/{total}")
-            break
+            return "budget"
         mx, _ = dns_fn(domain)
         if mx is None:
-            counts["dns_error"] += len(leads)         # transient: retried next time
-            log(f"PROGRESS {i}/{total}")
-            continue
+            return "dns_error"                        # transient: retried next time
         outcome = verifier.verify_domain(domain, mx, leads, pool, time.monotonic() + smtp_cap_s)
         if (outcome == "probed" or mx == []) and not verifier.disabled:
             stamp = utc_now()
             for l in leads:                           # server answered but would not confirm: mark as tried
                 if l.row["status"] == "unverified":
                     l.row["verified_at"] = stamp
-        for l in leads:
-            counts[l.row["status"]] += 1
-        log(f"[{dlabel(domain)}] " + ", ".join(f"{s}={sum(1 for l in leads if l.row['status'] == s)}"
-                                               for s in sorted({l.row['status'] for l in leads})))
-        log(f"PROGRESS {i}/{total}")
+        return ""
+
+    # Several domains at once: each has its own mail servers, so a greylist wait (60 s) or a
+    # slow server on one no longer holds up the rest. Per-MX limits and global connect pacing
+    # still apply, so no single server sees more traffic than before.
+    budget_hit = False
+    with cf.ThreadPoolExecutor(max_workers=VERIFY_DOMAIN_WORKERS, thread_name_prefix="vdom") as dex:
+        futs = {dex.submit(one, d, ls): (d, ls) for d, ls in sorted(groups.items())}
+        for fut in cf.as_completed(futs):
+            domain, leads = futs[fut]
+            try:
+                skipped = fut.result()
+            except Exception as e:                    # never lose the other domains' results
+                log(f"[{dlabel(domain)}] error: {type(e).__name__}")
+                skipped = "error"
+            done += 1
+            if skipped == "budget":
+                budget_hit = True
+                counts["not_reached"] += len(leads)
+            elif skipped:
+                counts[skipped] += len(leads)
+            else:
+                for l in leads:
+                    counts[l.row["status"]] += 1
+                log(f"[{dlabel(domain)}] " + ", ".join(f"{s}={sum(1 for l in leads if l.row['status'] == s)}"
+                                                       for s in sorted({l.row['status'] for l in leads})))
+            log(f"PROGRESS {done}/{total}")
+    if budget_hit:
+        log(f"Budget of {budget_minutes} min reached; the rest stays pending for next time.")
 
     if not groups:
         return counts
@@ -1875,7 +1938,10 @@ def cmd_verify(args) -> int:
     helo = os.environ.get("LEADFORGE_HELO", "").strip() or socket.getfqdn()
     verifier = Verifier(proxy, helo, os.environ.get("LEADFORGE_MAIL_FROM", "").strip())
     log(f"LeadForge {VERSION}: verify-only, {'via SOCKS5 proxy' if proxy else 'direct port 25'}.")
-    pool = cf.ThreadPoolExecutor(max_workers=SMTP_WORKERS, thread_name_prefix="smtp")
+    # Twice the harvest pool: a probe waiting out a 60 s greylist holds a worker, and with
+    # several domains in flight that must not stall the others. Connections stay limited by
+    # SMTP_PER_MX and the global connect pacing.
+    pool = cf.ThreadPoolExecutor(max_workers=SMTP_WORKERS * 2, thread_name_prefix="smtp")
     try:
         counts = verify_pending(args.out, verifier, pool, dns_lookup, args.budget_minutes,
                                 args.retry_unverified)

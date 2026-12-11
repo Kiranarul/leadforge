@@ -488,6 +488,29 @@ $("#findForm").addEventListener("submit", async (ev) => {
   runFinder(body);
 });
 
+// overpass-api.de refuses Cloudflare's servers but answers normal browsers, so when the
+// Worker cannot reach any map server the page asks them itself and hands the answer back.
+// These hosts are allowed in connect-src (public/_headers).
+const OVERPASS_BROWSER = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
+async function osmFromBrowser(id) {
+  const { query } = await call("/api/finder/osm-query", { method: "POST", body: { id } });
+  if (!query) return null;
+  const fails = [];
+  for (const u of OVERPASS_BROWSER) {
+    const host = new URL(u).hostname;
+    try {
+      const r = await fetch(u, { method: "POST", body: new URLSearchParams({ data: query }), credentials: "omit", signal: AbortSignal.timeout(45000) });
+      const t = await r.text();
+      if (r.ok && !t.startsWith("<") && !/runtime error|rate_limited/i.test(t.slice(0, 1500))) {
+        return await call("/api/finder/osm-text", { method: "POST", body: { id, text: t } });
+      }
+      fails.push(`${host}: ${r.ok ? "server error" : r.status}`);
+    } catch (e) { fails.push(`${host}: ${e.name === "TimeoutError" ? "no answer" : "unreachable"}`); }
+  }
+  throw new Error(fails.join("; "));
+}
+
 async function runFinder(body) {
   finder.running = true; finder.search = null; finder.cands = []; finder.sel = new Set();
   $("#findBtn").disabled = true;
@@ -517,8 +540,14 @@ async function runFinder(body) {
           stepState(k, "ok", r.message);
           break;
         } catch (e) {
+          if (k === "map" && !/allowance|not connected/i.test(e.message)) {
+            stepState(k, "run", "Cloud servers refused, asking OpenStreetMap from this browser…");
+            const r = await osmFromBrowser(s.id).catch((e2) => ({ fail: e2.message }));
+            if (r && !r.fail) { stepState(k, "ok", r.message + " (fetched by this browser)"); break; }
+            if (attempt === 3) { stepState(k, "bad", `${e.message} This browser could not reach them either (${r ? r.fail : "no query"}).`); break; }
+          }
           if (attempt === 3 || /allowance|not connected/i.test(e.message)) { stepState(k, "bad", e.message); break; }
-          const wait = attempt * 10;
+          const wait = attempt * (k === "map" ? 15 : 10);
           stepState(k, "run", `Server busy, trying again in ${wait} s`);
           await new Promise((res) => setTimeout(res, wait * 1000));
         }

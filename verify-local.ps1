@@ -43,6 +43,14 @@ git -C $DataDir pull --ff-only --quiet
 if ($LASTEXITCODE -ne 0) { Stop-Run 'git pull failed (local changes or a diverged branch in the data repo).' }
 if (-not (Test-Path (Join-Path $outDir 'people.csv'))) { Stop-Run 'No out/people.csv yet. Run the GitHub workflow first.' }
 
+# New versions can add libraries; install anything missing (a no-op when all are present).
+try {
+  $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  & $Python -m pip install --quiet --disable-pip-version-check -r (Join-Path $PSScriptRoot 'requirements.txt') 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) { Write-Host 'Note: could not update Python libraries; continuing with what is installed.' }
+} catch { Write-Host 'Note: could not update Python libraries; continuing with what is installed.' }
+finally { $ErrorActionPreference = $prev }
+
 Write-Step 'Checking that port 25 is open from this computer'
 & $Python $tool --selftest
 if ($LASTEXITCODE -ne 0) { Stop-Run 'Port 25 is blocked from this network. Nothing was changed.' }
