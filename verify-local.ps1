@@ -6,6 +6,8 @@
 .DESCRIPTION
   1. git pull the data repo
   2. free API enrichment (Apollo / Hunter) when keys are configured; skipped with -NoEnrich
+  2b. with -Collect: browser collectors (your own signed-in Apollo / ContactOut in the Chrome
+     started by start-collector-chrome.cmd); skipped with a note when that Chrome is not running
   3. self-test: is port 25 reachable from here? If not, the email check is skipped
      (enrichment results are still saved) and the script exits 1.
   4. EHLO name: LEADFORGE_HELO if set, else this connection's reverse-DNS (PTR) name, else the PC name
@@ -29,6 +31,8 @@ param(
   [switch]$RetryUnverified,
   [switch]$NoEnrich,
   [int]$EnrichMinutes = 20,
+  [switch]$Collect,
+  [int]$CollectMinutes = 30,
   [switch]$NoPush
 )
 $ErrorActionPreference = 'Stop'
@@ -54,7 +58,8 @@ if (-not (Test-Path (Join-Path $outDir 'people.csv'))) { Stop-Run 'No out/people
 # New versions can add libraries; install anything missing (a no-op when all are present).
 try {
   $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  & $Python -m pip install --quiet --disable-pip-version-check -r (Join-Path $PSScriptRoot 'requirements.txt') 2>&1 | Out-Null
+  $req = if ($Collect) { 'requirements-collect.txt' } else { 'requirements.txt' }
+  & $Python -m pip install --quiet --disable-pip-version-check -r (Join-Path $PSScriptRoot $req) 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0) { Write-Host 'Note: could not update Python libraries; continuing with what is installed.' }
 } catch { Write-Host 'Note: could not update Python libraries; continuing with what is installed.' }
 finally { $ErrorActionPreference = $prev }
@@ -74,6 +79,19 @@ if (-not $NoEnrich) {
     Write-Step 'Finding more people with the free Apollo / Hunter quotas'
     & $Python $tool --enrich --out $outDir --budget-minutes $EnrichMinutes
     if ($LASTEXITCODE -ne 0) { Write-Host 'Note: enrichment failed; continuing with the email check.' }
+  }
+}
+
+if ($Collect) {
+  $cdpPort = if ($env:LEADFORGE_CDP_PORT) { $env:LEADFORGE_CDP_PORT } else { '9222' }
+  $cdpUp = $false
+  try { Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/version" -TimeoutSec 3 | Out-Null; $cdpUp = $true } catch { }
+  if ($cdpUp) {
+    Write-Step 'Finding more people in your signed-in Apollo / ContactOut (collector Chrome)'
+    & $Python $tool --collect --out $outDir --budget-minutes $CollectMinutes --cdp-url "http://127.0.0.1:$cdpPort"
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Note: the browser collectors failed; continuing with the email check.' }
+  } else {
+    Write-Host 'Note: the collector Chrome is not running (start-collector-chrome.cmd); browser collectors skipped.'
   }
 }
 
@@ -108,7 +126,7 @@ if (-not $portBlocked) {
 git -C $DataDir add out
 git -C $DataDir diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { Write-Host 'Nothing changed. Done.' -ForegroundColor Green; exit 0 }
-$msg = if ($portBlocked) { 'leadforge: free API enrichment [skip ci]' } else { 'leadforge: local email verification [skip ci]' }
+$msg = if ($portBlocked) { 'leadforge: new people from enrichment [skip ci]' } else { 'leadforge: local email verification [skip ci]' }
 git -C $DataDir commit --quiet -m $msg
 if ($LASTEXITCODE -ne 0) { Stop-Run 'git commit failed.' }
 if ($NoPush) {

@@ -8,6 +8,7 @@ Config (agent.config.json next to this file, git-ignored):
   {"url": "https://<worker>.workers.dev", "token_file": "C:/path/to/AGENT_TOKEN.txt",
    "key_files": {"APOLLO_API_KEY": "C:/path/to/apollo.txt", "HUNTER_API_KEY": "C:/path/to/hunter.txt"}}
 "key_files" is optional and read by verify-local.ps1 (free Apollo / Hunter enrichment).
+The dashboard's "collect" option adds -Collect (browser collectors; needs start-collector-chrome.cmd).
 """
 from __future__ import annotations
 
@@ -79,6 +80,8 @@ def build_command(job: dict) -> list[str]:
         cmd.append("-RetryUnverified")
     if opts.get("enrich") is False:     # missing = on (verify-local.ps1 skips it when no keys are set)
         cmd.append("-NoEnrich")
+    if opts.get("collect") is True:     # opt-in: browser collectors in the user's own signed-in Chrome
+        cmd.append("-Collect")
     return cmd
 
 

@@ -1,0 +1,4 @@
+# Only for leadforge.py --collect on your PC (not needed in GitHub Actions).
+# Playwright attaches to your own Chrome, so no browser download (playwright install) is needed.
+-r requirements.txt
+playwright>=1.45,<2

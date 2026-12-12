@@ -82,6 +82,7 @@
             <label>Email check time limit (min) <input id="budget" type="number" min="5" max="600" value="60"></label>
             <label class="chk"><input id="retry" type="checkbox"> Re-try inconclusive emails</label>
             <label class="chk" title="Before the email check, the PC uses the free monthly Apollo (75) and Hunter (50) credits to find more named people. Skipped when no keys are set up."><input id="enrich" type="checkbox" checked> Use free Apollo / Hunter credits</label>
+            <label class="chk" title="Before the email check, the PC searches your own signed-in Apollo and ContactOut accounts in the collector Chrome (start-collector-chrome.cmd), at a slow human pace and within their free credits. Off by default: automated use can break those sites' terms and get the account blocked."><input id="collect" type="checkbox"> Use my signed-in Apollo / ContactOut (browser)</label>
           </div>
         </details>
       </div>

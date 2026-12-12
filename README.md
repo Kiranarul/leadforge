@@ -14,6 +14,9 @@ It **never sends email**. It uses no paid services and no database. It does not 
 LinkedIn or Google. The crawl itself needs no API keys; since 1.2.0 an optional
 `--enrich` step can add people from the **free** Hunter API quota (and from Apollo, whose
 people API needs a paid plan) when you give it your own keys (see [Free API enrichment](#free-api-enrichment)).
+Since 1.3.0 an optional, off-by-default `--collect` step can also use **your own signed-in
+Apollo and ContactOut web accounts**, inside their free credits, on your PC only (see
+[Browser collectors](#browser-collectors); read its risk note first).
 
 > **Read the [Legal position](#legal-position) and [Before you run this in a public repo](#before-you-run-this-in-a-public-repo)
 > sections before the first run.**
@@ -67,7 +70,13 @@ python -m pip install pytest && python -m pytest -q tests
 | `--apollo-max-searches N` | Apollo people searches per run, default 150 (free limit: 200 an hour, 600 a day). |
 | `--apollo-titles A,B` | Apollo: search these job titles instead of the senior roles (owner, founder, C-suite, partner, VP, head, director). |
 | `--hunter-credits N`, `--hunter-max-searches N` | Hunter credits per calendar month (default 50, the free plan) and searches per run (default 50). |
-| `--enrich-refresh-days N` | Search a company again after N days, default 90. |
+| `--enrich-refresh-days N` | Search a company again after N days, default 90. Also used by `--collect`. |
+| `--collect` | Collect-only (added in 1.3.0): no crawling. Adds people from **your** signed-in Apollo and ContactOut accounts in the collector Chrome, for the domains in `--domains` (default: every finished domain in `done.txt`). Skips cleanly when that Chrome is not running. Uses `--no-credits`, `--budget-minutes` and `--enrich-refresh-days`. See [Browser collectors](#browser-collectors). |
+| `--collect-tools A,B` | Sites to use, from `apollo,contactout`. Default both. |
+| `--cdp-url URL` | DevTools address of the collector Chrome, default `http://127.0.0.1:9222` (or `LEADFORGE_CDP_URL`). |
+| `--collect-searches-per-day N` | Company searches per site per day, default 40. |
+| `--collect-reveals-per-domain N` | Emails unlocked per company per site, default 1. |
+| `--collect-reveals-per-month N` | Emails unlocked per site per calendar month, default Apollo 40, ContactOut 10. Never more than the credits the site shows as left. |
 
 Optional environment variables (these are not secrets; in Actions set them as repository **variables**):
 
@@ -81,6 +90,7 @@ Optional environment variables (these are not secrets; in Actions set them as re
 | `NUMVERIFY_KEY` | **Secret.** numverify access key for `--carrier-sample`. Never printed. In Actions store it as a secret, not a variable. |
 | `APOLLO_API_KEY` / `APOLLO_API_KEY_FILE` | **Secret.** Your Apollo API key for `--enrich` (people calls need a paid plan), or the path of a file holding it. Never printed. |
 | `HUNTER_API_KEY` / `HUNTER_API_KEY_FILE` | **Secret.** Your free Hunter API key for `--enrich`, or the path of a file holding it. Never printed. |
+| `LEADFORGE_CDP_URL` | Default for `--cdp-url`. |
 | `NUMVERIFY_ALLOW_HTTP` | `1` lets the carrier lookup fall back to plain HTTP. The numverify free plan may only offer HTTP, which sends your key unencrypted; LeadForge tries HTTPS first and refuses HTTP unless you set this. |
 | `LEADFORGE_MASK_DOMAINS` | `1` replaces domain names in logs with `d:<10 hex of SHA-256>` and drops error messages that could contain them. The workflow always sets it. |
 
@@ -119,7 +129,9 @@ outbound port 25 (many office and home lines do; check with `--selftest`).
    `[skip ci]` and pushes. If port 25 is blocked, the email check is skipped, any new people
    from enrichment are still committed and pushed, and the script exits 1 with a STOPPED line.
 3. Options: `-NoPush` (commit locally, do not push), `-RetryUnverified`, `-BudgetMinutes N`,
-   `-NoEnrich`, `-EnrichMinutes N` (default 20), `-DataDir PATH`, `-Python PATH`.
+   `-NoEnrich`, `-EnrichMinutes N` (default 20), `-Collect` (also run the
+   [browser collectors](#browser-collectors) when the collector Chrome is open; off by
+   default), `-CollectMinutes N` (default 30), `-DataDir PATH`, `-Python PATH`.
 
 Do not run it while a workflow run is still publishing; the script rebases before pushing,
 but two writers to the same CSV can still conflict. Without a PTR record some providers
@@ -487,11 +499,82 @@ and only one writer updates the quota file.
 
 | Tool | Why not |
 |---|---|
-| ContactOut | No free API; API access is sold on request only |
+| ContactOut | No free API; API access is sold on request only. Since 1.3.0 the [browser collector](#browser-collectors) uses its web app instead |
 | Snov.io, RocketReach, Skrapp, Kaspr | API only on paid plans |
 | Clearbit (HubSpot) | Free tools and free API were shut down |
 | People Data Labs | Free tier hides emails |
-| Lusha, GetProspect, Tomba, Prospeo | Free API access is unclear or tiny (for example 5 calls a day); can be added later if a usable free API is confirmed |
+| Lusha, GetProspect | Free API access is unclear or tiny. A browser collector was planned, but the account sign-in was skipped, so the web apps could not be studied; not built |
+| Tomba, Prospeo | Free API access is unclear or tiny (for example 5 calls a day); can be added later if a usable free API is confirmed |
+
+## Browser collectors
+
+`--collect` (added in 1.3.0) adds named people from the **web apps** of Apollo and
+ContactOut, using **your own** account in each, inside its **free** credits. It exists
+because neither site gives a free plan API access to people data (Apollo's API returns 403
+on the free plan; ContactOut has no self-serve API).
+
+> **Risk, read first.** Both sites' terms forbid automated use of their web apps. The likely
+> consequence is that the site **suspends your account**. LeadForge keeps the footprint small
+> (below), but it cannot make this allowed. It is off by default everywhere; turn it on only
+> if you accept that risk for your own accounts.
+
+**How it works.** `start-collector-chrome.cmd` opens a separate Chrome window with its own
+profile (`%LOCALAPPDATA%\LeadForge\collector-chrome`) and a DevTools port on
+`127.0.0.1:9222` only. You sign into Apollo and ContactOut in that window once and leave it
+open. `--collect` connects to it with Playwright and, from inside the site's own tab, calls
+the same JSON requests the web app makes when you search by hand, with your session
+cookies. It never types passwords, never stores cookies, and leaves the window open.
+
+**What a run does, per company** (companies with the fewest named people go first):
+
+1. Checks each site is signed in and reads the credits left. A site that is signed out or
+   asks for a human check is skipped for the run, with a message saying what to do.
+2. **Search** (free on both sites): senior people (founder, C-suite, partner, VP, head,
+   director) at the company's domain. People on another domain, and people already in
+   `people.csv` or `review.csv`, are skipped.
+3. **Unlock** (costs credits): at most 1 email per company per site
+   (`--collect-reveals-per-domain`), most senior first, only while the monthly cap
+   (Apollo 40, ContactOut 10) **and** the site's own free credits last. Never with
+   `--no-credits`. Only the work email on the company's domain is kept; personal emails
+   and phone numbers in the answer are dropped, not stored.
+4. An unlocked email teaches LeadForge the company's email format, which re-guesses the
+   other people (same rules as [Free API enrichment](#free-api-enrichment)).
+5. People not unlocked get a guessed email from the known format and start `unverified`.
+   Apollo hides some surnames (like `B.`); those go to `review.csv` as `name_only`, unless
+   the format needs only the initial (`first`, `firstl`).
+
+New rows have `source` values like `apollo-web:search; email=guessed:first.last` or
+`contactout-web:reveal; email=contactout:found`. ContactOut rows keep the LinkedIn address
+that ContactOut shows; LeadForge never opens LinkedIn.
+
+**Guardrails.**
+
+| Guardrail | Value |
+|---|---|
+| Accounts | Your own, one per site. No extra or alias accounts |
+| Pace | One request every 8 to 20 s per site (random), one site at a time per company |
+| Searches | 40 companies per site per day; a company is searched again only after 90 days |
+| Unlocks | 1 per company, 40 a month on Apollo, 10 on ContactOut, never above the credits left |
+| Rate limits | A 429 asking for 120 s or less is waited out once; longer stops that site for the run |
+| Human checks | Never answered. Apollo's Cloudflare check gets one normal page load of the People page (the site's own code may clear it); if it stays, Apollo stops. ContactOut stops at once |
+| Sign-out, refused, out of credits | Stops that site for the run; the other carries on |
+| Where | On your PC only, never in GitHub Actions |
+
+**Setup on the PC that runs `verify-local.ps1`.**
+
+1. `python -m pip install -r requirements-collect.txt` (adds Playwright; no browser
+   download needed, it uses your installed Chrome). `verify-local.ps1 -Collect` does this
+   for you.
+2. Double-click `start-collector-chrome.cmd`, sign into Apollo and ContactOut in the window
+   it opens, and leave it open. Only this window is used, not your everyday Chrome.
+3. Run `python leadforge.py --collect --out ..\leadforge-data\out`, or tick **"Use my
+   signed-in Apollo / ContactOut (browser)"** on the dashboard (off by default), which makes
+   the PC agent run `verify-local.ps1 -Collect`. With the window closed, the step is skipped
+   and the rest of the run goes ahead.
+
+Credits and searches are counted in the `collect` part of `out/enrich-state.json`, per
+site, per calendar month (UTC), together with which people were already unlocked (never
+paid for twice).
 
 ## Resume and idempotency
 
@@ -627,8 +710,13 @@ This is not legal advice.
   contacts as role mailboxes, not people.
 * **Company websites** are read politely (robots.txt, low rate, honest User-Agent). That
   still does not create consent to market to the people listed.
-* **LinkedIn and Apollo**: automated scraping breaches their terms of service. LeadForge
-  does not do it. It only records LinkedIn URLs that the company's own pages link to.
+* **LinkedIn**: automated scraping breaches its terms of service. LeadForge does not do
+  it. It only records LinkedIn URLs that the company's own pages link to, or that
+  ContactOut shows, and never opens them.
+* **Apollo and ContactOut web apps**: automated use breaches their terms. The crawl and
+  `--enrich` do not touch them. The optional `--collect` step does, with your own account,
+  slowly and inside free credits; the risk is that the site suspends that account (see
+  [Browser collectors](#browser-collectors)).
 * **Google search results**: scraping SERPs breaches Google's terms. Use Google's official
   search API instead. LeadForge does neither.
 * **SMTP RCPT probing** is a grey area. Some operators treat it as abuse and blocklist the
@@ -699,6 +787,12 @@ Those obligations sit with whatever system you use to send.
   (each would cost extra credits and is personal data), and runs on the PC rather than in
   public GitHub Actions so keys and quota state stay private. Masked Apollo names go to
   `review.csv` rather than being guessed, except for first-name-only email formats.
+* Browser collectors (`--collect`) are off by default, on the CLI, in `verify-local.ps1` and
+  on the dashboard. Their caps sit well below the free plans (Apollo shows about 90 credits
+  a month on a free account; LeadForge uses at most 40), 1 unlock per company, 40 searches
+  a day, 8 to 20 s between requests. They never answer a CAPTCHA or human check, never
+  sign in for you, never use a second account, and keep only work emails on the company's
+  domain. GetProspect and Lusha were not built because their sign-in was skipped.
 
 ## Tests
 
@@ -724,6 +818,14 @@ caps, never revealing a person twice or one already found on the website, 429 an
 rate-limit-header handling, a bad key stopping only that provider without the key being
 logged, off-domain emails dropped, provider emails replacing guesses, `--no-credits` making
 no paid calls, and a missing key or corrupt state file being harmless.
+
+`tests/test_collect.py` covers `--collect` against a fake browser (no Chrome, no network):
+name splitting, `Retry-After` parsing, Apollo search, unlock and format learning, hidden
+surnames, `--no-credits`, zero credits and the monthly cap never unlocking, a Cloudflare
+check that clears after one page load versus one that stays (stops), signed-out sites,
+people already known being skipped, the daily cap and refresh window, ContactOut keeping
+only the work email, short and long 429 waits, an unlocked email replacing an earlier guess,
+two sites not duplicating a person, and the CLI skipping cleanly when Chrome is not open.
 
 ## Roadmap
 

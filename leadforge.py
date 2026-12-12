@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import collect  # noqa: E402  (browser collectors; Playwright is imported only when --collect runs)
 import enrich  # noqa: E402  (takes this module as an argument; it never imports leadforge)
 import phones  # noqa: E402
 import sources  # noqa: E402
@@ -48,7 +49,7 @@ from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -2006,6 +2007,53 @@ def cmd_enrich(args) -> int:
     return 0
 
 
+def parse_tools(value: str | None) -> list[str]:
+    names = [t.strip().lower() for t in (value or ",".join(collect.TOOLS)).split(",") if t.strip()]
+    bad = [n for n in names if n not in collect.TOOLS]
+    if bad or not names:
+        raise ValueError(f"--collect-tools takes {','.join(collect.TOOLS)}; got {value!r}")
+    return list(dict.fromkeys(names))
+
+
+def cmd_collect(args) -> int:
+    out = Path(args.out)
+    if not (out / "people.csv").exists() and not args.domains:
+        log("Collect: no people.csv and no --domains yet; run a harvest first.")
+        return 0
+    Outputs(out).ensure()
+    names = parse_tools(args.collect_tools)
+    try:
+        driver = collect.CdpDriver(args.cdp_url)
+    except enrich.ProviderStop as e:
+        log(f"Collect skipped: {e}")
+        return 0
+    state = enrich.State(out / enrich.STATE_FILE)
+    month_cap = dict(collect.REVEALS_PER_MONTH)
+    if args.collect_reveals_per_month is not None:
+        month_cap = {k: args.collect_reveals_per_month for k in month_cap}
+    opts = collect.Options(
+        searches_per_day=args.collect_searches_per_day, reveals_per_domain=args.collect_reveals_per_domain,
+        reveals_per_month=month_cap, refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
+        budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
+    domains = enrich_domains(args, out)
+    log(f"LeadForge {VERSION}: collect from {', '.join(collect.LABEL[n] for n in names)} in your signed-in "
+        f"Chrome for {len(domains)} compan(ies)" + ("; searches only (--no-credits)" if args.no_credits else ""))
+    try:
+        tools = [collect.ADAPTERS[n](driver) for n in names]
+        res = collect.run(sys.modules[__name__], out, domains, opts, tools, state, log=log)
+    finally:
+        driver.close()
+    counts = enrich.merge(sys.modules[__name__], out, res, res.patterns)
+    for s in res.stops:
+        log(s)
+    c = res.counts
+    log(f"Collect finished: {counts['added']} new row(s), {counts['updated']} improved, "
+        f"{counts['reguessed']} re-guessed with a learned email format; "
+        + ", ".join(f"{collect.LABEL[n]} {c.get(n + '_searches', 0)} search(es) and "
+                    f"{c.get(n + '_reveals', 0)} unlock(s)" for n in names) + ".")
+    return 0
+
+
 def cmd_plan(args) -> int:
     done = Outputs(args.out).read_done() if Path(args.out).exists() else set()
     batches = plan_batches(load_domains(args.domains), done, args.max_domains, args.batch_size)
@@ -2149,6 +2197,23 @@ def build_parser() -> argparse.ArgumentParser:
     en.add_argument("--hunter-max-searches", type=int, default=50, help="Hunter searches per run (default 50)")
     en.add_argument("--enrich-refresh-days", type=int, default=90,
                     help="search a company again after this many days (default 90)")
+    co = p.add_argument_group("browser collectors (--collect)")
+    co.add_argument("--collect", action="store_true",
+                    help="collect-only: add people from YOUR signed-in Apollo / ContactOut accounts in a Chrome "
+                         "started with start-collector-chrome.cmd (PC only; uses --no-credits, --budget-minutes, "
+                         "--enrich-refresh-days)")
+    co.add_argument("--collect-tools", metavar="A,B", default=None,
+                    help=f"sites to use, from {','.join(collect.TOOLS)} (default all)")
+    co.add_argument("--cdp-url", default=os.environ.get("LEADFORGE_CDP_URL", collect.DEFAULT_CDP),
+                    help=f"DevTools address of the collector Chrome (default {collect.DEFAULT_CDP})")
+    co.add_argument("--collect-searches-per-day", type=int, default=collect.SEARCHES_PER_DAY,
+                    help=f"company searches per site per day (default {collect.SEARCHES_PER_DAY})")
+    co.add_argument("--collect-reveals-per-domain", type=int, default=collect.REVEALS_PER_DOMAIN,
+                    help=f"emails unlocked per company per site (default {collect.REVEALS_PER_DOMAIN})")
+    co.add_argument("--collect-reveals-per-month", type=int, default=None,
+                    help="emails unlocked per site per calendar month (default "
+                         + ", ".join(f"{collect.LABEL[k]} {v}" for k, v in collect.REVEALS_PER_MONTH.items())
+                         + "); never more than the site's free credits")
     return p
 
 
@@ -2169,6 +2234,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.enrich_refresh_days < 1:
             parser.error("--enrich-refresh-days must be at least 1")
         return cmd_enrich(args)
+    if args.collect:
+        for n in ("collect_searches_per_day", "collect_reveals_per_domain", "collect_reveals_per_month"):
+            v = getattr(args, n)
+            if v is not None and v < 0:
+                parser.error(f"--{n.replace('_', '-')} cannot be negative")
+        if args.enrich_refresh_days < 1:
+            parser.error("--enrich-refresh-days must be at least 1")
+        try:
+            parse_tools(args.collect_tools)
+        except ValueError as e:
+            parser.error(str(e))
+        return cmd_collect(args)
     if args.verify_pending:
         if args.no_smtp:
             parser.error("--verify-pending cannot be combined with --no-smtp")

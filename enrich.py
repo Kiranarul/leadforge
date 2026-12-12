@@ -88,6 +88,7 @@ class State:
             "apollo": {"searched": {}, "revealed": {}},
             "hunter": {"searched": {}},
             "patterns": data.get("patterns") if isinstance(data.get("patterns"), dict) else {},
+            "collect": data.get("collect") if isinstance(data.get("collect"), dict) else {},  # collect.py
         }
         for prov, keys in (("apollo", ("searched", "revealed")), ("hunter", ("searched",))):
             src = data.get(prov) if isinstance(data.get(prov), dict) else {}
@@ -628,7 +629,7 @@ def merge(lf, out_dir: str | Path, res: Result, patterns: dict) -> dict:
         hit = by_name.get(k) if row.get("first") and row.get("last") and "*" not in row["last"] else None
         if hit:
             name, old = hit
-            better = bool(email) and ("email=apollo:" in row["source"] or "email=hunter:" in row["source"])
+            better = bool(email) and any(f"email={p}:" in row["source"] for p in ("apollo", "hunter", "contactout"))
             if better and old.get("status") in ("unverified", "name_only", "catchall", "") \
                     and "email=published" not in (old.get("source") or ""):
                 old.update(email=row["email"], status="unverified", verified_at="",
