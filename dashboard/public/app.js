@@ -8,7 +8,8 @@ const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catc
 const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "tier", "line_type", "whatsapp", "linkedin"];
 const MAX_PARALLEL = 10;
 const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
-  domains: ["Domains", "The list the harvester works through"], leads: ["Leads", "People and emails found so far"], activity: ["Activity", "What happened and when"] };
+  domains: ["Domains", "The list the harvester works through"], leads: ["Leads", "People and emails found so far"],
+  browser: ["Browser", "The collector Chrome on your PC: sign in to Apollo and ContactOut, watch runs"], activity: ["Activity", "What happened and when"] };
 let S = null, timer = null, leadsFile = "valid.csv", leadsSha = null, domainsLoaded = false, busy = false;
 
 // ------------------------------------------------------------------ icons
@@ -17,7 +18,7 @@ const ICONS = {
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0113 0"/><path d="M16 4.5a3.5 3.5 0 010 7M18 14.5a6 6 0 013.5 5.5"/>',
   pulse: '<path d="M3 12h4l3-8 4 16 3-8h4"/>', refresh: '<path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/>',
-  logout: '<path d="M15 4h4v16h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/>', play: '<path d="M7 4l13 8-13 8z"/>',
+  logout: '<path d="M15 4h4v16h-4"/><path d="M10 8l-4 4 4 4M6 12h10"/>', monitor: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', play: '<path d="M7 4l13 8-13 8z"/>',
   cloud: '<path d="M7 18a5 5 0 01-.6-10A6 6 0 0118 9.5 4.3 4.3 0 0117.5 18z"/>', mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>',
   sliders: '<path d="M4 6h10M18 6h2M4 18h4M12 18h8M4 12h2M10 12h10"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="18" r="2"/><circle cx="8" cy="12" r="2"/>',
   target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
@@ -98,6 +99,7 @@ function setView() {
   if (name === "find") loadFinder();
   if (name === "domains") loadDomains();
   if (name === "leads") loadLeads(true);
+  if (name === "browser") bStart(); else bStop();
 }
 window.addEventListener("hashchange", setView);
 
@@ -179,6 +181,136 @@ async function loadDomains(force = false) {
   } catch (e) { toast(e.message, true); }
 }
 
+// ------------------------------------------------------------------ live browser (collector Chrome on the PC)
+const B = { on: false, timer: null, at: 0, seenAt: 0, meta: {}, url: null, q: [], sending: false, text: "", textT: null, wheel: 0, wheelXY: null, wheelT: null };
+const B_KEYS = { Enter: 1, Backspace: 1, Tab: 1, Escape: 1, Delete: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, Home: 1, End: 1, PageUp: 1, PageDown: 1 };
+function bOverlay(msg, showBtn) {
+  $("#bMsg").textContent = msg;
+  $("#bOpen").classList.toggle("hidden", !showBtn);
+  $("#bOverlay").classList.toggle("hidden", !msg);
+}
+async function bStart() {
+  if (B.on) return;
+  B.on = true; B.seenAt = Date.now();
+  bOverlay("Starting the browser on your PC. The PC agent checks in every 10 seconds, so this can take up to about 20 seconds…", false);
+  try {
+    const r = await call("/api/browser/open", { method: "POST" });
+    if (!r.agent_online) bOverlay("The PC agent is offline, so the browser cannot open. Start the agent on your PC (start-agent.cmd), then press Open browser.", true);
+  } catch (e) { bOverlay(e.message, true); }
+  bPoll();
+}
+function bStop() {
+  if (!B.on) return;
+  B.on = false; clearTimeout(B.timer);
+  call("/api/browser/close", { method: "POST" }).catch(() => {});
+}
+async function bPoll() {
+  clearTimeout(B.timer);
+  if (!B.on) return;
+  try {
+    const r = await fetch(`/api/browser/frame?after=${B.at}`, { credentials: "same-origin", headers: { "x-lf": "1" } });
+    if (r.status === 401) { showLogin(); return; }
+    const at = Number(r.headers.get("x-at")) || 0, srvNow = Number(r.headers.get("x-now")) || 0;
+    const fresh = at > 0 && srvNow - at < 20;
+    let meta = {};
+    try { meta = JSON.parse(decodeURIComponent(r.headers.get("x-meta") || "%7B%7D")); } catch { meta = {}; }
+    if (at > B.at) { B.at = at; B.meta = meta; if (fresh) bRenderMeta(); }
+    if (r.status === 200 && fresh) {
+      const blob = await r.blob();
+      const img = $("#bImg"), old = B.url;
+      B.url = URL.createObjectURL(blob);
+      img.src = B.url;
+      if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
+    }
+    if (fresh && B.meta.error) bOverlay(B.meta.error, true);
+    else if (fresh) bOverlay("", false);
+    else if (Date.now() - B.seenAt > 35000)
+      bOverlay("Still waiting for the PC. Check that the PC agent is running (start-agent.cmd), then press Open browser.", true);
+  } catch { /* network blip: try again */ }
+  if (!document.hidden) B.timer = setTimeout(bPoll, 700);     // hidden tab: stop, so the PC stops sending after 45 s
+}
+function bRenderMeta() {
+  const m = B.meta, tabs = m.tabs || [];
+  $("#bState").textContent = m.note ? m.note : tabs.length ? `Live · ${tabs.length} tab${tabs.length > 1 ? "s" : ""}` : "";
+  fill($("#bTabs"), ...tabs.map((t, i) => {
+    let host = ""; try { host = new URL(t.url).hostname; } catch { host = t.url; }
+    const b = el("button", { class: "btab" + (t.active ? " on" : ""), title: t.url, type: "button" }, el("span", { text: t.title || host || "New tab" }));
+    if (tabs.length > 1) {
+      const x = el("b", { text: "×", title: "Close tab" });
+      x.addEventListener("click", (e) => { e.stopPropagation(); bSend({ t: "close", i }); });
+      b.append(x);
+    }
+    b.addEventListener("click", () => bSend({ t: "tab", i }));
+    return b;
+  }));
+  const active = tabs.find((t) => t.active);
+  if (active && document.activeElement !== $("#bUrl")) $("#bUrl").value = active.url;
+}
+function bSend(ev) {
+  if (ev.t !== "text") bFlushText();
+  B.q.push(ev);
+  bDrain();
+}
+async function bDrain() {
+  if (B.sending || !B.q.length) return;
+  B.sending = true;
+  const events = B.q.splice(0, 20);
+  try { await call("/api/browser/input", { method: "POST", body: { events } }); }
+  catch (e) { toast(e.message, true); }
+  B.sending = false;
+  if (B.q.length) bDrain();
+  B.at = Math.max(0, B.at - 1);             // fetch the next picture even if the second has not changed
+}
+function bFlushText() {
+  clearTimeout(B.textT);
+  if (B.text) { B.q.push({ t: "text", s: B.text }); B.text = ""; bDrain(); }
+}
+function bPoint(e) {
+  const img = $("#bImg"), r = img.getBoundingClientRect();
+  const w = B.meta.w || img.naturalWidth, h = B.meta.h || img.naturalHeight;
+  return { x: Math.round((e.clientX - r.left) * w / r.width), y: Math.round((e.clientY - r.top) * h / r.height) };
+}
+$("#bImg").addEventListener("click", (e) => { $("#bScreen").focus(); bSend({ t: "click", ...bPoint(e) }); });
+$("#bScreen").addEventListener("wheel", (e) => {
+  if (!$("#bImg").src) return;
+  e.preventDefault();
+  B.wheel += e.deltaY; B.wheelXY = bPoint(e);
+  clearTimeout(B.wheelT);
+  B.wheelT = setTimeout(() => { bSend({ t: "wheel", ...B.wheelXY, dy: Math.round(B.wheel) }); B.wheel = 0; }, 150);
+}, { passive: false });
+$("#bScreen").addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;          // handled by the paste event
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); bSend({ t: "key", k: "Control+a" }); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key.length === 1) {
+    e.preventDefault();
+    B.text += e.key; clearTimeout(B.textT); B.textT = setTimeout(bFlushText, 250);
+  } else if (B_KEYS[e.key]) {
+    e.preventDefault();
+    bSend({ t: "key", k: e.shiftKey && e.key === "Tab" ? "Shift+Tab" : e.key });
+  }
+});
+$("#bScreen").addEventListener("paste", (e) => {
+  const s = (e.clipboardData || window.clipboardData).getData("text");
+  if (s) { e.preventDefault(); bFlushText(); bSend({ t: "text", s }); }
+});
+$("#bBar").addEventListener("submit", (e) => {
+  e.preventDefault();
+  let u = $("#bUrl").value.trim();
+  if (!u) return;
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  bSend({ t: "nav", url: u });
+  $("#bScreen").focus();
+});
+$("#bBack").addEventListener("click", () => bSend({ t: "back" }));
+$("#bFwd").addEventListener("click", () => bSend({ t: "forward" }));
+$("#bReload").addEventListener("click", () => bSend({ t: "reload" }));
+$("#bNewTab").addEventListener("click", () => bSend({ t: "newtab", url: "" }));
+$("#bApollo").addEventListener("click", () => bSend({ t: "newtab", url: "https://app.apollo.io/" }));
+$("#bContactOut").addEventListener("click", () => bSend({ t: "newtab", url: "https://contactout.com/login" }));
+$("#bOpen").addEventListener("click", () => { B.on = false; bStart(); });
+document.addEventListener("visibilitychange", () => { if (B.on && !document.hidden) { B.on = false; bStart(); } });
+
 // ------------------------------------------------------------------ render: overview
 function render() {
   renderBanner();
@@ -226,7 +358,7 @@ function renderQuota() {
     const back = t.status === "paused" ? " Back tomorrow." : t.status === "exhausted" && t.resets ? ` Back on ${t.resets}.` : "";
     rows.push(el("tr", {}, el("td", { text: t.label || t.name }), el("td", {}, el("span", { class: "chip " + cls, text: label })),
       el("td", { text: used }), el("td", { text: t.left != null ? num(t.left) : "—" }), ...leadCells(t.name),
-      el("td", { class: "muted small", text: (t.note || "") + back })));
+      el("td", { class: "muted small", text: (t.note || "") + back + (t.status === "chrome_closed" ? " Open it on the Browser page." : "") })));
   }
   fill($("#quotaTable"), el("thead", {}, head), el("tbody", {}, ...rows));
 }

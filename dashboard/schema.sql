@@ -56,3 +56,7 @@ CREATE TABLE IF NOT EXISTS prospects (
   domain TEXT PRIMARY KEY, search_id INTEGER, name TEXT, industry TEXT, region TEXT, added INTEGER, size TEXT
 );
 CREATE INDEX IF NOT EXISTS prospects_search ON prospects (search_id);
+
+-- live browser (collector Chrome on the PC): latest picture, and clicks/keys waiting for the PC
+CREATE TABLE IF NOT EXISTS bframe (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, meta TEXT, img BLOB);
+CREATE TABLE IF NOT EXISTS binput (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, data TEXT NOT NULL);

@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   1. git pull the data repo
-  2. free API enrichment (Hunter / GetProspect / Lusha / Apollo) when keys are configured; skipped with -NoEnrich
+  2. free API enrichment (Hunter / GetProspect / Lusha) when keys are configured; skipped with -NoEnrich
   2b. with -Collect: browser collectors (your own signed-in Apollo / ContactOut in the Chrome
      started by start-collector-chrome.cmd); skipped with a note when that Chrome is not running
   3. self-test: is port 25 reachable from here? If not, the email check is skipped
@@ -14,8 +14,8 @@
   5. leadforge.py --verify-pending --force-smtp
   6. commit + push (skipped with -NoPush)
 
-  API keys: APOLLO_ / HUNTER_ / GETPROSPECT_ / LUSHA_API_KEY_FILE from the environment, else the
-  "key_files" entry of agent.config.json ({"APOLLO_API_KEY": "C:/path/to/file", ...}).
+  API keys: HUNTER_ / GETPROSPECT_ / LUSHA_API_KEY_FILE from the environment, else the
+  "key_files" entry of agent.config.json ({"HUNTER_API_KEY": "C:/path/to/file", ...}).
   Only file paths are configured; the keys themselves are never printed.
 
   Do not run this while a GitHub run of the workflow is in progress: both write the same files.
@@ -69,7 +69,7 @@ if (-not $NoEnrich) {
   $cfgPath = Join-Path $PSScriptRoot 'agent.config.json'
   $keyFiles = $null
   if (Test-Path $cfgPath) { try { $keyFiles = (Get-Content $cfgPath -Raw | ConvertFrom-Json).key_files } catch { } }
-  $keyNames = 'APOLLO_API_KEY', 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY'
+  $keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY'
   foreach ($k in $keyNames) {
     $var = "$($k)_FILE"
     if (-not [Environment]::GetEnvironmentVariable($var) -and $keyFiles -and $keyFiles.$k) {
@@ -79,7 +79,7 @@ if (-not $NoEnrich) {
   $anyKey = $false
   foreach ($k in $keyNames) { if ([Environment]::GetEnvironmentVariable($k) -or [Environment]::GetEnvironmentVariable("$($k)_FILE")) { $anyKey = $true } }
   if ($anyKey) {
-    Write-Step 'Finding more people with free API quotas (Hunter / GetProspect / Lusha / Apollo)'
+    Write-Step 'Finding more people with free API quotas (Hunter / GetProspect / Lusha)'
     & $Python $tool --enrich --out $outDir --budget-minutes $EnrichMinutes
     if ($LASTEXITCODE -ne 0) { Write-Host 'Note: enrichment failed; continuing with the email check.' }
   }

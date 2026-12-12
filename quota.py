@@ -4,8 +4,12 @@ For every lead source it reports whether it can run, what LeadForge used this ca
 (from out/enrich-state.json) and, where the tool offers a free balance call, what the tool
 itself says is left. Balance calls used: Hunter `/account`, GetProspect `/v2/credits`,
 Lusha `/v3/account/usage` (counts as 1 of Lusha's 100 daily requests). Nothing is searched or
-revealed and no credit is spent. The browser collectors only get a local check of whether the
-collector Chrome is open. Keys never appear in the output.
+revealed and no credit is spent. The browser collectors (Apollo and ContactOut) only get a
+local check of whether the collector Chrome is open. Keys never appear in the output.
+
+Apollo's REST API row was removed in 1.5.0 (its free plan refuses people calls); Apollo is
+reported only as the apollo-web browser collector. PAID stays in the status list because the
+dashboard still knows the value.
 """
 
 from __future__ import annotations
@@ -116,13 +120,6 @@ def report(out_dir, keys: dict, cdp_url: str = collect.DEFAULT_CDP, live: bool =
             st = EXHAUSTED
         t.setdefault("status", st)
         tools.append(t)
-
-    # Apollo API: free keys are refused on people calls (checked 2026-12-12)
-    key = keys.get("APOLLO_API_KEY", "")
-    tools.append({"name": "apollo", "label": "Apollo API", "kind": "api", "unit": "credits",
-                  "used": int(usage.get("apollo_credits") or 0), "cap": enrich.APOLLO_FREE_CREDITS, "left": None,
-                  "resets": resets, "status": PAID if key else NO_KEY,
-                  "note": "The free plan's API refuses people calls; works only on a paid plan"})
 
     # Browser collectors (opt-in on the dashboard)
     up = chrome_open(cdp_url) if chrome is None else chrome

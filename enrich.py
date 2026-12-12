@@ -1,22 +1,20 @@
-"""Optional enrichment through free API quotas: Apollo.io and Hunter.io.
+"""Optional enrichment through the free Hunter.io quota, plus the shared enrichment state and merge.
 
 Runs as its own pass over the out/ directory (`leadforge.py --enrich`), after a harvest and
 before the email check, on one machine at a time (the PC agent runs it inside
 verify-local.ps1). It never runs inside the parallel GitHub jobs, so the monthly quotas are
 counted in one place: out/enrich-state.json in the private data repo.
 
-* Apollo People API Search (free, 0 credits): who works at the company in a senior role.
-  It returns the first name, the first and last letters of the last name, the title and
-  whether Apollo has an email. No emails.
-* Apollo bulk_match (1 credit per person found, 0 when nothing is found): the full name,
-  work email and LinkedIn URL of chosen people. Personal emails and phone numbers are
-  never requested (a phone costs 8 credits).
 * Hunter Domain Search (1 credit when it returns something): the company's email format
   ("{first}.{last}") and up to 10 addresses Hunter has seen on the web.
 
-Keys come from APOLLO_API_KEY / HUNTER_API_KEY, or from a file named in APOLLO_API_KEY_FILE /
-HUNTER_API_KEY_FILE. They are never logged. Every call is paced well under the free plan's
-rate limits, and each provider stops for the run on the first sign of a quota or key problem.
+GetProspect and Lusha live in freeapis.py and the browser collectors in collect.py; both reuse
+State, Result and merge() from here. Apollo's REST API was removed in 1.5.0 (its free plan
+refuses people search and email reveal); Apollo is still used through the browser collector.
+
+The key comes from HUNTER_API_KEY, or from a file named in HUNTER_API_KEY_FILE. It is never
+logged. Every call is paced well under the free plan's rate limits, and the provider stops for
+the run on the first sign of a quota or key problem.
 """
 
 from __future__ import annotations
@@ -29,21 +27,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-APOLLO_BASE = "https://api.apollo.io/api/v1"
 HUNTER_BASE = "https://api.hunter.io/v2"
 STATE_FILE = "enrich-state.json"
 
-APOLLO_FREE_CREDITS = 75            # free plan, per month
 HUNTER_FREE_CREDITS = 50            # free plan, per month (the live balance from /account wins)
-APOLLO_SENIORITIES = ("owner", "founder", "c_suite", "partner", "vp", "head", "director")
-APOLLO_PER_PAGE = 25
-APOLLO_GAP_S = 1.5                  # free search limit 50/min; this stays at 40/min
-APOLLO_BULK_GAP_S = 3.5             # free bulk limit 20/min; this stays at about 17/min
 HUNTER_GAP_S = 1.0                  # free limit 15/s; one a second is plenty
-RETRY_AFTER_MAX_S = 90              # a 429 that asks for a longer wait ends the provider's run
 TIMEOUT = (5, 30)
-REVEAL_BATCH = 10                   # bulk_match maximum
-MAX_SEARCH_ROWS_PER_DOMAIN = 10     # hidden-surname rows written to review.csv per company
 
 
 def load_key(name: str) -> str:
@@ -69,7 +58,7 @@ def today() -> str:
 
 
 # --------------------------------------------------------------------------
-# State: monthly usage, what was searched, who was revealed, learned patterns
+# State: monthly usage, what was searched, learned patterns, collector state
 # --------------------------------------------------------------------------
 class State:
     def __init__(self, path: str | Path) -> None:
@@ -85,20 +74,21 @@ class State:
         self.data = {
             "version": 1,
             "usage": data.get("usage") if isinstance(data.get("usage"), dict) else {},
-            "apollo": {"searched": {}, "revealed": {}},
             "hunter": {"searched": {}},
             "patterns": data.get("patterns") if isinstance(data.get("patterns"), dict) else {},
             "collect": data.get("collect") if isinstance(data.get("collect"), dict) else {},  # collect.py
         }
-        for prov, keys in (("apollo", ("searched", "revealed")), ("hunter", ("searched",))):
-            src = data.get(prov) if isinstance(data.get(prov), dict) else {}
-            for k in keys:
-                if isinstance(src.get(k), dict):
-                    self.data[prov][k] = src[k]
+        src = data.get("hunter") if isinstance(data.get("hunter"), dict) else {}
+        if isinstance(src.get("searched"), dict):
+            self.data["hunter"]["searched"] = src["searched"]
+        # Files written before 1.5.0 can hold an "apollo" section (the removed Apollo API) and
+        # apollo_credits / apollo_searches usage. They are kept as they are and never added to.
+        if isinstance(data.get("apollo"), dict):
+            self.data["apollo"] = data["apollo"]
 
     def usage(self, month: str | None = None) -> dict:
         u = self.data["usage"].setdefault(month or month_key(), {})
-        for k in ("apollo_credits", "apollo_searches", "hunter_credits", "hunter_searches"):
+        for k in ("hunter_credits", "hunter_searches"):
             u.setdefault(k, 0)
         return u
 
@@ -114,12 +104,6 @@ class State:
 
     def mark_searched(self, provider: str, domain: str) -> None:
         self.data[provider]["searched"][domain] = today()
-
-    def revealed(self, person_id: str) -> bool:
-        return person_id in self.data["apollo"]["revealed"]
-
-    def mark_revealed(self, person_id: str) -> None:
-        self.data["apollo"]["revealed"][person_id] = today()
 
     def pattern(self, domain: str) -> str | None:
         p = self.data["patterns"].get(domain)
@@ -169,78 +153,6 @@ class _Client:
         except Exception:
             return {}
         return data if isinstance(data, dict) else {}
-
-
-class Apollo(_Client):
-    def __init__(self, key: str, session=None, sleep=time.sleep, clock=time.monotonic) -> None:
-        super().__init__(key, session, sleep, clock)
-        self.low_quota = False          # set when the hourly or daily window is almost used up
-
-    def _call(self, path: str, params=None, body=None, gap: float = APOLLO_GAP_S) -> dict:
-        for attempt in (1, 2):
-            self._pace(gap)
-            self.calls += 1
-            try:
-                r = self.session.request(
-                    "POST", APOLLO_BASE + path, params=params, json=body if body is not None else {},
-                    headers={"x-api-key": self.key, "Content-Type": "application/json",
-                             "Accept": "application/json", "Cache-Control": "no-cache"},
-                    timeout=TIMEOUT)
-            except Exception as e:                      # never log the message: it can hold the URL
-                raise ProviderStop(f"network error ({type(e).__name__})") from None
-            for h in ("x-hourly-requests-left", "x-24-hour-requests-left"):
-                v = (r.headers.get(h) or "").strip()
-                if v.isdigit() and int(v) <= 2:
-                    self.low_quota = True
-            if r.status_code == 429:
-                wait = (r.headers.get("retry-after") or "").strip()
-                wait_s = int(wait) if wait.isdigit() else 60
-                if attempt == 1 and wait_s <= RETRY_AFTER_MAX_S:
-                    self.sleep(wait_s + 1)
-                    continue
-                raise ProviderStop("rate limit reached (HTTP 429); the rest waits for the next run")
-            if r.status_code in (401, 403):
-                msg = str(self._json(r).get("error") or "")[:120]
-                if "free plan" in msg.lower():
-                    raise ProviderStop("this key is on Apollo's free plan, whose API has no people "
-                                       "search or email reveal (paid plans only); Apollo skipped")
-                raise ProviderStop(f"key refused or endpoint not on this plan (HTTP {r.status_code})"
-                                   + (f": {msg}" if msg else ""))
-            if r.status_code == 422 or r.status_code == 400:
-                msg = str(self._json(r).get("error") or "")[:120]
-                if "credit" in msg.lower():
-                    raise ProviderStop("out of credits")
-                raise ProviderStop(f"request rejected (HTTP {r.status_code})" + (f": {msg}" if msg else ""))
-            if r.status_code >= 400:
-                raise ProviderStop(f"server error (HTTP {r.status_code})")
-            return self._json(r)
-        raise ProviderStop("rate limit reached")    # pragma: no cover
-
-    def search(self, domain: str, titles: list[str] | None = None) -> list[dict]:
-        """People at the company in senior roles. Free: no credits."""
-        params = [("q_organization_domains_list[]", domain), ("page", 1), ("per_page", APOLLO_PER_PAGE)]
-        if titles:
-            params += [("person_titles[]", t) for t in titles] + [("include_similar_titles", "true")]
-        else:
-            params += [("person_seniorities[]", s) for s in APOLLO_SENIORITIES]
-        data = self._call("/mixed_people/api_search", params=params)
-        return [p for p in (data.get("people") or []) if isinstance(p, dict)]
-
-    def reveal(self, ids: list[str]) -> tuple[list[dict], int]:
-        """Work email and full name for up to 10 Apollo person ids. Costs credits."""
-        params = {"reveal_personal_emails": "false", "reveal_phone_number": "false"}
-        data = self._call("/people/bulk_match", params=params,
-                          body={"details": [{"id": i} for i in ids[:REVEAL_BATCH]]}, gap=APOLLO_BULK_GAP_S)
-        if str(data.get("status") or "success").lower() not in ("success", ""):
-            msg = str(data.get("error_message") or data.get("error_code") or "")[:120]
-            if "credit" in msg.lower():
-                raise ProviderStop("out of credits")
-            raise ProviderStop("bulk match failed" + (f": {msg}" if msg else ""))
-        matches = [m for m in (data.get("matches") or []) if isinstance(m, dict)]
-        credits = data.get("credits_consumed")
-        if not isinstance(credits, int):
-            credits = sum(1 for m in matches if m.get("email") or m.get("last_name"))
-        return matches, credits
 
 
 class Hunter(_Client):
@@ -312,7 +224,7 @@ def hunter_pattern_key(pattern: str | None, patterns: dict) -> str | None:
 
 
 def obfuscated_matches(obf: str, last: str, fold) -> bool:
-    """Apollo hides surnames as "Do***e". Does a known surname fit that mask?"""
+    """Apollo (and the collectors) hide surnames as "Do***e". Does a known surname fit that mask?"""
     o, l = fold(obf or "").strip(), fold(last or "").strip()
     if not o or not l:
         return False
@@ -322,18 +234,8 @@ def obfuscated_matches(obf: str, last: str, fold) -> bool:
     return len(l) >= len(pre) + len(suf) and l.startswith(pre) and l.endswith(suf)
 
 
-def person_rank(p: dict, senior_re, title_re) -> tuple:
-    title = p.get("title") or ""
-    return (0 if p.get("has_email") else 1, 0 if senior_re.search(title) else 1,
-            0 if title_re.search(title) else 1, (p.get("first_name") or "").lower())
-
-
 @dataclass
 class Options:
-    apollo_credits: int = APOLLO_FREE_CREDITS
-    apollo_reveals_per_domain: int = 2
-    apollo_max_searches: int = 150
-    apollo_titles: list = field(default_factory=list)
     hunter_credits: int = HUNTER_FREE_CREDITS
     hunter_max_searches: int = 50
     refresh_days: int = 90
@@ -387,9 +289,9 @@ def hunter_rows(lf, domain: str, body: dict, company: str) -> list[tuple[str, di
     return out
 
 
-def run(lf, out_dir: str | Path, domains: list[str], opts: Options, apollo: Apollo | None,
-        hunter: Hunter | None, state: State, log=print, clock=time.monotonic) -> Result:
-    """Search, reveal and learn patterns; returns the rows to merge. Saves state as it goes."""
+def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunter | None,
+        state: State, log=print, clock=time.monotonic) -> Result:
+    """Search Hunter and learn email formats; returns the rows to merge. Saves state as it goes."""
     out = Path(out_dir)
     res = Result()
     start = clock()
@@ -458,120 +360,8 @@ def run(lf, out_dir: str | Path, domains: list[str], opts: Options, apollo: Apol
             log(f"[{lf.dlabel(d)}] hunter: {len(rows)} address(es)" + (", email format found" if key else ""))
             log(f"PROGRESS {searches}/{min(len(todo), opts.hunter_max_searches)}")
 
-    # ---- Apollo: free people search, then reveal a few per company with free credits
-    if apollo is not None:
-        credits_left = opts.apollo_credits - usage["apollo_credits"] if opts.spend_credits else 0
-        todo = [d for d in order if not state.searched_recently("apollo", d, opts.refresh_days)]
-        total = min(len(todo), opts.apollo_max_searches)
-        log(f"Apollo: {max(0, credits_left)} credit(s) usable this month, {len(todo)} compan(ies) not searched yet.")
-        for i, d in enumerate(todo[:opts.apollo_max_searches], 1):
-            if out_of_time() or apollo.low_quota:
-                if apollo.low_quota:
-                    res.stops.append("Apollo: hourly or daily request limit almost used; the rest waits for the next run")
-                break
-            try:
-                found = apollo.search(d, opts.apollo_titles)
-            except ProviderStop as e:
-                res.stops.append(f"Apollo: {e}")
-                break
-            usage["apollo_searches"] += 1
-            res.bump("apollo_searches")
-            state.mark_searched("apollo", d)
-            known = named(d)
-            fresh = []
-            for p in found:
-                if not p.get("id") or not (p.get("first_name") or "").strip():
-                    continue
-                f = lf.name_key(p["first_name"])
-                if any(lf.name_key(r["first"]) == f and obfuscated_matches(
-                        p.get("last_name_obfuscated") or "", r["last"], lf.ascii_fold) for r in known):
-                    res.bump("apollo_already_known")
-                    continue
-                fresh.append(p)
-            fresh.sort(key=lambda p: person_rank(p, lf.SENIOR_RE, lf.TITLE_RE))
-            company = company_of(d, ((found[0].get("organization") or {}).get("name") if found else "") or "")
-            pattern = state.pattern(d) or res.patterns.get(d)
-
-            picks = []
-            if credits_left > 0:
-                picks = [p for p in fresh if p.get("has_email") and not state.revealed(p["id"])]
-                picks = picks[:max(0, min(opts.apollo_reveals_per_domain, credits_left, REVEAL_BATCH))]
-            revealed_ids = set()
-            if picks:
-                try:
-                    matches, credits = apollo.reveal([p["id"] for p in picks])
-                except ProviderStop as e:
-                    res.stops.append(f"Apollo: {e}")
-                    credits_left = 0
-                    matches, credits = [], 0
-                for p in picks if matches or credits else []:
-                    state.mark_revealed(p["id"])
-                    revealed_ids.add(p["id"])
-                credits_left -= credits
-                usage["apollo_credits"] += credits
-                res.bump("apollo_credits", credits)
-                for m in matches:
-                    row = apollo_row(lf, d, m, company, pattern)
-                    if row:
-                        res.new.append(row)
-                        res.bump("apollo_revealed")
-            # Everyone not revealed: a name to look at, and a guess when the format needs no surname.
-            written = 0
-            for p in fresh:
-                if p["id"] in revealed_ids or written >= MAX_SEARCH_ROWS_PER_DOMAIN:
-                    continue
-                res.new.append(search_row(lf, d, p, company, pattern))
-                res.bump("apollo_names")
-                written += 1
-            state.save()
-            log(f"[{lf.dlabel(d)}] apollo: {len(found)} senior people, {len(fresh)} new, "
-                f"{len(revealed_ids)} revealed")
-            log(f"PROGRESS {i}/{total}")
     state.save()
     return res
-
-
-def apollo_row(lf, domain: str, m: dict, company: str, pattern: str | None) -> tuple[str, dict] | None:
-    first, last = (m.get("first_name") or "").strip(), (m.get("last_name") or "").strip()
-    email = (m.get("email") or "").strip().lower()
-    org = m.get("organization") or {}
-    company = org.get("name") or company
-    title = (m.get("title") or "").strip()
-    linkedin = lf.normalize_linkedin(m.get("linkedin_url") or "")
-    status = (m.get("email_status") or "").strip().lower() or "unknown"
-    if email and not lf.email_in_domain(email, domain):
-        email = ""                       # a different company's address: do not attach it here
-    if email:
-        conf = 0.9 if status == "verified" else 0.75
-        return ("people", lf.make_row(email=email, first=first, last=last, title=title, company=company,
-                                      domain=domain, linkedin=linkedin, status="unverified", confidence=conf,
-                                      source=f"apollo:bulk_match; email=apollo:{status}"))
-    if first and last:                   # full name but no email: guess it like a website name
-        cands = lf.permutations(first, last, domain, pattern)
-        how = f"guessed:{pattern or lf.pattern_order(domain)[0]}"
-        return ("people", lf.make_row(email=cands[0] if cands else "", first=first, last=last, title=title,
-                                      company=company, domain=domain, linkedin=linkedin,
-                                      status="unverified" if cands else "name_only", confidence=0.7,
-                                      source=f"apollo:bulk_match; email={how}"))
-    return None
-
-
-def search_row(lf, domain: str, p: dict, company: str, pattern: str | None) -> tuple[str, dict]:
-    first = (p.get("first_name") or "").strip()
-    masked = (p.get("last_name_obfuscated") or "").strip()
-    title = (p.get("title") or "").strip()
-    f = lf.name_key(first)
-    initial = lf.name_key(masked[:1]) if masked else ""
-    local = f if pattern == "first" else (f + initial if pattern == "firstl" and initial else "")
-    if local and not lf.is_role(local):
-        # The format needs only the first name (and initial), so no credit is needed.
-        return ("people", lf.make_row(email=f"{local}@{domain}", first=first, last=masked, title=title,
-                                      company=company, domain=domain, status="unverified", confidence=0.6,
-                                      source=f"apollo:search; email=pattern:{pattern} (surname hidden)"))
-    return ("review", lf.make_row(first=first, last=masked, title=title, company=company, domain=domain,
-                                  status="name_only", confidence=0.5,
-                                  source="apollo:search; surname hidden, revealing costs 1 Apollo credit"
-                                         + ("" if p.get("has_email") else "; Apollo has no email")))
 
 
 # --------------------------------------------------------------------------

@@ -10,7 +10,7 @@ Both services include API access in their free plans (checked 2026-12-12 with fr
 
 The clients look like the browser collectors in collect.py (check / search / reveal / credits)
 so collect.run drives them with the same caps, dedupe, pattern learning and state. They are
-called from `leadforge.py --enrich`, next to Hunter and Apollo. Keys come from
+called from `leadforge.py --enrich`, next to Hunter. Keys come from
 GETPROSPECT_API_KEY / LUSHA_API_KEY or the *_FILE variants, are sent only in a header and
 are never logged. Only work emails on the company's domain are kept; phone numbers and
 personal emails in an answer are dropped.

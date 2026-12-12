@@ -50,7 +50,7 @@ from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -1974,37 +1974,32 @@ def cmd_enrich(args) -> int:
         return 0
     Outputs(out).ensure()
     keys = {}
-    for name, on in (("APOLLO_API_KEY", not args.no_apollo), ("HUNTER_API_KEY", not args.no_hunter),
+    for name, on in (("HUNTER_API_KEY", not args.no_hunter),
                      ("GETPROSPECT_API_KEY", not args.no_getprospect), ("LUSHA_API_KEY", not args.no_lusha)):
         k = enrich.load_key(name) if on else ""
         if k:
             _add_redaction(k)
             keys[name] = k
     if not keys:
-        log("Enrich skipped: no APOLLO_API_KEY, HUNTER_API_KEY, GETPROSPECT_API_KEY or LUSHA_API_KEY is set "
+        log("Enrich skipped: no HUNTER_API_KEY, GETPROSPECT_API_KEY or LUSHA_API_KEY is set "
             "(see README > Free API enrichment).")
         return 0
     started = time.monotonic()
     state = enrich.State(out / enrich.STATE_FILE)
     opts = enrich.Options(
-        apollo_credits=args.apollo_credits, apollo_reveals_per_domain=args.apollo_reveals_per_domain,
-        apollo_max_searches=args.apollo_max_searches,
-        apollo_titles=[t.strip() for t in (args.apollo_titles or "").split(",") if t.strip()],
         hunter_credits=args.hunter_credits, hunter_max_searches=args.hunter_max_searches,
         refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
         budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
-    apollo = enrich.Apollo(keys["APOLLO_API_KEY"]) if "APOLLO_API_KEY" in keys else None
     hunter = enrich.Hunter(keys["HUNTER_API_KEY"]) if "HUNTER_API_KEY" in keys else None
     domains = enrich_domains(args, out)
     api_names = [n for n in freeapis.CLIENTS if freeapis.KEYS[n] in keys]
     log(f"LeadForge {VERSION}: enrich {len(domains)} compan(ies) with "
-        + ", ".join([n for n, c in (("Apollo", apollo), ("Hunter", hunter)) if c]
-                    + [collect.LABEL.get(n, n) for n in api_names])
+        + ", ".join((["Hunter"] if hunter else []) + [collect.LABEL.get(n, n) for n in api_names])
         + ("; free calls only (--no-credits)" if args.no_credits else ""))
     counts = {"added": 0, "updated": 0, "reguessed": 0}
     stops = []
-    if apollo or hunter:
-        res = enrich.run(sys.modules[__name__], out, domains, opts, apollo, hunter, state, log=log)
+    if hunter:
+        res = enrich.run(sys.modules[__name__], out, domains, opts, hunter, state, log=log)
         for k, v in enrich.merge(sys.modules[__name__], out, res, res.patterns).items():
             counts[k] += v
         stops += res.stops
@@ -2031,8 +2026,6 @@ def cmd_enrich(args) -> int:
         log(s)
     u = state.usage()
     parts = []
-    if apollo:
-        parts.append(f"Apollo {u['apollo_credits']}/{opts.apollo_credits} credits and {u['apollo_searches']} searches")
     if hunter:
         parts.append(f"Hunter {u['hunter_credits']:g}/{opts.hunter_credits} credits")
     for n in api_names:
@@ -2047,7 +2040,7 @@ def cmd_quota(args) -> int:
     """One QUOTA_JSON line for the PC agent / dashboard. Keys are read like --enrich and never printed."""
     import quota
     keys = {}
-    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY"):
+    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY"):
         k = enrich.load_key(name)
         if k:
             _add_redaction(k)
@@ -2233,15 +2226,13 @@ def build_parser() -> argparse.ArgumentParser:
     en = p.add_argument_group("free API enrichment (--enrich)")
     en.add_argument("--enrich", action="store_true",
                     help="enrich-only: add people from the free Hunter, GetProspect and Lusha quotas "
-                         "(and Apollo on a paid plan) to --out (keys: HUNTER_API_KEY, GETPROSPECT_API_KEY, "
-                         "LUSHA_API_KEY, APOLLO_API_KEY or *_FILE)")
+                         "to --out (keys: HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY or *_FILE)")
     en.add_argument("--quota", action="store_true",
                     help="print each lead source's free limits and this month's use as one QUOTA_JSON line "
                          "(free balance calls only; no credits spent)")
     en.add_argument("--no-credits", action="store_true",
-                    help="--enrich: free calls only (Apollo / GetProspect people search); no reveals, "
+                    help="--enrich: free calls only (GetProspect people search); no reveals, "
                          "no Hunter searches, no Lusha calls")
-    en.add_argument("--no-apollo", action="store_true", help="--enrich: skip Apollo")
     en.add_argument("--no-hunter", action="store_true", help="--enrich: skip Hunter")
     en.add_argument("--no-getprospect", action="store_true", help="--enrich: skip GetProspect")
     en.add_argument("--no-lusha", action="store_true", help="--enrich: skip Lusha")
@@ -2253,14 +2244,6 @@ def build_parser() -> argparse.ArgumentParser:
     en.add_argument("--lusha-reveals-per-month", type=int, default=None,
                     help=f"Lusha emails revealed per calendar month (default {freeapis.REVEALS_PER_MONTH['lusha']}; "
                          "its 40 free credits also pay for searches); never above its live balance")
-    en.add_argument("--apollo-credits", type=int, default=enrich.APOLLO_FREE_CREDITS,
-                    help=f"Apollo credits to use per calendar month (default {enrich.APOLLO_FREE_CREDITS}, the free plan)")
-    en.add_argument("--apollo-reveals-per-domain", type=int, default=2,
-                    help="Apollo emails revealed per company (default 2)")
-    en.add_argument("--apollo-max-searches", type=int, default=150,
-                    help="Apollo people searches per run (default 150; free limit 200 an hour)")
-    en.add_argument("--apollo-titles", metavar="A,B",
-                    help="Apollo: search these job titles instead of senior roles")
     en.add_argument("--hunter-credits", type=int, default=enrich.HUNTER_FREE_CREDITS,
                     help=f"Hunter credits to use per calendar month (default {enrich.HUNTER_FREE_CREDITS})")
     en.add_argument("--hunter-max-searches", type=int, default=50, help="Hunter searches per run (default 50)")
@@ -2296,15 +2279,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.quota:
         return cmd_quota(args)
     if args.enrich:
-        for n in ("apollo_credits", "apollo_reveals_per_domain", "apollo_max_searches",
-                  "hunter_credits", "hunter_max_searches", "api_reveals_per_domain",
+        for n in ("hunter_credits", "hunter_max_searches", "api_reveals_per_domain",
                   "getprospect_reveals_per_month", "lusha_reveals_per_month"):
             if (getattr(args, n) or 0) < 0:
                 parser.error(f"--{n.replace('_', '-')} cannot be negative")
         if args.api_reveals_per_domain > 10:
             parser.error("--api-reveals-per-domain is at most 10")
-        if args.apollo_reveals_per_domain > enrich.REVEAL_BATCH:
-            parser.error(f"--apollo-reveals-per-domain is at most {enrich.REVEAL_BATCH}")
         if args.enrich_refresh_days < 1:
             parser.error("--enrich-refresh-days must be at least 1")
         return cmd_enrich(args)

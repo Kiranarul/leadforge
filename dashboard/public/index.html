@@ -30,6 +30,7 @@
       <a href="#find" data-view="find"><i data-icon="search"></i>Find companies</a>
       <a href="#domains" data-view="domains"><i data-icon="globe"></i>Domains <em id="navDomains"></em></a>
       <a href="#leads" data-view="leads"><i data-icon="users"></i>Leads <em id="navLeads"></em></a>
+      <a href="#browser" data-view="browser"><i data-icon="monitor"></i>Browser</a>
       <a href="#activity" data-view="activity"><i data-icon="pulse"></i>Activity</a>
     </nav>
     <div class="side-foot">
@@ -81,7 +82,7 @@
             <label>Batch size <input id="batchSize" type="number" min="5" max="200" value="30"></label>
             <label>Email check time limit (min) <input id="budget" type="number" min="5" max="600" value="60"></label>
             <label class="chk"><input id="retry" type="checkbox"> Re-try inconclusive emails</label>
-            <label class="chk" title="Before the email check, the PC uses the free monthly credits of Hunter (50), GetProspect (50 emails) and Lusha (40), plus Apollo on a paid plan, to find more named people. Skipped when no keys are set up."><input id="enrich" type="checkbox" checked> Use free API credits (Hunter, GetProspect, Lusha)</label>
+            <label class="chk" title="Before the email check, the PC uses the free monthly credits of Hunter (50), GetProspect (50 emails) and Lusha (40) to find more named people. Skipped when no keys are set up."><input id="enrich" type="checkbox" checked> Use free API credits (Hunter, GetProspect, Lusha)</label>
             <label class="chk" title="Before the email check, the PC searches your own signed-in Apollo and ContactOut accounts in the collector Chrome (start-collector-chrome.cmd), at a slow human pace and within their free credits. Off by default: automated use can break those sites' terms and get the account blocked."><input id="collect" type="checkbox"> Use my signed-in Apollo / ContactOut (browser)</label>
           </div>
         </details>
@@ -220,6 +221,39 @@
         </div>
         <div class="table-wrap"><table id="leadsTable"></table></div>
         <p id="leadsMeta" class="muted small"></p>
+      </div>
+    </section>
+
+    <!-- ============================== BROWSER -->
+    <section id="view-browser" class="view hidden">
+      <div class="card">
+        <div class="card-h wrap">
+          <div id="bTabs" class="btabs"></div>
+          <div class="row gap">
+            <span id="bState" class="muted small"></span>
+            <button id="bNewTab" class="btn ghost sm" title="New tab">+ Tab</button>
+          </div>
+        </div>
+        <form id="bBar" class="bbar">
+          <button type="button" id="bBack" class="btn ghost sm" title="Back">&larr;</button>
+          <button type="button" id="bFwd" class="btn ghost sm" title="Forward">&rarr;</button>
+          <button type="button" id="bReload" class="btn ghost sm" title="Reload">&#x21bb;</button>
+          <input id="bUrl" type="text" spellcheck="false" autocomplete="off" placeholder="Type an address, e.g. app.apollo.io">
+          <button type="submit" class="btn sm">Go</button>
+          <button type="button" id="bApollo" class="btn ghost sm">Apollo</button>
+          <button type="button" id="bContactOut" class="btn ghost sm">ContactOut</button>
+        </form>
+        <div id="bScreen" class="bscreen" tabindex="0" title="Click to use the page; then type">
+          <img id="bImg" alt="Live picture of the collector Chrome on your PC">
+          <div id="bOverlay" class="boverlay">
+            <p id="bMsg">The collector Chrome runs on your PC. Open it here to sign in to Apollo and ContactOut, or to watch a collection run.</p>
+            <button id="bOpen" class="btn primary">Open browser</button>
+          </div>
+        </div>
+        <p class="muted small">This is the collector Chrome on your PC, shown live (about one picture a second). Click on the picture to click the page, scroll
+          with the mouse wheel, and type once you have clicked it. Paste with Ctrl+V. Sign in once to Apollo and ContactOut here; the sign-ins are kept,
+          and runs with <b>Use my signed-in Apollo / ContactOut (browser)</b> ticked use them. Leaving this page stops the live view after about 45 seconds; Chrome keeps running.
+          Anything you type passes through your dashboard to your PC and is deleted as soon as the PC has used it.</p>
       </div>
     </section>
 

@@ -709,6 +709,10 @@ async function api(req, env, url) {
   if (p === "/api/flow/cancel" && m === "POST") return json(await cancelFlow(env));
   if (p === "/api/leads" && m === "GET") return json(await leads(env, url));
   if (p === "/api/quota/refresh" && m === "POST") return json(await requestQuota(env));
+  if (p === "/api/browser/open" && m === "POST") return json(await browserOpen(env));
+  if (p === "/api/browser/close" && m === "POST") { await kvPut(env, "browser_view", 0); return json({ ok: true }); }
+  if (p === "/api/browser/frame" && m === "GET") return browserFrame(env, url);
+  if (p === "/api/browser/input" && m === "POST") return json(await browserInput(env, body));
   if (p === "/api/download" && m === "GET") return download(env, url);
   throw new HttpError(404, "Not found");
 }
@@ -719,6 +723,7 @@ async function agentApi(req, env, url) {
   if (req.method !== "POST" || !env.AGENT_TOKEN || !auth.startsWith("Bearer ") || !(await safeEqual(auth.slice(7), env.AGENT_TOKEN))) {
     throw new HttpError(401, "Unauthorized");
   }
+  if (url.pathname === "/api/agent/browser") return agentBrowserFrame(req, env);
   const body = await req.json().catch(() => ({}));
   const t = now();
   const prevAgent = (await kvGet(env, "agent")) || {};
@@ -734,10 +739,11 @@ async function agentApi(req, env, url) {
     }
     try { await advanceFlow(env); } catch (e) { console.error("advanceFlow", e.message); }
     const job = await env.DB.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1").first();
+    const browser = await browserWanted(env);
     if (!job) {
       const q = (await kvGet(env, "quota")) || {};
       const req = (await kvGet(env, "quota_req")) || 0;
-      return json(req > (q.at || 0) ? { quota_refresh: true } : {});
+      return json({ ...(req > (q.at || 0) ? { quota_refresh: true } : {}), ...(browser ? { browser: true } : {}) });
     }
     if (job.kind === "verify") {
       try {
@@ -781,7 +787,83 @@ async function agentApi(req, env, url) {
       headMemo = { sha: null, at: 0 };
       try { await advanceFlow(env); } catch (e) { console.error("advanceFlow", e.message); }
     }
-    return json({ cancel: !!job.cancel });
+    return json({ cancel: !!job.cancel, ...((await browserWanted(env)) ? { browser: true } : {}) });
   }
   throw new HttpError(404, "Not found");
+}
+
+// ---------------------------------------------------------------- live browser (collector Chrome on the PC)
+// The PC agent's helper (livebrowser.py) posts a JPEG of the collector Chrome about once a second while
+// someone has the Browser page open, and collects the clicks and keys typed on that page. One D1 row holds
+// the latest picture; typed input is deleted as soon as the PC has picked it up.
+const BROWSER_IDLE_S = 45;           // viewer gone this long -> the PC stops sending pictures
+const B_KEYS = new Set(["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+  "Home", "End", "PageUp", "PageDown", "Control+a", "Shift+Tab"]);
+async function browserWanted(env) {
+  const view = (await kvGet(env, "browser_view")) || 0;
+  if (view < now() - BROWSER_IDLE_S) return false;
+  const f = await env.DB.prepare("SELECT at FROM bframe WHERE id = 1").first();
+  return !f || f.at < now() - 20;     // no helper running (or it stopped)
+}
+async function browserTouch(env) {
+  const view = (await kvGet(env, "browser_view")) || 0;
+  if (view < now() - 10) await kvPut(env, "browser_view", now());
+}
+async function browserOpen(env) {
+  await kvPut(env, "browser_view", now());
+  await env.DB.prepare("DELETE FROM binput").run();
+  const a = (await kvGet(env, "agent")) || {};
+  return { ok: true, agent_online: !!a.last_seen && a.last_seen > now() - 90 };
+}
+async function browserFrame(env, url) {
+  await browserTouch(env);
+  const after = Number(url.searchParams.get("after")) || 0;
+  const f = await env.DB.prepare("SELECT at, meta, img FROM bframe WHERE id = 1").first();
+  const meta = f ? f.meta || "{}" : "{}";
+  const h = { "cache-control": "no-store", "x-at": String(f ? f.at : 0), "x-now": String(now()), "x-meta": encodeURIComponent(meta) };
+  if (!f || !f.img || f.at <= after) return new Response(null, { status: 204, headers: h });
+  return new Response(f.img, { headers: { ...h, "content-type": "image/jpeg" } });
+}
+function cleanBrowserEvent(e) {
+  if (!e || typeof e !== "object") return null;
+  const n = (v, max) => Math.max(0, Math.min(max, Math.round(Number(v) || 0)));
+  switch (e.t) {
+    case "click": return { t: "click", x: n(e.x, 10000), y: n(e.y, 10000) };
+    case "wheel": return { t: "wheel", x: n(e.x, 10000), y: n(e.y, 10000), dy: Math.max(-5000, Math.min(5000, Math.round(Number(e.dy) || 0))) };
+    case "text": return typeof e.s === "string" && e.s ? { t: "text", s: e.s.slice(0, 2000) } : null;
+    case "key": return B_KEYS.has(e.k) ? { t: "key", k: e.k } : null;
+    case "nav": case "newtab": {
+      if (e.t === "newtab" && !e.url) return { t: "newtab", url: "" };
+      try { const u = new URL(String(e.url)); return /^https?:$/.test(u.protocol) ? { t: e.t, url: u.href.slice(0, 2000) } : null; } catch { return null; }
+    }
+    case "tab": case "close": return { t: e.t, i: n(e.i, 50) };
+    case "back": case "forward": case "reload": return { t: e.t };
+    default: return null;
+  }
+}
+async function browserInput(env, body) {
+  await browserTouch(env);
+  const evs = (Array.isArray(body.events) ? body.events : []).slice(0, 20).map(cleanBrowserEvent).filter(Boolean);
+  const pending = await env.DB.prepare("SELECT COUNT(*) AS n FROM binput").first();
+  if ((pending ? pending.n : 0) + evs.length > 100) throw new HttpError(429, "The PC is not picking up input; wait a moment.");
+  const t = now();
+  for (const e of evs) await env.DB.prepare("INSERT INTO binput (at, data) VALUES (?, ?)").bind(t, JSON.stringify(e)).run();
+  return { ok: true, queued: evs.length };
+}
+async function agentBrowserFrame(req, env) {
+  const t = now();
+  let meta = {};
+  try { meta = JSON.parse(decodeURIComponent(req.headers.get("x-meta") || "%7B%7D")); } catch { meta = {}; }
+  const tabs = (Array.isArray(meta.tabs) ? meta.tabs : []).slice(0, 20).map((x) => ({
+    title: String((x && x.title) || "").slice(0, 120), url: String((x && x.url) || "").slice(0, 300), active: !!(x && x.active) }));
+  const clean = JSON.stringify({ tabs, w: Number(meta.w) || 0, h: Number(meta.h) || 0,
+    error: meta.error ? String(meta.error).slice(0, 200) : null, note: meta.note ? String(meta.note).slice(0, 200) : null });
+  const img = req.headers.get("content-type") === "image/jpeg" ? await req.arrayBuffer() : null;
+  if (img && img.byteLength > 1500000) throw new HttpError(413, "Picture too large");
+  await env.DB.prepare("INSERT INTO bframe (id, at, meta, img) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at, meta = excluded.meta, img = COALESCE(excluded.img, bframe.img)")
+    .bind(t, clean, img && img.byteLength ? img : null).run();
+  const rows = (await env.DB.prepare("SELECT id, data FROM binput ORDER BY id LIMIT 50").all()).results;
+  if (rows.length) await env.DB.prepare("DELETE FROM binput WHERE id <= ?").bind(rows[rows.length - 1].id).run();
+  const view = (await kvGet(env, "browser_view")) || 0;
+  return json({ keep: view >= t - BROWSER_IDLE_S, inputs: rows.map((r) => JSON.parse(r.data)) });
 }

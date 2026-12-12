@@ -13,7 +13,7 @@ import leadforge as lf  # noqa: E402
 import quota  # noqa: E402
 
 KEY = "test-key-not-real-456"
-ALL_KEYS = {"HUNTER_API_KEY": KEY, "GETPROSPECT_API_KEY": KEY, "LUSHA_API_KEY": KEY, "APOLLO_API_KEY": KEY}
+ALL_KEYS = {"HUNTER_API_KEY": KEY, "GETPROSPECT_API_KEY": KEY, "LUSHA_API_KEY": KEY}
 
 
 @pytest.fixture(autouse=True)
@@ -69,11 +69,10 @@ def write_state(out, collect=None, usage=None):
 def test_all_sources_listed_in_order(tmp_path):
     rep = quota.report(tmp_path, ALL_KEYS, make=maker(), chrome=False)
     assert [t["name"] for t in rep["tools"]] == [
-        "hunter", "getprospect", "lusha", "apollo", "apollo-web", "contactout-web"]
+        "hunter", "getprospect", "lusha", "apollo-web", "contactout-web"]
     t = by_name(rep)
     assert t["hunter"]["status"] == "ready" and t["hunter"]["left"] == 40
     assert t["getprospect"]["status"] == "ready" and t["getprospect"]["left"] == 30
-    assert t["apollo"]["status"] == "paid_plan"
     assert t["apollo-web"]["status"] == "chrome_closed"
     assert rep["month"] == enrich.month_key()
     assert not (tmp_path / enrich.STATE_FILE).exists()          # read only
@@ -84,9 +83,16 @@ def test_no_keys_means_no_calls(tmp_path):
     rep = quota.report(tmp_path, {}, make=make, chrome=True)
     t = by_name(rep)
     assert make.made == {}
-    for n in ("hunter", "getprospect", "lusha", "apollo"):
+    for n in ("hunter", "getprospect", "lusha"):
         assert t[n]["status"] == "no_key"
     assert t["apollo-web"]["status"] == "ready"                  # Chrome open, nothing used
+
+
+def test_old_apollo_api_key_adds_no_row_and_no_call(tmp_path):
+    make = maker()
+    rep = quota.report(tmp_path, {"APOLLO_API_KEY": KEY}, make=make, chrome=False)
+    assert make.made == {}
+    assert "apollo" not in by_name(rep)                           # the Apollo API was removed in 1.5.0
 
 
 def test_zero_credits_is_exhausted(tmp_path):

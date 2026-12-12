@@ -6,9 +6,9 @@ and streams progress back. Standard library only.
 
 Config (agent.config.json next to this file, git-ignored):
   {"url": "https://<worker>.workers.dev", "token_file": "C:/path/to/AGENT_TOKEN.txt",
-   "key_files": {"APOLLO_API_KEY": "C:/path/to/apollo.txt", "HUNTER_API_KEY": "C:/path/to/hunter.txt"}}
+   "key_files": {"HUNTER_API_KEY": "C:/path/to/hunter.txt", "LUSHA_API_KEY": "C:/path/to/lusha.txt"}}
 "key_files" is optional and read by verify-local.ps1 (free enrichment). Supported names:
-APOLLO_API_KEY, HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY.
+HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY.
 The dashboard's "collect" option adds -Collect (browser collectors; needs start-collector-chrome.cmd).
 The agent also reports each lead source's free limits (leadforge.py --quota: free balance calls only)
 at start, after every job, every 6 hours and when the dashboard asks. "data_dir" (optional) is the
@@ -30,13 +30,13 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HERE = Path(__file__).resolve().parent
-POLL_S = 15
+POLL_S = 10
 PUSH_S = 3
 LOG_LINES = 80
 QUOTA_EVERY_S = 6 * 3600
-QUOTA_KEYS = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY")
+QUOTA_KEYS = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY")
 PENDING_RE = re.compile(r"Verify-only: (\d+) row\(s\) pending across (\d+) domain")
 PROGRESS_RE = re.compile(r"^PROGRESS (\d+)/(\d+)")
 FINISHED_RE = re.compile(r"^(Verify-only finished: .*|STOPPED: .*|Nothing changed\. Done\.|Done\..*)$")
@@ -71,6 +71,22 @@ class Client:
                      "User-Agent": f"leadforge-agent/{VERSION}"})
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read() or b"{}")
+
+
+_browser: subprocess.Popen | None = None
+
+
+def maybe_browser(resp: dict) -> None:
+    """Start the live-browser helper (livebrowser.py) when the dashboard's Browser page is open."""
+    global _browser
+    if not resp.get("browser") or (_browser is not None and _browser.poll() is None):
+        return
+    say("Browser page opened on the dashboard; starting the live view")
+    log = open(HERE / "livebrowser.log", "ab")
+    _browser = subprocess.Popen([python_exe(), "-u", str(HERE / "livebrowser.py")], cwd=HERE,
+                                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    log.close()
 
 
 def kill_tree(proc: subprocess.Popen) -> None:
@@ -139,6 +155,7 @@ def run_job(client: Client, job: dict) -> None:
             body["exit_code"] = code
         try:
             resp = client.post("/api/agent/progress", body)
+            maybe_browser(resp)
             if resp.get("cancel") and not cancelled and not finished:
                 say(f"job {job['id']} cancel requested from the dashboard")
                 cancelled = True
@@ -210,6 +227,7 @@ def main() -> None:
             if errors:
                 say("dashboard reachable again")
             errors = 0
+            maybe_browser(resp)
             if job := resp.get("job"):
                 run_job(client, job)
                 last_quota = time.monotonic()

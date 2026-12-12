@@ -195,3 +195,20 @@ td.wrapcell { white-space: normal; min-width: 180px; }
 .sizebar { margin-top: 10px; }
 .sizebar .picks { margin: 0; }
 .size .est { color: var(--muted); font-size: 11px; margin-left: 4px; }
+
+/* live browser */
+.btabs { display: flex; gap: 6px; overflow-x: auto; max-width: 100%; }
+.btab { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; padding: 6px 10px; border: 1px solid var(--line2); border-radius: 9px; background: var(--card2); color: var(--muted); cursor: pointer; font-size: 12px; }
+.btab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btab.on { color: var(--text); border-color: var(--accent); }
+.btab b { font-weight: 400; color: var(--dim); padding: 0 2px; }
+.btab b:hover { color: var(--bad); }
+.bbar { display: flex; gap: 6px; align-items: center; margin: 10px 0; }
+.bbar input { flex: 1; min-width: 120px; }
+.bscreen { position: relative; background: #05070c; border: 1px solid var(--line); border-radius: 10px; min-height: 360px; overflow: hidden; outline: none; }
+.bscreen:focus { border-color: var(--accent); }
+.bscreen img { display: block; width: 100%; height: auto; cursor: default; user-select: none; -webkit-user-drag: none; }
+.bscreen img:not([src]) { display: none; }
+.boverlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; padding: 24px; background: rgba(5,7,12,.82); }
+.boverlay p { max-width: 520px; margin: 0; color: var(--muted); }
+.boverlay.hidden { display: none; }

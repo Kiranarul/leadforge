@@ -306,7 +306,7 @@ def test_lusha_out_of_credits_status():
 # CLI
 # --------------------------------------------------------------------------
 def test_cli_enrich_with_only_free_api_keys(tmp_path, monkeypatch, capsys):
-    for k in ("APOLLO_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY_FILE", "HUNTER_API_KEY_FILE",
+    for k in ("HUNTER_API_KEY", "HUNTER_API_KEY_FILE",
               "GETPROSPECT_API_KEY_FILE", "LUSHA_API_KEY_FILE"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("GETPROSPECT_API_KEY", KEY)
@@ -338,7 +338,7 @@ def test_cli_enrich_with_only_free_api_keys(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_no_free_api_flags_skip_them(tmp_path, monkeypatch):
-    for k in ("APOLLO_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY_FILE", "HUNTER_API_KEY_FILE",
+    for k in ("HUNTER_API_KEY", "HUNTER_API_KEY_FILE",
               "GETPROSPECT_API_KEY_FILE", "LUSHA_API_KEY_FILE"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("GETPROSPECT_API_KEY", KEY)
