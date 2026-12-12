@@ -12,8 +12,9 @@ says honestly how sure it is that a number belongs to that person (see
 
 It **never sends email**. It uses no paid services and no database. It does not scrape
 LinkedIn or Google. The crawl itself needs no API keys; since 1.2.0 an optional
-`--enrich` step can add people from the **free** Hunter API quota (and from Apollo, whose
-people API needs a paid plan) when you give it your own keys (see [Free API enrichment](#free-api-enrichment)).
+`--enrich` step can add people from the **free** API quotas of Hunter, GetProspect and Lusha
+(and from Apollo, whose people API needs a paid plan) when you give it your own keys (see
+[Free API enrichment](#free-api-enrichment)).
 Since 1.3.0 an optional, off-by-default `--collect` step can also use **your own signed-in
 Apollo and ContactOut web accounts**, inside their free credits, on your PC only (see
 [Browser collectors](#browser-collectors); read its risk note first).
@@ -62,14 +63,16 @@ python -m pip install pytest && python -m pytest -q tests
 | `--tenders PATH` | With `--only tenders`: a folder of saved tender pages/PDFs, or a `.txt` of tender URLs. |
 | `--vertical healthcare` | With `--only registry`: query the US NPPES registry. |
 | `--cache-dir DIR`, `--cache-days N`, `--no-cache` | Disk cache of every fetched URL (default `.leadforge-cache`, 30 days). |
-| `--enrich` | Enrich-only (added in 1.2.0): no crawling. Adds people from the free Apollo and Hunter quotas to `--out` for the domains in `--domains` (default: every finished domain in `done.txt`). Does nothing when no key is set. Uses `--budget-minutes`. See [Free API enrichment](#free-api-enrichment). |
-| `--no-credits` | With `--enrich`: free calls only (Apollo people search). No Apollo reveals, no Hunter searches. |
-| `--no-apollo` / `--no-hunter` | With `--enrich`: skip one provider. |
+| `--enrich` | Enrich-only (added in 1.2.0): no crawling. Adds people from the free Hunter, GetProspect and Lusha quotas (and Apollo on a paid plan) to `--out` for the domains in `--domains` (default: every finished domain in `done.txt`). Does nothing when no key is set. Uses `--budget-minutes`. See [Free API enrichment](#free-api-enrichment). |
+| `--no-credits` | With `--enrich`: free calls only (Apollo and GetProspect people search). No reveals, no Hunter searches, no Lusha calls (its search costs credits). |
+| `--no-apollo` / `--no-hunter` / `--no-getprospect` / `--no-lusha` | With `--enrich`: skip one provider. |
 | `--apollo-credits N` | Apollo credits to use per calendar month, default 75. Apollo's free plan has no people API access, so this matters only with a paid plan. Lower it if you also use Apollo in its web app. |
 | `--apollo-reveals-per-domain N` | Apollo emails revealed per company, default 2, max 10. |
 | `--apollo-max-searches N` | Apollo people searches per run, default 150 (free limit: 200 an hour, 600 a day). |
 | `--apollo-titles A,B` | Apollo: search these job titles instead of the senior roles (owner, founder, C-suite, partner, VP, head, director). |
 | `--hunter-credits N`, `--hunter-max-searches N` | Hunter credits per calendar month (default 50, the free plan) and searches per run (default 50). |
+| `--api-reveals-per-domain N` | GetProspect / Lusha emails revealed per company, default 1, max 10. |
+| `--getprospect-reveals-per-month N`, `--lusha-reveals-per-month N` | Emails revealed per calendar month, default GetProspect 50 (its free plan), Lusha 20 (the other 20 of its 40 free credits pay for searches). Never above the live balance. |
 | `--enrich-refresh-days N` | Search a company again after N days, default 90. Also used by `--collect`. |
 | `--collect` | Collect-only (added in 1.3.0): no crawling. Adds people from **your** signed-in Apollo and ContactOut accounts in the collector Chrome, for the domains in `--domains` (default: every finished domain in `done.txt`). Skips cleanly when that Chrome is not running. Uses `--no-credits`, `--budget-minutes` and `--enrich-refresh-days`. See [Browser collectors](#browser-collectors). |
 | `--collect-tools A,B` | Sites to use, from `apollo,contactout`. Default both. |
@@ -90,6 +93,8 @@ Optional environment variables (these are not secrets; in Actions set them as re
 | `NUMVERIFY_KEY` | **Secret.** numverify access key for `--carrier-sample`. Never printed. In Actions store it as a secret, not a variable. |
 | `APOLLO_API_KEY` / `APOLLO_API_KEY_FILE` | **Secret.** Your Apollo API key for `--enrich` (people calls need a paid plan), or the path of a file holding it. Never printed. |
 | `HUNTER_API_KEY` / `HUNTER_API_KEY_FILE` | **Secret.** Your free Hunter API key for `--enrich`, or the path of a file holding it. Never printed. |
+| `GETPROSPECT_API_KEY` / `GETPROSPECT_API_KEY_FILE` | **Secret.** Your free GetProspect API key for `--enrich` (Settings, API), or the path of a file holding it. Never printed. |
+| `LUSHA_API_KEY` / `LUSHA_API_KEY_FILE` | **Secret.** Your free Lusha API key for `--enrich` (Settings, API), or the path of a file holding it. Never printed. |
 | `LEADFORGE_CDP_URL` | Default for `--cdp-url`. |
 | `NUMVERIFY_ALLOW_HTTP` | `1` lets the carrier lookup fall back to plain HTTP. The numverify free plan may only offer HTTP, which sends your key unencrypted; LeadForge tries HTTPS first and refuses HTTP unless you set this. |
 | `LEADFORGE_MASK_DOMAINS` | `1` replaces domain names in logs with `d:<10 hex of SHA-256>` and drops error messages that could contain them. The workflow always sets it. |
@@ -122,7 +127,7 @@ outbound port 25 (many office and home lines do; check with `--selftest`).
 1. Clone the private data repo next to this one (`..\leadforge-data`).
 2. After a harvest run has finished, double-click `verify-local.cmd` (Windows). It runs
    `verify-local.ps1`, which pulls the data repo, installs any missing Python libraries
-   from `requirements.txt`, runs `--enrich` when Apollo or Hunter keys are configured (see
+   from `requirements.txt`, runs `--enrich` when Hunter, GetProspect, Lusha or Apollo keys are configured (see
    [Free API enrichment](#free-api-enrichment)), runs `--selftest`, picks an EHLO name
    (reverse DNS of the public IP when there is one, otherwise the PC name), runs
    `--verify-pending --force-smtp --budget-minutes 60`, then commits `out/` with
@@ -427,18 +432,21 @@ honouring opt-outs are **downstream** responsibilities: LeadForge does not handl
 ## Free API enrichment
 
 `--enrich` (added in 1.2.0) adds named people for companies already crawled, using only the
-**free** monthly quotas of two lead databases. You bring your own free keys. It never buys
+**free** monthly quotas of lead databases. You bring your own free keys. It never buys
 credits, never asks for phone numbers or personal emails, and stops a provider at the first
 sign of a limit.
 
 | Provider | Free plan (checked 2026-12) | What LeadForge uses | Cost per use |
 |---|---|---|---|
 | [Hunter](https://hunter.io/api-documentation) | 50 credits a month, API included | Domain search (`domain-search`, 10 results), which also returns the company's email format | 1 credit per search that returns emails |
+| [GetProspect](https://getprospect.com/api) (added in 1.4.0) | 50 email credits a month, API included; people search is free (100 calls a day, 300 a month) | `v2/people/search` by company domain and seniority (owner, C-suite, VP, head, director), then `v2/people/enrich` for one person's email | Search: 0. Reveal: 1 email credit, charged only when a valid address comes back |
+| [Lusha](https://docs.lusha.com/) (added in 1.4.0) | 40 credits a month, API included (100 requests a day) | `v3/contacts/prospecting` by company domain and seniority, only people with a known work email, then `v3/contacts/enrich` asking for emails only | Search: 1 credit per page of up to 25 people. Reveal: 1 credit. Phones (5 credits) are never asked for |
 | [Apollo](https://docs.apollo.io/) | 75 credits a month in the web app, but **the free plan's API refuses every people call** (tested 2026-12-12: `mixed_people/api_search`, `people/match` and `people/bulk_match` all return HTTP 403 "not included in your Free plan"; only `organizations/enrich` works) | People search by company domain and seniority, then `people/bulk_match` to reveal work emails | Needs a paid Apollo plan. With a free key LeadForge makes one call, gets the 403, and skips Apollo for that run |
 
-**In practice, on free plans only Hunter adds people.** The Apollo code is kept, tested
-against Apollo's documented API, so it starts working if the key belongs to a paid plan;
-steps 2 and 3 below apply only then.
+**In practice, on free plans Hunter, GetProspect and Lusha add people.** The Apollo code is
+kept, tested against Apollo's documented API, so it starts working if the key belongs to a
+paid plan; steps 2 and 3 below apply only then. Both GetProspect and Lusha were checked with
+free keys on 2026-12-12: search and reveal work on the free plan.
 
 **What a run does, per company** (companies with the fewest named people go first):
 
@@ -454,44 +462,60 @@ steps 2 and 3 below apply only then.
    written instead.
 5. A learned email format re-guesses that company's `unverified` / `catchall` guessed rows
    (and clears `verified_at` so they get checked again). Verified rows are never changed.
-6. Emails from Apollo or Hunter replace guessed emails for the same person and start as
+6. **GetProspect, then Lusha** (after Hunter and Apollo): each searches the company for
+   senior people, reveals the email of 1 person per company (`--api-reveals-per-domain`)
+   that the tool says it has a work email for, most senior first, and lists the rest like
+   step 4 (a learned format turns them into guessed emails). Only work emails on the
+   company's domain are kept; Lusha's personal emails and any phone numbers in an answer
+   are dropped. Lusha is skipped with `--no-credits`, because even its search costs credits.
+7. Emails from Apollo, Hunter, GetProspect or Lusha replace guessed emails for the same person and start as
    `unverified`; the email check (`--verify-pending`) decides the final status as for any
    other row. Emails on another domain than the company's are dropped.
 
-New rows have `source` values like `apollo:bulk_match; email=apollo:verified` or
-`hunter:domain-search; email=hunter:92`, and new people are added to `new-leads.csv`.
+New rows have `source` values like `apollo:bulk_match; email=apollo:verified`,
+`hunter:domain-search; email=hunter:92`, `getprospect:reveal; email=getprospect:verified` or
+`lusha:search; email=guessed:first.last`, and new people are added to `new-leads.csv`.
 `valid.csv` is not touched until the email check runs.
 
 **Credit maths.** A free Hunter plan gives 50 company searches a month (up to 10 emails
 each). With a paid Apollo plan, `--apollo-credits 75` allows about 75 revealed emails (about
-37 companies at 2 each), and Apollo's people search itself costs no credits.
+37 companies at 2 each), and Apollo's people search itself costs no credits. GetProspect's
+free plan gives 50 revealed emails a month and free searches (LeadForge does at most 10 a
+day and 250 a month, under its 300). Lusha's 40 credits cover about 20 companies a month (1
+search plus 1 reveal each); LeadForge does at most 5 Lusha searches a day and 20 a month.
 
 **Quota tracking.** Usage is counted per calendar month (UTC) in `out/enrich-state.json`
 in the private data repo, together with which companies were searched (searched again
 after `--enrich-refresh-days`, default 90), which Apollo people were revealed (never paid
 for twice) and each company's learned email format. Hunter's free `account` endpoint is
 also read before each run, so credits used elsewhere count too; Apollo has no such
-endpoint, so lower `--apollo-credits` if you also use Apollo in its web app.
+endpoint, so lower `--apollo-credits` if you also use Apollo in its web app. GetProspect
+(`v2/credits`) and Lusha (`v3/account/usage`) balances are read at the start of each run, so
+credits used in their web apps count too; their state sits under `collect` in the same file.
 
 **Limits and errors.** Apollo calls are spaced 1.5 s apart (3.5 s for reveals), Hunter
 calls 1 s apart. A 429 with a short `Retry-After` (90 s or less) is waited out once;
 anything else (bad key, out of credits, long waits, server errors) stops that provider
 for the run and the other provider carries on. Apollo also stops when its rate-limit
-headers say 2 or fewer requests are left this hour or day. Keys are sent only in request
-headers and are redacted from every log line.
+headers say 2 or fewer requests are left this hour or day. GetProspect calls are 3.5 s
+apart and Lusha calls 2 s apart; a 429 that says the plan's daily or monthly limit is used
+stops the provider at once, an HTTP 402 means out of credits, and Lusha also stops when its
+headers say 3 or fewer requests are left today. Keys are sent only in request headers and
+are redacted from every log line.
 
-**Setup on the PC that runs `verify-local.ps1`.** Make a free Hunter account (and an Apollo
-one if you have a paid Apollo plan), create an API key in each (Apollo: Settings,
-Integrations, API), save each key in its own
+**Setup on the PC that runs `verify-local.ps1`.** Make free Hunter, GetProspect and Lusha
+accounts (and an Apollo one if you have a paid Apollo plan), create an API key in each
+(Apollo: Settings, Integrations, API), save each key in its own
 text file outside the repo, and add the file paths to `agent.config.json`:
 
 ```json
 {"url": "...", "token_file": "...",
- "key_files": {"APOLLO_API_KEY": "C:/keys/apollo.txt", "HUNTER_API_KEY": "C:/keys/hunter.txt"}}
+ "key_files": {"HUNTER_API_KEY": "C:/keys/hunter.txt", "GETPROSPECT_API_KEY": "C:/keys/getprospect.txt",
+               "LUSHA_API_KEY": "C:/keys/lusha.txt", "APOLLO_API_KEY": "C:/keys/apollo.txt"}}
 ```
 
 `verify-local.ps1` then runs `--enrich` before every email check (the dashboard's
-"Use free Apollo / Hunter credits" setting turns it off per run). Either key alone works.
+"Use free API credits" setting turns it off per run). Any one key alone works.
 Enrichment runs on the PC, not in GitHub Actions, so the keys never reach the public repo
 and only one writer updates the quota file.
 
@@ -503,7 +527,6 @@ and only one writer updates the quota file.
 | Snov.io, RocketReach, Skrapp, Kaspr | API only on paid plans |
 | Clearbit (HubSpot) | Free tools and free API were shut down |
 | People Data Labs | Free tier hides emails |
-| Lusha, GetProspect | Free API access is unclear or tiny. A browser collector was planned, but the account sign-in was skipped, so the web apps could not be studied; not built |
 | Tomba, Prospeo | Free API access is unclear or tiny (for example 5 calls a day); can be added later if a usable free API is confirmed |
 
 ## Browser collectors
@@ -792,7 +815,12 @@ Those obligations sit with whatever system you use to send.
   a month on a free account; LeadForge uses at most 40), 1 unlock per company, 40 searches
   a day, 8 to 20 s between requests. They never answer a CAPTCHA or human check, never
   sign in for you, never use a second account, and keep only work emails on the company's
-  domain. GetProspect and Lusha were not built because their sign-in was skipped.
+  domain.
+* GetProspect and Lusha (added in 1.4.0) use their official APIs, not their web apps,
+  because both free plans include API access. Their caps sit under the free plans (see
+  [Free API enrichment](#free-api-enrichment)), they reveal 1 person per company, never ask
+  for phone numbers, keep only work emails on the company's domain, and Lusha is skipped
+  entirely with `--no-credits` because its search is billed.
 
 ## Tests
 
@@ -826,6 +854,13 @@ check that clears after one page load versus one that stays (stops), signed-out 
 people already known being skipped, the daily cap and refresh window, ContactOut keeping
 only the work email, short and long 429 waits, an unlocked email replacing an earlier guess,
 two sites not duplicating a person, and the CLI skipping cleanly when Chrome is not open.
+
+`tests/test_freeapis.py` covers the GetProspect and Lusha clients against a fake HTTP
+session (no network): search filtered to the company's domain, one reveal per company with
+format learning, phone numbers and personal emails dropped, the key sent only in a header
+and never logged, `--no-credits` (GetProspect searches only, Lusha skipped), zero credits,
+HTTP 402, short versus plan-limit 429s, GetProspect's "searching" retry, Lusha's low daily
+window, the daily and monthly search caps, and a CLI run with only these two keys.
 
 ## Roadmap
 

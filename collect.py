@@ -33,7 +33,9 @@ from urllib.parse import quote, urlparse
 from enrich import ProviderStop, Result, month_key, today
 
 TOOLS = ("apollo", "contactout")
-LABEL = {"apollo": "Apollo", "contactout": "ContactOut"}
+LABEL = {"apollo": "Apollo", "contactout": "ContactOut", "getprospect": "GetProspect", "lusha": "Lusha"}
+# `source` column prefix: the browser collectors say "-web", the API clients (freeapis.py) do not.
+SOURCE = {"apollo": "apollo-web", "contactout": "contactout-web", "getprospect": "getprospect", "lusha": "lusha"}
 DEFAULT_CDP = "http://127.0.0.1:9222"
 GAP_S = (8.0, 20.0)                 # seconds between two requests to the same site (random in range)
 RETRY_AFTER_MAX_S = 120             # a 429 asking for a longer wait ends that site's run
@@ -515,7 +517,8 @@ def rank(p: Person, senior_re, title_re) -> tuple:
 
 
 def name_row(lf, domain: str, p: Person, company: str, pattern: str | None) -> tuple[str, dict]:
-    hint = f"; {LABEL[p.tool]} has a {p.hint_label or 'work'} email" if p.email_hint else ""
+    hint = f"; {LABEL.get(p.tool, p.tool)} has a {p.hint_label or 'work'} email" if p.email_hint else ""
+    src = SOURCE.get(p.tool, p.tool + "-web")
     company = company or p.company
     if p.surname_hidden:
         f, initial = lf.name_key(p.first), lf.name_key(p.last[:1])
@@ -524,17 +527,17 @@ def name_row(lf, domain: str, p: Person, company: str, pattern: str | None) -> t
             # The company's format needs only the first name (and initial), so the hidden surname does not matter.
             return ("people", lf.make_row(email=f"{local}@{domain}", first=p.first, last=p.last, title=p.title,
                                           company=company, domain=domain, status="unverified", confidence=0.6,
-                                          source=f"{p.tool}-web:search; surname hidden{hint}; email=pattern:{pattern}"))
+                                          source=f"{src}:search; surname hidden{hint}; email=pattern:{pattern}"))
         return ("review", lf.make_row(first=p.first, last=p.last, title=p.title, company=company, domain=domain,
                                       status="name_only", confidence=0.5,
-                                      source=f"{p.tool}-web:search; surname hidden{hint}"))
+                                      source=f"{src}:search; surname hidden{hint}"))
     cands = lf.permutations(p.first, p.last, domain, pattern)
     how = f"guessed:{pattern or lf.pattern_order(domain)[0]}"
     return ("people", lf.make_row(email=cands[0] if cands else "", first=p.first, last=p.last, title=p.title,
                                   company=company, domain=domain, linkedin=lf.normalize_linkedin(p.linkedin),
                                   status="unverified" if cands else "name_only",
                                   confidence=0.65 if p.email_hint else 0.6,
-                                  source=f"{p.tool}-web:search{hint}; email={how}"))
+                                  source=f"{src}:search{hint}; email={how}"))
 
 
 def reveal_row(lf, domain: str, p: Person, info: dict, company: str) -> tuple[tuple[str, dict] | None, str | None]:
@@ -558,7 +561,8 @@ def reveal_row(lf, domain: str, p: Person, info: dict, company: str) -> tuple[tu
     conf = 0.9 if status in ("verified", "found") and not guess else 0.75 if not guess else 0.7
     row = lf.make_row(email=email, first=first, last=last, title=title, company=company or p.company,
                       domain=domain, linkedin=lf.normalize_linkedin(p.linkedin), status="unverified",
-                      confidence=conf, source=f"{p.tool}-web:reveal; email={p.tool}:{status}")
+                      confidence=conf,
+                      source=f"{SOURCE.get(p.tool, p.tool + '-web')}:reveal; email={p.tool}:{status}")
     learned = None
     if not guess and first and last:
         learned = lf.infer_pattern(first, last, email.split("@", 1)[0])
@@ -614,7 +618,7 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list[_Web], state
             res.stops.append(f"{t.label}: {e}")
             continue
         active.append(t)
-        log(f"{t.label}: signed in" + (f", {t.credits} credit(s) left" if t.credits is not None else ""))
+        log(f"{t.label}: {getattr(t, 'ready_text', 'signed in')}" + (f", {t.credits} credit(s) left" if t.credits is not None else ""))
 
     order = sorted(domains, key=lambda d: (len(seen.get(d, ())), d))
     for i, d in enumerate(order, 1):
@@ -626,10 +630,25 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list[_Web], state
             ts = tool_state(state, t.name)
             if searched_recently(ts, d, opts.refresh_days):
                 continue
+            if getattr(t, "search_costs_credits", False) and (not opts.spend_credits or
+                                                               (t.credits is not None and t.credits < 1)):
+                # Lusha bills its search too: no free calls there, so --no-credits or 0 credits skips it.
+                res.stops.append(f"{t.label}: " + ("its search costs credits; skipped with --no-credits"
+                                                   if not opts.spend_credits else "no credits left this month"))
+                active.remove(t)
+                continue
             day = _count(ts["days"], today(), "searches")
-            if day["searches"] >= opts.searches_per_day:
-                res.stops.append(f"{t.label}: daily search cap ({opts.searches_per_day}) reached; "
+            day_cap = min(opts.searches_per_day, getattr(t, "max_searches_per_day", opts.searches_per_day))
+            if day["searches"] >= day_cap:
+                res.stops.append(f"{t.label}: daily search cap ({day_cap}) reached; "
                                  "the rest waits for tomorrow")
+                active.remove(t)
+                continue
+            month_s = _count(ts["months"], month_key(), "searches")
+            month_cap = getattr(t, "max_searches_per_month", None)
+            if month_cap is not None and month_s["searches"] >= month_cap:
+                res.stops.append(f"{t.label}: monthly search cap ({month_cap}) reached; "
+                                 "the rest waits for next month")
                 active.remove(t)
                 continue
             try:
@@ -639,6 +658,7 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list[_Web], state
                 active.remove(t)
                 continue
             day["searches"] += 1
+            month_s["searches"] += 1
             ts["searched"][d] = today()
             _prune_days(ts)
             res.bump(f"{t.name}_searches")
@@ -672,7 +692,7 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list[_Web], state
                     if r.get("first") and r.get("last"):
                         known.add((lf.name_key(r["first"]), lf.name_key(r["last"])))
                 if learned and not (state.pattern(d) or res.patterns.get(d)):
-                    state.set_pattern(d, learned, f"{t.name}-web")
+                    state.set_pattern(d, learned, SOURCE.get(t.name, t.name + "-web"))
                     res.patterns[d] = learned
                 state.save()
                 if not t.credits:

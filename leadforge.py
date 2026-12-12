@@ -43,13 +43,14 @@ except ImportError:  # pragma: no cover
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collect  # noqa: E402  (browser collectors; Playwright is imported only when --collect runs)
 import enrich  # noqa: E402  (takes this module as an argument; it never imports leadforge)
+import freeapis  # noqa: E402  (GetProspect / Lusha API clients, driven by collect.run)
 import phones  # noqa: E402
 import sources  # noqa: E402
 from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -1973,14 +1974,17 @@ def cmd_enrich(args) -> int:
         return 0
     Outputs(out).ensure()
     keys = {}
-    for name, on in (("APOLLO_API_KEY", not args.no_apollo), ("HUNTER_API_KEY", not args.no_hunter)):
+    for name, on in (("APOLLO_API_KEY", not args.no_apollo), ("HUNTER_API_KEY", not args.no_hunter),
+                     ("GETPROSPECT_API_KEY", not args.no_getprospect), ("LUSHA_API_KEY", not args.no_lusha)):
         k = enrich.load_key(name) if on else ""
         if k:
             _add_redaction(k)
             keys[name] = k
     if not keys:
-        log("Enrich skipped: neither APOLLO_API_KEY nor HUNTER_API_KEY is set (see README > Free API enrichment).")
+        log("Enrich skipped: no APOLLO_API_KEY, HUNTER_API_KEY, GETPROSPECT_API_KEY or LUSHA_API_KEY is set "
+            "(see README > Free API enrichment).")
         return 0
+    started = time.monotonic()
     state = enrich.State(out / enrich.STATE_FILE)
     opts = enrich.Options(
         apollo_credits=args.apollo_credits, apollo_reveals_per_domain=args.apollo_reveals_per_domain,
@@ -1992,18 +1996,50 @@ def cmd_enrich(args) -> int:
     apollo = enrich.Apollo(keys["APOLLO_API_KEY"]) if "APOLLO_API_KEY" in keys else None
     hunter = enrich.Hunter(keys["HUNTER_API_KEY"]) if "HUNTER_API_KEY" in keys else None
     domains = enrich_domains(args, out)
+    api_names = [n for n in freeapis.CLIENTS if freeapis.KEYS[n] in keys]
     log(f"LeadForge {VERSION}: enrich {len(domains)} compan(ies) with "
-        + " and ".join(n for n, c in (("Apollo", apollo), ("Hunter", hunter)) if c)
+        + ", ".join([n for n, c in (("Apollo", apollo), ("Hunter", hunter)) if c]
+                    + [collect.LABEL.get(n, n) for n in api_names])
         + ("; free calls only (--no-credits)" if args.no_credits else ""))
-    res = enrich.run(sys.modules[__name__], out, domains, opts, apollo, hunter, state, log=log)
-    counts = enrich.merge(sys.modules[__name__], out, res, res.patterns)
-    for s in res.stops:
+    counts = {"added": 0, "updated": 0, "reguessed": 0}
+    stops = []
+    if apollo or hunter:
+        res = enrich.run(sys.modules[__name__], out, domains, opts, apollo, hunter, state, log=log)
+        for k, v in enrich.merge(sys.modules[__name__], out, res, res.patterns).items():
+            counts[k] += v
+        stops += res.stops
+    api_counts = {}
+    if api_names:
+        left = None
+        if args.budget_minutes:
+            left = max(0.0, args.budget_minutes * 60 - (time.monotonic() - started))
+        month_cap = dict(freeapis.REVEALS_PER_MONTH)
+        for n, v in (("getprospect", args.getprospect_reveals_per_month), ("lusha", args.lusha_reveals_per_month)):
+            if v is not None:
+                month_cap[n] = v
+        copts = collect.Options(searches_per_day=collect.SEARCHES_PER_DAY,
+                                reveals_per_domain=args.api_reveals_per_domain, reveals_per_month=month_cap,
+                                refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
+                                budget_s=left)
+        clients = [freeapis.CLIENTS[n](keys[freeapis.KEYS[n]]) for n in api_names]
+        res2 = collect.run(sys.modules[__name__], out, domains, copts, clients, state, log=log)
+        for k, v in enrich.merge(sys.modules[__name__], out, res2, res2.patterns).items():
+            counts[k] += v
+        stops += res2.stops
+        api_counts = res2.counts
+    for s in stops:
         log(s)
     u = state.usage()
+    parts = []
+    if apollo:
+        parts.append(f"Apollo {u['apollo_credits']}/{opts.apollo_credits} credits and {u['apollo_searches']} searches")
+    if hunter:
+        parts.append(f"Hunter {u['hunter_credits']:g}/{opts.hunter_credits} credits")
+    for n in api_names:
+        parts.append(f"{collect.LABEL.get(n, n)} {api_counts.get(n + '_searches', 0)} search(es) and "
+                     f"{api_counts.get(n + '_reveals', 0)} reveal(s) this run")
     log(f"Enrich finished: {counts['added']} new row(s), {counts['updated']} improved, "
-        f"{counts['reguessed']} re-guessed with a learned email format; "
-        f"Apollo {u['apollo_credits']}/{opts.apollo_credits} credits and {u['apollo_searches']} searches this month, "
-        f"Hunter {u['hunter_credits']:g}/{opts.hunter_credits} credits this month.")
+        f"{counts['reguessed']} re-guessed with a learned email format; " + "; ".join(parts) + ".")
     return 0
 
 
@@ -2184,6 +2220,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="--enrich: free calls only (Apollo people search); no reveals, no Hunter searches")
     en.add_argument("--no-apollo", action="store_true", help="--enrich: skip Apollo")
     en.add_argument("--no-hunter", action="store_true", help="--enrich: skip Hunter")
+    en.add_argument("--no-getprospect", action="store_true", help="--enrich: skip GetProspect")
+    en.add_argument("--no-lusha", action="store_true", help="--enrich: skip Lusha")
+    en.add_argument("--api-reveals-per-domain", type=int, default=1,
+                    help="--enrich: GetProspect / Lusha emails revealed per company (default 1)")
+    en.add_argument("--getprospect-reveals-per-month", type=int, default=None,
+                    help=f"GetProspect emails revealed per calendar month (default "
+                         f"{freeapis.REVEALS_PER_MONTH['getprospect']}, the free plan); never above its live balance")
+    en.add_argument("--lusha-reveals-per-month", type=int, default=None,
+                    help=f"Lusha emails revealed per calendar month (default {freeapis.REVEALS_PER_MONTH['lusha']}; "
+                         "its 40 free credits also pay for searches); never above its live balance")
     en.add_argument("--apollo-credits", type=int, default=enrich.APOLLO_FREE_CREDITS,
                     help=f"Apollo credits to use per calendar month (default {enrich.APOLLO_FREE_CREDITS}, the free plan)")
     en.add_argument("--apollo-reveals-per-domain", type=int, default=2,
@@ -2226,9 +2272,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_merge(args)
     if args.enrich:
         for n in ("apollo_credits", "apollo_reveals_per_domain", "apollo_max_searches",
-                  "hunter_credits", "hunter_max_searches"):
-            if getattr(args, n) < 0:
+                  "hunter_credits", "hunter_max_searches", "api_reveals_per_domain",
+                  "getprospect_reveals_per_month", "lusha_reveals_per_month"):
+            if (getattr(args, n) or 0) < 0:
                 parser.error(f"--{n.replace('_', '-')} cannot be negative")
+        if args.api_reveals_per_domain > 10:
+            parser.error("--api-reveals-per-domain is at most 10")
         if args.apollo_reveals_per_domain > enrich.REVEAL_BATCH:
             parser.error(f"--apollo-reveals-per-domain is at most {enrich.REVEAL_BATCH}")
         if args.enrich_refresh_days < 1:

@@ -310,7 +310,8 @@ def test_first_name_pattern_guesses_apollo_names_for_free(tmp_path):
 
 # ---------------------------------------------------------------- CLI
 def test_cli_enrich_without_keys_is_a_clean_noop(tmp_path, monkeypatch):
-    for k in ("APOLLO_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY_FILE", "HUNTER_API_KEY_FILE"):
+    for k in ("APOLLO_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY_FILE", "HUNTER_API_KEY_FILE",
+              "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "GETPROSPECT_API_KEY_FILE", "LUSHA_API_KEY_FILE"):
         monkeypatch.delenv(k, raising=False)
     out = tmp_path / "out"
     write_people(out, [])

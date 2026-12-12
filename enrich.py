@@ -629,7 +629,7 @@ def merge(lf, out_dir: str | Path, res: Result, patterns: dict) -> dict:
         hit = by_name.get(k) if row.get("first") and row.get("last") and "*" not in row["last"] else None
         if hit:
             name, old = hit
-            better = bool(email) and any(f"email={p}:" in row["source"] for p in ("apollo", "hunter", "contactout"))
+            better = bool(email) and any(f"email={p}:" in row["source"] for p in ("apollo", "hunter", "contactout", "getprospect", "lusha"))
             if better and old.get("status") in ("unverified", "name_only", "catchall", "") \
                     and "email=published" not in (old.get("source") or ""):
                 old.update(email=row["email"], status="unverified", verified_at="",

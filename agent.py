@@ -7,7 +7,8 @@ and streams progress back. Standard library only.
 Config (agent.config.json next to this file, git-ignored):
   {"url": "https://<worker>.workers.dev", "token_file": "C:/path/to/AGENT_TOKEN.txt",
    "key_files": {"APOLLO_API_KEY": "C:/path/to/apollo.txt", "HUNTER_API_KEY": "C:/path/to/hunter.txt"}}
-"key_files" is optional and read by verify-local.ps1 (free Apollo / Hunter enrichment).
+"key_files" is optional and read by verify-local.ps1 (free enrichment). Supported names:
+APOLLO_API_KEY, HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY.
 The dashboard's "collect" option adds -Collect (browser collectors; needs start-collector-chrome.cmd).
 """
 from __future__ import annotations
