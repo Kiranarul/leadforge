@@ -401,7 +401,7 @@ async function resolvePendingDispatch(env, runs) {
 
 async function enqueueJob(env, kind, opts, flowId = null) {
   if (await activeJob(env)) throw new HttpError(409, "A job is already queued or running on the PC.");
-  const o = kind === "verify" ? { budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60), retry: !!opts.retry } : {};
+  const o = kind === "verify" ? { budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60), retry: !!opts.retry, enrich: opts.enrich !== false } : {};
   const r = await env.DB.prepare("INSERT INTO jobs (kind, status, options, created, flow_id) VALUES (?, 'queued', ?, ?, ?)")
     .bind(kind, JSON.stringify(o), now(), flowId).run();
   await addEvent(env, kind === "verify" ? "Email check queued for this PC" : "Port 25 test queued for this PC");
@@ -447,7 +447,7 @@ async function startFlow(env, opts) {
   if (await activeFlow(env)) throw new HttpError(409, "A full flow is already running.");
   const o = {
     max_domains: clampInt(opts.max_domains, 1, 5000, 300), batch_size: clampInt(opts.batch_size, 5, 200, 30),
-    budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60), retry: !!opts.retry,
+    budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60), retry: !!opts.retry, enrich: opts.enrich !== false,
   };
   const t = now();
   const r = await env.DB.prepare("INSERT INTO flows (stage, options, created, updated) VALUES ('harvesting', ?, ?, ?)")

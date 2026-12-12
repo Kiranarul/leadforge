@@ -79,7 +79,7 @@ function toast(msg, bad = false) {
   setTimeout(() => t.remove(), bad ? 9000 : 6000);
 }
 function opts() {
-  return { max_domains: +$("#maxDomains").value || 300, batch_size: +$("#batchSize").value || 30, budget_minutes: +$("#budget").value || 60, retry: $("#retry").checked };
+  return { max_domains: +$("#maxDomains").value || 300, batch_size: +$("#batchSize").value || 30, budget_minutes: +$("#budget").value || 60, retry: $("#retry").checked, enrich: $("#enrich").checked };
 }
 function harvestPlan(n, bs, L) {
   const batches = Math.max(1, Math.ceil(n / bs)), per = Math.ceil(n / batches);

@@ -41,13 +41,14 @@ except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import enrich  # noqa: E402  (takes this module as an argument; it never imports leadforge)
 import phones  # noqa: E402
 import sources  # noqa: E402
 from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -154,6 +155,10 @@ PATTERNS = {
     "first_last": lambda f, l: f"{f}_{l}",
     "firstl": lambda f, l: f"{f}{l[0]}",
     "last.first": lambda f, l: f"{l}.{f}",
+    # Formats Hunter reports that the list above missed; only used once learned for a domain.
+    "first-last": lambda f, l: f"{f}-{l}",
+    "lastf": lambda f, l: f"{l}{f[0]}",
+    "last": lambda f, l: l,
 }
 ORDER_IN = ("first.last", "first", "firstlast", "flast", "f.last", "first_last")
 ORDER_DEFAULT = ("f.last", "first.last", "flast", "first", "firstlast", "first_last")
@@ -1660,7 +1665,7 @@ def merge_outputs(out_dir: str | Path, sources: list[Path]) -> dict[str, int]:
 # --------------------------------------------------------------------------
 # Verify-only mode: check rows a harvest-only run left unverified
 # --------------------------------------------------------------------------
-GUESSED_RE = re.compile(r"email=guessed:([a-z_.]+)")
+GUESSED_RE = re.compile(r"email=guessed:([a-z_.-]+)")
 
 
 def person_key(r: dict) -> tuple:
@@ -1953,6 +1958,54 @@ def cmd_verify(args) -> int:
     return 0
 
 
+def enrich_domains(args, out: Path) -> list[str]:
+    """Companies to enrich: --domains when given, else everything harvested (done.txt)."""
+    if args.domains:
+        return load_domains(args.domains)
+    return sorted(Outputs(out).read_done()) if out.exists() else []
+
+
+def cmd_enrich(args) -> int:
+    out = Path(args.out)
+    if not (out / "people.csv").exists() and not args.domains:
+        log("Enrich: no people.csv and no --domains yet; run a harvest first.")
+        return 0
+    Outputs(out).ensure()
+    keys = {}
+    for name, on in (("APOLLO_API_KEY", not args.no_apollo), ("HUNTER_API_KEY", not args.no_hunter)):
+        k = enrich.load_key(name) if on else ""
+        if k:
+            _add_redaction(k)
+            keys[name] = k
+    if not keys:
+        log("Enrich skipped: neither APOLLO_API_KEY nor HUNTER_API_KEY is set (see README > Free API enrichment).")
+        return 0
+    state = enrich.State(out / enrich.STATE_FILE)
+    opts = enrich.Options(
+        apollo_credits=args.apollo_credits, apollo_reveals_per_domain=args.apollo_reveals_per_domain,
+        apollo_max_searches=args.apollo_max_searches,
+        apollo_titles=[t.strip() for t in (args.apollo_titles or "").split(",") if t.strip()],
+        hunter_credits=args.hunter_credits, hunter_max_searches=args.hunter_max_searches,
+        refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
+        budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
+    apollo = enrich.Apollo(keys["APOLLO_API_KEY"]) if "APOLLO_API_KEY" in keys else None
+    hunter = enrich.Hunter(keys["HUNTER_API_KEY"]) if "HUNTER_API_KEY" in keys else None
+    domains = enrich_domains(args, out)
+    log(f"LeadForge {VERSION}: enrich {len(domains)} compan(ies) with "
+        + " and ".join(n for n, c in (("Apollo", apollo), ("Hunter", hunter)) if c)
+        + ("; free calls only (--no-credits)" if args.no_credits else ""))
+    res = enrich.run(sys.modules[__name__], out, domains, opts, apollo, hunter, state, log=log)
+    counts = enrich.merge(sys.modules[__name__], out, res, res.patterns)
+    for s in res.stops:
+        log(s)
+    u = state.usage()
+    log(f"Enrich finished: {counts['added']} new row(s), {counts['updated']} improved, "
+        f"{counts['reguessed']} re-guessed with a learned email format; "
+        f"Apollo {u['apollo_credits']}/{opts.apollo_credits} credits and {u['apollo_searches']} searches this month, "
+        f"Hunter {u['hunter_credits']:g}/{opts.hunter_credits} credits this month.")
+    return 0
+
+
 def cmd_plan(args) -> int:
     done = Outputs(args.out).read_done() if Path(args.out).exists() else set()
     batches = plan_batches(load_domains(args.domains), done, args.max_domains, args.batch_size)
@@ -2075,6 +2128,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="verify-only: SMTP-check unverified rows already in --out (needs --force-smtp or a proxy)")
     p.add_argument("--retry-unverified", action="store_true",
                    help="--verify-pending: also retry rows tried before that stayed unverified")
+    en = p.add_argument_group("free API enrichment (--enrich)")
+    en.add_argument("--enrich", action="store_true",
+                    help="enrich-only: add people from Apollo and Hunter free quotas to --out "
+                         "(keys: APOLLO_API_KEY / HUNTER_API_KEY or *_FILE)")
+    en.add_argument("--no-credits", action="store_true",
+                    help="--enrich: free calls only (Apollo people search); no reveals, no Hunter searches")
+    en.add_argument("--no-apollo", action="store_true", help="--enrich: skip Apollo")
+    en.add_argument("--no-hunter", action="store_true", help="--enrich: skip Hunter")
+    en.add_argument("--apollo-credits", type=int, default=enrich.APOLLO_FREE_CREDITS,
+                    help=f"Apollo credits to use per calendar month (default {enrich.APOLLO_FREE_CREDITS}, the free plan)")
+    en.add_argument("--apollo-reveals-per-domain", type=int, default=2,
+                    help="Apollo emails revealed per company (default 2)")
+    en.add_argument("--apollo-max-searches", type=int, default=150,
+                    help="Apollo people searches per run (default 150; free limit 200 an hour)")
+    en.add_argument("--apollo-titles", metavar="A,B",
+                    help="Apollo: search these job titles instead of senior roles")
+    en.add_argument("--hunter-credits", type=int, default=enrich.HUNTER_FREE_CREDITS,
+                    help=f"Hunter credits to use per calendar month (default {enrich.HUNTER_FREE_CREDITS})")
+    en.add_argument("--hunter-max-searches", type=int, default=50, help="Hunter searches per run (default 50)")
+    en.add_argument("--enrich-refresh-days", type=int, default=90,
+                    help="search a company again after this many days (default 90)")
     return p
 
 
@@ -2085,6 +2159,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_selftest(args)
     if args.merge_from:
         return cmd_merge(args)
+    if args.enrich:
+        for n in ("apollo_credits", "apollo_reveals_per_domain", "apollo_max_searches",
+                  "hunter_credits", "hunter_max_searches"):
+            if getattr(args, n) < 0:
+                parser.error(f"--{n.replace('_', '-')} cannot be negative")
+        if args.apollo_reveals_per_domain > enrich.REVEAL_BATCH:
+            parser.error(f"--apollo-reveals-per-domain is at most {enrich.REVEAL_BATCH}")
+        if args.enrich_refresh_days < 1:
+            parser.error("--enrich-refresh-days must be at least 1")
+        return cmd_enrich(args)
     if args.verify_pending:
         if args.no_smtp:
             parser.error("--verify-pending cannot be combined with --no-smtp")
