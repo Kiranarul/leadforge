@@ -2043,6 +2043,24 @@ def cmd_enrich(args) -> int:
     return 0
 
 
+def cmd_quota(args) -> int:
+    """One QUOTA_JSON line for the PC agent / dashboard. Keys are read like --enrich and never printed."""
+    import quota
+    keys = {}
+    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY"):
+        k = enrich.load_key(name)
+        if k:
+            _add_redaction(k)
+        keys[name] = k
+    rep = quota.report(Path(args.out), keys, cdp_url=args.cdp_url)
+    line = "QUOTA_JSON " + json.dumps(rep, separators=(",", ":"))
+    for k in keys.values():
+        if k and k in line:                       # belt and braces: never print a key
+            line = line.replace(k, "[redacted]")
+    print(line, flush=True)
+    return 0
+
+
 def parse_tools(value: str | None) -> list[str]:
     names = [t.strip().lower() for t in (value or ",".join(collect.TOOLS)).split(",") if t.strip()]
     bad = [n for n in names if n not in collect.TOOLS]
@@ -2214,10 +2232,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="--verify-pending: also retry rows tried before that stayed unverified")
     en = p.add_argument_group("free API enrichment (--enrich)")
     en.add_argument("--enrich", action="store_true",
-                    help="enrich-only: add people from Apollo and Hunter free quotas to --out "
-                         "(keys: APOLLO_API_KEY / HUNTER_API_KEY or *_FILE)")
+                    help="enrich-only: add people from the free Hunter, GetProspect and Lusha quotas "
+                         "(and Apollo on a paid plan) to --out (keys: HUNTER_API_KEY, GETPROSPECT_API_KEY, "
+                         "LUSHA_API_KEY, APOLLO_API_KEY or *_FILE)")
+    en.add_argument("--quota", action="store_true",
+                    help="print each lead source's free limits and this month's use as one QUOTA_JSON line "
+                         "(free balance calls only; no credits spent)")
     en.add_argument("--no-credits", action="store_true",
-                    help="--enrich: free calls only (Apollo people search); no reveals, no Hunter searches")
+                    help="--enrich: free calls only (Apollo / GetProspect people search); no reveals, "
+                         "no Hunter searches, no Lusha calls")
     en.add_argument("--no-apollo", action="store_true", help="--enrich: skip Apollo")
     en.add_argument("--no-hunter", action="store_true", help="--enrich: skip Hunter")
     en.add_argument("--no-getprospect", action="store_true", help="--enrich: skip GetProspect")
@@ -2270,6 +2293,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_selftest(args)
     if args.merge_from:
         return cmd_merge(args)
+    if args.quota:
+        return cmd_quota(args)
     if args.enrich:
         for n in ("apollo_credits", "apollo_reveals_per_domain", "apollo_max_searches",
                   "hunter_credits", "hunter_max_searches", "api_reveals_per_domain",

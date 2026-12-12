@@ -194,7 +194,7 @@ async function dataStats(env, force = false) {
   const cached = await kvGet(env, "stats");
   let sha = headMemo.sha;
   if (force || !sha || Date.now() - headMemo.at > 8000) { sha = await dataHead(env); headMemo = { sha, at: Date.now() }; }
-  if (!force && cached && cached.sha === sha) return cached;
+  if (!force && cached && cached.sha === sha && cached.v === 2) return cached;
 
   const names = ["domains.txt", "out/done.txt", "out/people.csv", "out/valid.csv", "out/catchall.csv", "out/review.csv", "out/new-leads.csv",
     "out/company.csv", "out/unbound.csv"];
@@ -207,10 +207,17 @@ async function dataStats(env, force = false) {
   const rows = parseCSV(people);
   const h = rows[0] || [];
   const [si, vi, ei, di, tri] = ["status", "verified_at", "email", "domain", "tier"].map((k) => h.indexOf(k));
+  const [fi, li, tti, sri] = ["first", "last", "title", "source"].map((k) => h.indexOf(k));
   const byStatus = {}; let toVerify = 0; let tried = 0; const vdom = new Set(); const tiers = {};
+  const sources = {}; let useful = 0;
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i]; const st = r[si] || "";
     byStatus[st] = (byStatus[st] || 0) + 1;
+    // "useful" = a named person with a job title and an email address
+    const isUseful = !!(r[ei] && r[fi] && r[li] && !r[li].includes("*") && r[tti]);
+    if (isUseful) useful++;
+    const s = sources[sourceOf(r[sri])] ||= { people: 0, email: 0, valid: 0, useful: 0 };
+    s.people++; if (r[ei]) s.email++; if (st === "valid") s.valid++; if (isUseful) s.useful++;
     if (tri >= 0 && r[tri]) tiers[r[tri]] = (tiers[r[tri]] || 0) + 1;
     if (st === "unverified" && r[ei] && r[di]) {
       if (r[vi]) tried++; else { toVerify++; vdom.add(r[di].toLowerCase()); }
@@ -220,16 +227,52 @@ async function dataStats(env, force = false) {
   const commits = (await cr.json()).map((c) => ({ sha: c.sha.slice(0, 7), msg: c.commit.message.split("\n")[0].slice(0, 90), ts: iso(c.commit.committer.date) }));
 
   const stats = {
-    sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
+    v: 2, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
     people_status: byStatus, to_verify_rows: toVerify, to_verify_domains: vdom.size, tried_inconclusive: tried,
     files: { "people.csv": Math.max(0, rows.length - 1), "valid.csv": countRows(valid), "catchall.csv": countRows(catchall),
       "review.csv": countRows(review), "new-leads.csv": countRows(newLeads),
       "company.csv": countRows(company), "unbound.csv": countRows(unbound) },
     phone_tiers: tiers,
+    sources, useful,
     commits,
   };
   await kvPut(env, "stats", stats);
   return stats;
+}
+
+// Which tool found a row, from its `source` column (earliest provider tag wins; none = the website crawl).
+const SOURCE_TAGS = ["hunter:", "getprospect:", "lusha:", "apollo-web:", "contactout-web:", "apollo:"];
+function sourceOf(s) {
+  s = (s || "").toLowerCase();
+  let best = "website", at = Infinity;
+  for (const tag of SOURCE_TAGS) {
+    const re = new RegExp(`(^|[;\\s])${tag.replace("-", "\\-")}`);
+    const m = re.exec(s);
+    if (m && m.index < at) { at = m.index; best = tag.slice(0, -1); }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- tool limits (sent by the PC agent)
+const QUOTA_STATUS = ["ready", "exhausted", "paused", "no_key", "paid_plan", "chrome_closed", "error"];
+function cleanQuota(q) {
+  const n = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.round(Number(v)) : null);
+  const s = (v, k = 80) => String(v ?? "").slice(0, k);
+  const tools = (Array.isArray(q && q.tools) ? q.tools : []).slice(0, 12).map((t) => ({
+    name: s(t.name, 30), label: s(t.label, 40), kind: t.kind === "browser" ? "browser" : "api", unit: s(t.unit, 20),
+    status: QUOTA_STATUS.includes(t.status) ? t.status : "error", used: n(t.used), cap: n(t.cap), left: n(t.left),
+    resets: s(t.resets, 10), note: s(t.note, 160), searches_today: n(t.searches_today), searches_day_cap: n(t.searches_day_cap),
+    searches_month: n(t.searches_month), searches_month_cap: n(t.searches_month_cap),
+  }));
+  return { checked: s(q && q.checked, 25), month: s(q && q.month, 7), tools };
+}
+async function requestQuota(env) {
+  const q = (await kvGet(env, "quota")) || {};
+  const req = (await kvGet(env, "quota_req")) || 0;
+  if (req > (q.at || 0) && now() - req < 120) return { queued: true };     // already asked, not answered yet
+  if (q.at && now() - q.at < 60) return { fresh: true };                  // just checked
+  await kvPut(env, "quota_req", now());
+  return { queued: true };
 }
 
 // ---------------------------------------------------------------- estimates
@@ -638,6 +681,8 @@ async function status(env) {
     }
   }
   out.flow = flow;
+  out.quota = (await kvGet(env, "quota")) || null;
+  out.quota_req = (await kvGet(env, "quota_req")) || 0;
   try { out.finder = await lastSearch(env); } catch (e) { out.errors.finder = e.message; }
   out.ai = !!env.AI;
   out.events = (await env.DB.prepare("SELECT ts, text FROM events ORDER BY id DESC LIMIT 30").all()).results;
@@ -663,6 +708,7 @@ async function api(req, env, url) {
   if (p === "/api/flow" && m === "POST") return json(await startFlow(env, body));
   if (p === "/api/flow/cancel" && m === "POST") return json(await cancelFlow(env));
   if (p === "/api/leads" && m === "GET") return json(await leads(env, url));
+  if (p === "/api/quota/refresh" && m === "POST") return json(await requestQuota(env));
   if (p === "/api/download" && m === "GET") return download(env, url);
   throw new HttpError(404, "Not found");
 }
@@ -688,7 +734,11 @@ async function agentApi(req, env, url) {
     }
     try { await advanceFlow(env); } catch (e) { console.error("advanceFlow", e.message); }
     const job = await env.DB.prepare("SELECT * FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1").first();
-    if (!job) return json({});
+    if (!job) {
+      const q = (await kvGet(env, "quota")) || {};
+      const req = (await kvGet(env, "quota_req")) || 0;
+      return json(req > (q.at || 0) ? { quota_refresh: true } : {});
+    }
     if (job.kind === "verify") {
       try {
         const runs = await listRuns(env, 3);
@@ -699,6 +749,13 @@ async function agentApi(req, env, url) {
       .bind(t, JSON.stringify({ phase: "Starting" }), job.id).run();
     await addEvent(env, `${job.kind === "verify" ? "Email check" : "Port 25 test"} started on ${agent.host || "the PC"}`);
     return json({ job: { id: job.id, kind: job.kind, options: JSON.parse(job.options || "{}") } });
+  }
+
+  if (url.pathname === "/api/agent/quota") {
+    const prev = (await kvGet(env, "quota")) || {};
+    if (body.quota) await kvPut(env, "quota", { at: t, report: cleanQuota(body.quota), error: null });
+    else await kvPut(env, "quota", { ...prev, at: t, error: String(body.error || "limits check failed").slice(0, 160) });
+    return json({ ok: true });
   }
 
   if (url.pathname === "/api/agent/progress") {

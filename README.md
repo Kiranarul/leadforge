@@ -74,6 +74,7 @@ python -m pip install pytest && python -m pytest -q tests
 | `--api-reveals-per-domain N` | GetProspect / Lusha emails revealed per company, default 1, max 10. |
 | `--getprospect-reveals-per-month N`, `--lusha-reveals-per-month N` | Emails revealed per calendar month, default GetProspect 50 (its free plan), Lusha 20 (the other 20 of its 40 free credits pay for searches). Never above the live balance. |
 | `--enrich-refresh-days N` | Search a company again after N days, default 90. Also used by `--collect`. |
+| `--quota` | Limits-only (added in 1.4.0, with the dashboard card): prints one `QUOTA_JSON {...}` line with each lead source's status (ready, used up, paused for today, no key, needs paid plan, Chrome not open, problem), what LeadForge used this month, what the tool says is left and the reset date. Uses free balance calls only (Hunter `/account`, GetProspect `/v2/credits`, Lusha `/v3/account/usage`), never searches or reveals, never saves state and never prints a key. The PC agent sends it to the dashboard. |
 | `--collect` | Collect-only (added in 1.3.0): no crawling. Adds people from **your** signed-in Apollo and ContactOut accounts in the collector Chrome, for the domains in `--domains` (default: every finished domain in `done.txt`). Skips cleanly when that Chrome is not running. Uses `--no-credits`, `--budget-minutes` and `--enrich-refresh-days`. See [Browser collectors](#browser-collectors). |
 | `--collect-tools A,B` | Sites to use, from `apollo,contactout`. Default both. |
 | `--cdp-url URL` | DevTools address of the collector Chrome, default `http://127.0.0.1:9222` (or `LEADFORGE_CDP_URL`). |
@@ -210,6 +211,16 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
   ETA and the live log, can cancel. A port-25 self-test button is included.
 * **Run full flow**: harvest, then the email check starts automatically when the run
   succeeds. The flow advances on every status poll (no cron).
+* **Lead sources & free limits** (overview page): one row per source (company websites,
+  Hunter, GetProspect, Lusha, Apollo API, Apollo and ContactOut in the browser) with its
+  status, use this month against LeadForge's cap, what the tool itself says is left, and the
+  people, emails and **useful leads** each source has added. A useful lead has a full name
+  (no hidden surname), a job title and an email. The PC agent (1.1.0) runs `--quota` when it
+  starts, after every job, every 6 hours and when you press **Check limits now**, and posts the
+  result to `/api/agent/quota`. Nothing needs doing when a tool runs out: every run skips a
+  used-up or paused tool and carries on with the others, and the tool comes back by itself on
+  its reset date (the 1st of the month, or tomorrow for a daily limit). Lead counts per source
+  come from the `source` column of `people.csv`.
 * **Leads**: counts, searchable preview of each CSV, download.
 * **Estimates** start from defaults (7 s per domain per batch to harvest, with 8 sites crawled
   at once, and 15 s per domain to check) and are re-learned from the slowest batch of every
@@ -861,6 +872,11 @@ format learning, phone numbers and personal emails dropped, the key sent only in
 and never logged, `--no-credits` (GetProspect searches only, Lusha skipped), zero credits,
 HTTP 402, short versus plan-limit 429s, GetProspect's "searching" retry, Lusha's low daily
 window, the daily and monthly search caps, and a CLI run with only these two keys.
+
+`tests/test_quota.py` covers `--quota` with fake clients (no network): every source listed,
+no calls without keys, zero credits and reached caps shown as used up, Lusha's daily stop
+shown as paused, errors reported without the key, read-only state, and the one-line
+`QUOTA_JSON` output with keys redacted.
 
 ## Roadmap
 

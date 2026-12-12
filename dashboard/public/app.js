@@ -135,6 +135,11 @@ $("#verifyBtn").addEventListener("click", (e) => act(e.currentTarget, () => call
 $("#verifyCancelBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/verify/cancel", { method: "POST" }), "Cancel requested."));
 $("#selftestBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/selftest", { method: "POST" }), "Port 25 test queued for this PC."));
 $("#refreshBtn").addEventListener("click", (e) => act(e.currentTarget, () => call("/api/refresh", { method: "POST" })));
+$("#quotaBtn").addEventListener("click", (e) => act(e.currentTarget, async () => {
+  const r = await call("/api/quota/refresh", { method: "POST" });
+  toast(r.fresh ? "Limits were checked less than a minute ago." :
+    S && S.verify.agent.online ? "Asked the PC agent to check the limits. This takes under a minute." : "The PC agent is offline. Limits will update when it is back.");
+}));
 $("#saveDomainsBtn").addEventListener("click", (e) => act(e.currentTarget, async () => {
   const r = await call("/api/domains", { method: "PUT", body: { text: $("#domainsText").value, sha: $("#domainsText").dataset.sha || null } });
   $("#domainsMsg").textContent = `Saved ${r.domains} domain(s)${r.invalid ? `, ${r.invalid} line(s) ignored (not a domain)` : ""}.`;
@@ -161,7 +166,7 @@ async function load() {
     if (!$("#app").classList.contains("hidden")) toast(e.message, true);
   }
   const active = S && ((S.harvest && S.harvest.active) || (S.verify.job && ["queued", "running"].includes(S.verify.job.status)) ||
-    (S.flow && ["harvesting", "verifying"].includes(S.flow.stage)));
+    (S.flow && ["harvesting", "verifying"].includes(S.flow.stage)) || quotaPending());
   if (!$("#app").classList.contains("hidden")) timer = setTimeout(load, active ? 5000 : 20000);
 }
 async function loadDomains(force = false) {
@@ -185,7 +190,45 @@ function render() {
   const d = S.data;
   $("#navDomains").textContent = d && d.pending_domains ? String(d.pending_domains) : "";
   $("#navLeads").textContent = d && d.files["valid.csv"] ? String(d.files["valid.csv"]) : "";
-  renderKpis(); renderPipeline(); renderDomainStats(); renderHarvest(); renderVerify(); renderEvents(); renderCounts();
+  renderKpis(); renderPipeline(); renderQuota(); renderDomainStats(); renderHarvest(); renderVerify(); renderEvents(); renderCounts();
+}
+
+// ------------------------------------------------------------------ lead sources & free limits
+function quotaPending() {
+  if (!S || !S.quota_req) return false;
+  const at = (S.quota && S.quota.at) || 0;
+  return S.quota_req > at && nowS() - S.quota_req < 180;
+}
+const Q_STATUS = {
+  ready: ["ok", "Ready"], exhausted: ["bad", "Used up, skipped"], paused: ["warn", "Paused for today"], no_key: ["", "No key"],
+  paid_plan: ["warn", "Needs paid plan"], chrome_closed: ["", "Chrome not open"], error: ["bad", "Problem"],
+};
+function renderQuota() {
+  const q = S.quota, rep = q && q.report, src = (S.data && S.data.sources) || {};
+  const pend = quotaPending();
+  $("#quotaBtn").disabled = busy || pend;
+  $("#quotaState").textContent = pend ? "Checking the limits on the PC…" :
+    q && q.at ? `Checked ${when(q.at)} by the PC agent${q.error ? " · last check failed: " + q.error : ""}` :
+    "Not checked yet. The PC agent checks at start, after every run and every 6 hours.";
+  const head = el("tr", {}, ...["Source", "Status", "Used this month", "Left", "Leads found", "With email", "Useful", "Notes"].map((h) => el("th", { text: h })));
+  const leadCells = (key) => {
+    const s = src[key] || {};
+    return [el("td", { text: num(s.people || 0) }), el("td", { text: num(s.email || 0) }), el("td", {}, el("b", { text: num(s.useful || 0) }))];
+  };
+  const rows = [el("tr", {}, el("td", { text: "Company websites (crawl)" }), el("td", {}, el("span", { class: "chip ok", text: "Always on" })),
+    el("td", { text: "no limit" }), el("td", { text: "—" }), ...leadCells("website"),
+    el("td", { class: "muted small", text: "Names and emails the company publishes on its own site." }))];
+  for (const t of (rep && rep.tools) || []) {
+    const [cls, label] = Q_STATUS[t.status] || ["", t.status];
+    let used = t.cap != null ? `${num(t.used)} / ${num(t.cap)} ${t.unit || ""}` : t.used ? num(t.used) : "—";
+    if (t.searches_month_cap != null) used += ` · searches ${num(t.searches_month)} / ${num(t.searches_month_cap)}`;
+    if (t.searches_day_cap != null) used += ` · today ${num(t.searches_today)} / ${num(t.searches_day_cap)}`;
+    const back = t.status === "paused" ? " Back tomorrow." : t.status === "exhausted" && t.resets ? ` Back on ${t.resets}.` : "";
+    rows.push(el("tr", {}, el("td", { text: t.label || t.name }), el("td", {}, el("span", { class: "chip " + cls, text: label })),
+      el("td", { text: used }), el("td", { text: t.left != null ? num(t.left) : "—" }), ...leadCells(t.name),
+      el("td", { class: "muted small", text: (t.note || "") + back })));
+  }
+  fill($("#quotaTable"), el("thead", {}, head), el("tbody", {}, ...rows));
 }
 function setPill(sel, cls, text) { const p = $(sel); p.className = "pill " + cls; p.textContent = text; p.title = text; }
 function renderBanner() {
@@ -208,6 +251,7 @@ function renderKpis() {
   if (!d) return fill($("#kpis"));
   fill($("#kpis"), kpi(d.domains, "domains in list", "#6366f1"), kpi(d.pending_domains, "waiting to harvest", "#fbbf24"),
     kpi(d.done, "domains harvested", "#818cf8"), kpi(d.files["people.csv"], "people found", "#22d3ee"),
+    kpi(d.useful, "useful leads (name, title, email)", "#a78bfa"),
     kpi(d.files["valid.csv"], "valid emails", "#34d399"), kpi(d.files["catchall.csv"], "catch-all emails", "#f59e0b"));
 }
 function setStep(id, cls, status, detail, pct) {

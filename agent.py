@@ -10,6 +10,9 @@ Config (agent.config.json next to this file, git-ignored):
 "key_files" is optional and read by verify-local.ps1 (free enrichment). Supported names:
 APOLLO_API_KEY, HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY.
 The dashboard's "collect" option adds -Collect (browser collectors; needs start-collector-chrome.cmd).
+The agent also reports each lead source's free limits (leadforge.py --quota: free balance calls only)
+at start, after every job, every 6 hours and when the dashboard asks. "data_dir" (optional) is the
+private data repo, default ../leadforge-data.
 """
 from __future__ import annotations
 
@@ -27,11 +30,13 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = Path(__file__).resolve().parent
 POLL_S = 15
 PUSH_S = 3
 LOG_LINES = 80
+QUOTA_EVERY_S = 6 * 3600
+QUOTA_KEYS = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY")
 PENDING_RE = re.compile(r"Verify-only: (\d+) row\(s\) pending across (\d+) domain")
 PROGRESS_RE = re.compile(r"^PROGRESS (\d+)/(\d+)")
 FINISHED_RE = re.compile(r"^(Verify-only finished: .*|STOPPED: .*|Nothing changed\. Done\.|Done\..*)$")
@@ -41,9 +46,13 @@ def say(msg: str) -> None:
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-def load_config() -> tuple[str, str]:
+def read_config() -> dict:
     cfg_path = HERE / "agent.config.json"
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    return json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+
+
+def load_config() -> tuple[str, str]:
+    cfg = read_config()
     url = (os.environ.get("LEADFORGE_DASHBOARD_URL") or cfg.get("url") or "").rstrip("/")
     token_file = os.environ.get("LEADFORGE_AGENT_TOKEN_FILE") or cfg.get("token_file") or ""
     if not url or not token_file or not Path(token_file).exists():
@@ -145,6 +154,41 @@ def run_job(client: Client, job: dict) -> None:
         time.sleep(PUSH_S)
 
 
+def python_exe() -> str:
+    venv = HERE.parent / ".venv-leadforge" / "Scripts" / "python.exe"
+    return str(venv if venv.exists() else sys.executable)
+
+
+def quota_env() -> dict:
+    """Key FILE paths from agent.config.json (the keys themselves are never read here)."""
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    files = read_config().get("key_files") or {}
+    for name in QUOTA_KEYS:
+        path = files.get(name)
+        if path and Path(path).exists() and not env.get(name) and not env.get(name + "_FILE"):
+            env[name + "_FILE"] = str(path)
+    return env
+
+
+def refresh_quota(client: Client) -> None:
+    """Run leadforge.py --quota and send the result (no keys in it) to the dashboard."""
+    out = Path(read_config().get("data_dir") or HERE.parent / "leadforge-data") / "out"
+    body: dict = {}
+    try:
+        r = subprocess.run([python_exe(), "-u", str(HERE / "leadforge.py"), "--quota", "--out", str(out)],
+                           cwd=HERE, env=quota_env(), capture_output=True, timeout=120,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        line = next((x for x in r.stdout.decode("utf-8", "replace").splitlines() if x.startswith("QUOTA_JSON ")), "")
+        body = {"quota": json.loads(line[len("QUOTA_JSON "):])} if line else {"error": f"limits check failed (exit {r.returncode})"}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        body = {"error": f"limits check failed ({type(e).__name__})"}
+    try:
+        client.post("/api/agent/quota", body)
+        say("limits sent to the dashboard" if "quota" in body else body["error"])
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        say(f"could not send limits ({type(e).__name__})")
+
+
 def main() -> None:
     try:   # one agent per PC
         guard = socket.socket()
@@ -156,14 +200,24 @@ def main() -> None:
     say(f"LeadForge agent {VERSION} connected to {url}. Leave this window open; Ctrl+C to stop.")
     hello = {"host": platform.node(), "version": VERSION}
     errors = 0
+    last_quota = 0.0
     while True:
         try:
+            if time.monotonic() - last_quota > QUOTA_EVERY_S or not last_quota:
+                last_quota = time.monotonic()
+                refresh_quota(client)
             resp = client.post("/api/agent/poll", hello)
             if errors:
                 say("dashboard reachable again")
             errors = 0
             if job := resp.get("job"):
                 run_job(client, job)
+                last_quota = time.monotonic()
+                refresh_quota(client)       # credits changed during the run
+                continue
+            if resp.get("quota_refresh"):
+                last_quota = time.monotonic()
+                refresh_quota(client)
                 continue
         except urllib.error.HTTPError as e:
             errors += 1
