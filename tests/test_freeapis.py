@@ -347,3 +347,35 @@ def test_cli_no_free_api_flags_skip_them(tmp_path, monkeypatch):
     write_people(out)
     assert lf.main(["--enrich", "--out", str(out), "--no-getprospect", "--no-lusha"]) == 0
     assert not (out / enrich.STATE_FILE).exists()
+
+
+# --------------------------------------------------------------------------
+# Shared people pass (collect.py)
+# --------------------------------------------------------------------------
+def test_state_keeps_collect_section(tmp_path):
+    s = enrich.State(tmp_path / "s.json")
+    collect.tool_state(s, "getprospect")["searched"]["acme.com"] = "2026-01-01"
+    s.save()
+    again = enrich.State(tmp_path / "s.json")
+    assert again.data["collect"]["getprospect"]["searched"] == {"acme.com": "2026-01-01"}
+
+
+def test_hidden_surname_guessed_when_format_needs_only_initial():
+    p = collect.Person("lusha", "l9", "Tyler", "B.", "CRO", surname_hidden=True)
+    target, row = collect.name_row(lf, "acme.com", p, "Acme", "firstl")
+    assert target == "people" and row["email"] == "tylerb@acme.com"
+    target, row = collect.name_row(lf, "acme.com", p, "Acme", "first.last")
+    assert target == "review" and row["status"] == "name_only"
+
+
+def test_revealed_email_improves_existing_guess(tmp_path):
+    out = tmp_path / "out"
+    write_people(out, [dict(email="s.lee@acme.com", first="Sam", last="Lee", company="Acme", domain="acme.com",
+                            status="unverified", confidence=0.6, source="website; email=guessed:f.last")])
+    p = collect.Person("getprospect", "g7", "Sam", "Lee", "Head of Security")
+    row, learned = collect.reveal_row(lf, "acme.com", p, {"emails": [("sam.lee@acme.com", "valid", False)]}, "Acme")
+    assert learned == "first.last"
+    counts = enrich.merge(lf, out, enrich.Result(new=[row]), {})
+    assert counts["updated"] == 1
+    r = lf.read_csv_rows(out / "people.csv")[0]
+    assert r["email"] == "sam.lee@acme.com" and "email=getprospect:valid" in r["source"]

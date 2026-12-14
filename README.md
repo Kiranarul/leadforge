@@ -14,9 +14,9 @@ It **never sends email**. It uses no paid services and no database. It does not 
 LinkedIn or Google. The crawl itself needs no API keys; since 1.2.0 an optional
 `--enrich` step can add people from the **free** API quotas of Hunter, GetProspect and Lusha
 when you give it your own keys (see [Free API enrichment](#free-api-enrichment)).
-Since 1.3.0 an optional, off-by-default `--collect` step can also use **your own signed-in
-Apollo and ContactOut web accounts**, inside their free credits, on your PC only (see
-[Browser collectors](#browser-collectors); read its risk note first).
+Since 1.6.0 LeadForge uses **official APIs only**: the browser collectors that drove the
+Apollo and ContactOut web apps (1.3.0 to 1.5.x) were removed, because API calls are more
+reliable, faster and within each tool's terms.
 
 > **Read the [Legal position](#legal-position) and [Before you run this in a public repo](#before-you-run-this-in-a-public-repo)
 > sections before the first run.**
@@ -68,14 +68,8 @@ python -m pip install pytest && python -m pytest -q tests
 | `--hunter-credits N`, `--hunter-max-searches N` | Hunter credits per calendar month (default 50, the free plan) and searches per run (default 50). |
 | `--api-reveals-per-domain N` | GetProspect / Lusha emails revealed per company, default 1, max 10. |
 | `--getprospect-reveals-per-month N`, `--lusha-reveals-per-month N` | Emails revealed per calendar month, default GetProspect 50 (its free plan), Lusha 20 (the other 20 of its 40 free credits pay for searches). Never above the live balance. |
-| `--enrich-refresh-days N` | Search a company again after N days, default 90. Also used by `--collect`. |
-| `--quota` | Limits-only (added in 1.4.0, with the dashboard card): prints one `QUOTA_JSON {...}` line with each lead source's status (ready, used up, paused for today, no key, Chrome not open, problem), what LeadForge used this month, what the tool says is left and the reset date. Uses free balance calls only (Hunter `/account`, GetProspect `/v2/credits`, Lusha `/v3/account/usage`), never searches or reveals, never saves state and never prints a key. The PC agent sends it to the dashboard. |
-| `--collect` | Collect-only (added in 1.3.0): no crawling. Adds people from **your** signed-in Apollo and ContactOut accounts in the collector Chrome, for the domains in `--domains` (default: every finished domain in `done.txt`). Skips cleanly when that Chrome is not running. Uses `--no-credits`, `--budget-minutes` and `--enrich-refresh-days`. See [Browser collectors](#browser-collectors). |
-| `--collect-tools A,B` | Sites to use, from `apollo,contactout`. Default both. |
-| `--cdp-url URL` | DevTools address of the collector Chrome, default `http://127.0.0.1:9222` (or `LEADFORGE_CDP_URL`). |
-| `--collect-searches-per-day N` | Company searches per site per day, default 40. |
-| `--collect-reveals-per-domain N` | Emails unlocked per company per site, default 1. |
-| `--collect-reveals-per-month N` | Emails unlocked per site per calendar month, default Apollo 40, ContactOut 10. Never more than the credits the site shows as left. |
+| `--enrich-refresh-days N` | Search a company again after N days, default 90. |
+| `--quota` | Limits-only (added in 1.4.0, with the dashboard card): prints one `QUOTA_JSON {...}` line with each lead source's status (ready, used up, paused for today, no key, problem), what LeadForge used this month, what the tool says is left and the reset date. Uses free balance calls only (Hunter `/account`, GetProspect `/v2/credits`, Lusha `/v3/account/usage`), never searches or reveals, never saves state and never prints a key. The PC agent sends it to the dashboard. |
 
 Optional environment variables (these are not secrets; in Actions set them as repository **variables**):
 
@@ -90,7 +84,6 @@ Optional environment variables (these are not secrets; in Actions set them as re
 | `HUNTER_API_KEY` / `HUNTER_API_KEY_FILE` | **Secret.** Your free Hunter API key for `--enrich`, or the path of a file holding it. Never printed. |
 | `GETPROSPECT_API_KEY` / `GETPROSPECT_API_KEY_FILE` | **Secret.** Your free GetProspect API key for `--enrich` (Settings, API), or the path of a file holding it. Never printed. |
 | `LUSHA_API_KEY` / `LUSHA_API_KEY_FILE` | **Secret.** Your free Lusha API key for `--enrich` (Settings, API), or the path of a file holding it. Never printed. |
-| `LEADFORGE_CDP_URL` | Default for `--cdp-url`. |
 | `NUMVERIFY_ALLOW_HTTP` | `1` lets the carrier lookup fall back to plain HTTP. The numverify free plan may only offer HTTP, which sends your key unencrypted; LeadForge tries HTTPS first and refuses HTTP unless you set this. |
 | `LEADFORGE_MASK_DOMAINS` | `1` replaces domain names in logs with `d:<10 hex of SHA-256>` and drops error messages that could contain them. The workflow always sets it. |
 
@@ -129,9 +122,7 @@ outbound port 25 (many office and home lines do; check with `--selftest`).
    `[skip ci]` and pushes. If port 25 is blocked, the email check is skipped, any new people
    from enrichment are still committed and pushed, and the script exits 1 with a STOPPED line.
 3. Options: `-NoPush` (commit locally, do not push), `-RetryUnverified`, `-BudgetMinutes N`,
-   `-NoEnrich`, `-EnrichMinutes N` (default 20), `-Collect` (also run the
-   [browser collectors](#browser-collectors) when the collector Chrome is open; off by
-   default), `-CollectMinutes N` (default 30), `-DataDir PATH`, `-Python PATH`.
+   `-NoEnrich`, `-EnrichMinutes N` (default 20), `-DataDir PATH`, `-Python PATH`.
 
 Do not run it while a workflow run is still publishing; the script rebases before pushing,
 but two writers to the same CSV can still conflict. Without a PTR record some providers
@@ -206,7 +197,7 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
 * **Run full flow**: harvest, then the email check starts automatically when the run
   succeeds. The flow advances on every status poll (no cron).
 * **Lead sources & free limits** (overview page): one row per source (company websites,
-  Hunter, GetProspect, Lusha, Apollo and ContactOut in the browser) with its
+  Hunter, GetProspect, Lusha) with its
   status, use this month against LeadForge's cap, what the tool itself says is left, and the
   people, emails and **useful leads** each source has added. A useful lead has a full name
   (no hidden surname), a job title and an email. The PC agent (1.1.0) runs `--quota` when it
@@ -215,22 +206,6 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
   used-up or paused tool and carries on with the others, and the tool comes back by itself on
   its reset date (the 1st of the month, or tomorrow for a daily limit). Lead counts per source
   come from the `source` column of `people.csv`.
-* **Browser** (added with agent 1.2.0): the collector Chrome on your PC, shown live inside the
-  dashboard, so you can sign in to Apollo and ContactOut, look around, or watch a collection
-  run from anywhere. Opening the page asks the PC agent (it checks in every 10 seconds) to start
-  `livebrowser.py`, which starts the collector Chrome if needed (`start-collector-chrome.cmd`),
-  then sends a JPEG of the shown tab and the tab list about once a second to
-  `/api/agent/browser` and replays the clicks, scrolls, keys and pasted text from the page. Tabs,
-  address bar, back, forward, reload, and shortcuts to Apollo and ContactOut are included. The
-  latest picture is one row in D1 (`bframe`); typed input waits in `binput` and is deleted as
-  soon as the PC picks it up (it can include a password you type to sign in). When nobody has
-  looked for 45 seconds (page left or browser tab hidden) the helper stops; Chrome keeps running.
-  The collector Chrome window is kept off-screen (the launcher places it there, and the helper
-  moves any window or popup that appears back off-screen every few seconds), so nothing pops
-  up on the PC's desktop; it still renders normally. Set `LEADFORGE_SHOW_CHROME=1` and run
-  `start-collector-chrome.cmd show` for a normal visible window.
-  Conservative choices: no audio, no file downloads or uploads through the page, about one
-  picture a second (D1 free plan writes), and only http and https addresses.
 * **Leads**: counts, searchable preview of each CSV, download.
 * **Estimates** start from defaults (7 s per domain per batch to harvest, with 8 sites crawled
   at once, and 15 s per domain to check) and are re-learned from the slowest batch of every
@@ -247,7 +222,6 @@ Pieces:
 | Company finder | `dashboard/src/finder.js` | Workers AI binding `AI`, OSM, Wikidata, DoH MX checks |
 | State | Cloudflare D1 `leadforge-dashboard` (`dashboard/schema.sql`) | jobs, flows, events, learned timings, finder searches, candidates, prospects (domain → segment) |
 | PC agent | `agent.py` + `start-agent.cmd` | outbound HTTPS polling only; runs `verify-local.ps1`; one per PC |
-| Live browser | `livebrowser.py` (started by the agent) | Playwright over CDP to the collector Chrome; outbound HTTPS only |
 
 Worker secrets (`wrangler secret put`): `DASH_PASSWORD`, `SESSION_SECRET`, `AGENT_TOKEN`,
 `GH_DATA_TOKEN` (Contents read/write on the data repo), `GH_RUN_TOKEN` (Actions read/write
@@ -465,8 +439,8 @@ sign of a limit.
 | [Lusha](https://docs.lusha.com/) (added in 1.4.0) | 40 credits a month, API included (100 requests a day) | `v3/contacts/prospecting` by company domain and seniority, only people with a known work email, then `v3/contacts/enrich` asking for emails only | Search: 1 credit per page of up to 25 people. Reveal: 1 credit. Phones (5 credits) are never asked for |
 
 Apollo's API was removed in 1.5.0: its free plan refuses people search and email reveal, so
-it only works on a paid plan. Apollo is still available free through the
-[browser collector](#browser-collectors).
+it only works on a paid plan. (A browser collector for Apollo's web app existed from 1.3.0 and
+was removed in 1.6.0; see [API sources only](#api-sources-only).)
 
 Both GetProspect and Lusha were checked with free keys on 2026-12-12: search and reveal work
 on the free plan.
@@ -530,82 +504,25 @@ and only one writer updates the quota file.
 
 | Tool | Why not |
 |---|---|
-| ContactOut | No free API; API access is sold on request only. Since 1.3.0 the [browser collector](#browser-collectors) uses its web app instead |
+| ContactOut | No free API; API access is sold on request only. Its web app was used by a browser collector from 1.3.0 until 1.6.0 removed it |
 | Snov.io, RocketReach, Skrapp, Kaspr | API only on paid plans |
 | Clearbit (HubSpot) | Free tools and free API were shut down |
 | People Data Labs | Free tier hides emails |
 | Tomba, Prospeo | Free API access is unclear or tiny (for example 5 calls a day); can be added later if a usable free API is confirmed |
 
-## Browser collectors
+## API sources only
 
-`--collect` (added in 1.3.0) adds named people from the **web apps** of Apollo and
-ContactOut, using **your own** account in each, inside its **free** credits. It exists
-because neither site gives a free plan API access to people data (Apollo's API returns 403
-on the free plan; ContactOut has no self-serve API).
+Since 1.6.0 LeadForge adds people only through official APIs (Hunter, GetProspect, Lusha)
+and the company's own website. The browser collectors (`--collect`, the dashboard's
+**Browser** page, `livebrowser.py`, `start-collector-chrome.cmd`, `verify-local.ps1
+-Collect` and the Playwright requirement), which drove the Apollo and ContactOut web apps
+from 1.3.0, were removed. Reasons: web apps change without notice and ask for human
+checks, automated use breaches their terms and risks the account, and APIs give the same
+kind of data faster, with clear credit counts.
 
-> **Risk, read first.** Both sites' terms forbid automated use of their web apps. The likely
-> consequence is that the site **suspends your account**. LeadForge keeps the footprint small
-> (below), but it cannot make this allowed. It is off by default everywhere; turn it on only
-> if you accept that risk for your own accounts.
-
-**How it works.** `start-collector-chrome.cmd` opens a separate Chrome, off-screen, with its
-own profile (`%LOCALAPPDATA%\LeadForge\collector-chrome`) and a DevTools port on
-`127.0.0.1:9222` only. You sign into Apollo and ContactOut once through the dashboard's
-**Browser** page and leave it running. `--collect` connects to it with Playwright and, from inside the site's own tab, calls
-the same JSON requests the web app makes when you search by hand, with your session
-cookies. It never types passwords, never stores cookies, and leaves the window open.
-
-**What a run does, per company** (companies with the fewest named people go first):
-
-1. Checks each site is signed in and reads the credits left. A site that is signed out or
-   asks for a human check is skipped for the run, with a message saying what to do.
-2. **Search** (free on both sites): senior people (founder, C-suite, partner, VP, head,
-   director) at the company's domain. People on another domain, and people already in
-   `people.csv` or `review.csv`, are skipped.
-3. **Unlock** (costs credits): at most 1 email per company per site
-   (`--collect-reveals-per-domain`), most senior first, only while the monthly cap
-   (Apollo 40, ContactOut 10) **and** the site's own free credits last. Never with
-   `--no-credits`. Only the work email on the company's domain is kept; personal emails
-   and phone numbers in the answer are dropped, not stored.
-4. An unlocked email teaches LeadForge the company's email format, which re-guesses the
-   other people (same rules as [Free API enrichment](#free-api-enrichment)).
-5. People not unlocked get a guessed email from the known format and start `unverified`.
-   Apollo hides some surnames (like `B.`); those go to `review.csv` as `name_only`, unless
-   the format needs only the initial (`first`, `firstl`).
-
-New rows have `source` values like `apollo-web:search; email=guessed:first.last` or
-`contactout-web:reveal; email=contactout:found`. ContactOut rows keep the LinkedIn address
-that ContactOut shows; LeadForge never opens LinkedIn.
-
-**Guardrails.**
-
-| Guardrail | Value |
-|---|---|
-| Accounts | Your own, one per site. No extra or alias accounts |
-| Pace | One request every 8 to 20 s per site (random), one site at a time per company |
-| Searches | 40 companies per site per day; a company is searched again only after 90 days |
-| Unlocks | 1 per company, 40 a month on Apollo, 10 on ContactOut, never above the credits left |
-| Rate limits | A 429 asking for 120 s or less is waited out once; longer stops that site for the run |
-| Human checks | Never answered. Apollo's Cloudflare check gets one normal page load of the People page (the site's own code may clear it); if it stays, Apollo stops. ContactOut stops at once |
-| Sign-out, refused, out of credits | Stops that site for the run; the other carries on |
-| Where | On your PC only, never in GitHub Actions |
-
-**Setup on the PC that runs `verify-local.ps1`.**
-
-1. `python -m pip install -r requirements-collect.txt` (adds Playwright; no browser
-   download needed, it uses your installed Chrome). `verify-local.ps1 -Collect` does this
-   for you.
-2. Open the dashboard's **Browser** page (it starts the collector Chrome off-screen through
-   the PC agent; double-clicking `start-collector-chrome.cmd` does the same), sign into Apollo
-   and ContactOut there, and leave it running. Only this Chrome is used, not your everyday one.
-3. Run `python leadforge.py --collect --out ..\leadforge-data\out`, or tick **"Use my
-   signed-in Apollo / ContactOut (browser)"** on the dashboard (off by default), which makes
-   the PC agent run `verify-local.ps1 -Collect`. With the window closed, the step is skipped
-   and the rest of the run goes ahead.
-
-Credits and searches are counted in the `collect` part of `out/enrich-state.json`, per
-site, per calendar month (UTC), together with which people were already unlocked (never
-paid for twice).
+Old data stays: rows with `apollo-web:` or `contactout-web:` sources are kept and still
+counted on the dashboard, and the old `apollo` / `contactout` entries under `collect` in
+`out/enrich-state.json` are kept and ignored. The `--collect` flags are now rejected.
 
 ## Resume and idempotency
 
@@ -742,12 +659,10 @@ This is not legal advice.
 * **Company websites** are read politely (robots.txt, low rate, honest User-Agent). That
   still does not create consent to market to the people listed.
 * **LinkedIn**: automated scraping breaches its terms of service. LeadForge does not do
-  it. It only records LinkedIn URLs that the company's own pages link to, or that
-  ContactOut shows, and never opens them.
-* **Apollo and ContactOut web apps**: automated use breaches their terms. The crawl and
-  `--enrich` do not touch them. The optional `--collect` step does, with your own account,
-  slowly and inside free credits; the risk is that the site suspends that account (see
-  [Browser collectors](#browser-collectors)).
+  it. It only records LinkedIn URLs that the company's own pages link to, and never opens
+  them. (Older rows from the removed ContactOut collector may also hold one.)
+* **Apollo and ContactOut web apps**: automated use breaches their terms. Since 1.6.0
+  LeadForge does not touch them at all; it uses official APIs only.
 * **Google search results**: scraping SERPs breaches Google's terms. Use Google's official
   search API instead. LeadForge does neither.
 * **SMTP RCPT probing** is a grey area. Some operators treat it as abuse and blocklist the
@@ -816,13 +731,10 @@ Those obligations sit with whatever system you use to send.
   requests phone numbers or personal emails (each would cost extra credits and is personal
   data), and runs on the PC rather than in public GitHub Actions so keys and quota state stay
   private. Apollo's API was removed in 1.5.0 because its free plan refuses people calls
-  (checked with a free key on 2026-12-12); Apollo is used only through the browser collector.
-* Browser collectors (`--collect`) are off by default, on the CLI, in `verify-local.ps1` and
-  on the dashboard. Their caps sit well below the free plans (Apollo shows about 90 credits
-  a month on a free account; LeadForge uses at most 40), 1 unlock per company, 40 searches
-  a day, 8 to 20 s between requests. They never answer a CAPTCHA or human check, never
-  sign in for you, never use a second account, and keep only work emails on the company's
-  domain.
+  (checked with a free key on 2026-12-12).
+* Browser collectors were removed in 1.6.0 rather than kept off by default: API sources only
+  (Hunter, GetProspect, Lusha) for reliability and to stay within each tool's terms. Old rows
+  and old state entries are kept and ignored, not deleted.
 * GetProspect and Lusha (added in 1.4.0) use their official APIs, not their web apps,
   because both free plans include API access. Their caps sit under the free plans (see
   [Free API enrichment](#free-api-enrichment)), they reveal 1 person per company, never ask
@@ -854,23 +766,17 @@ corrupt state file being harmless, and the removed Apollo API staying gone: a le
 `APOLLO_API_KEY` makes no call, the old `--apollo-*` flags are rejected, and a state file
 from before 1.5.0 still loads with its old data kept.
 
-`tests/test_collect.py` covers `--collect` against a fake browser (no Chrome, no network):
-name splitting, `Retry-After` parsing, Apollo search, unlock and format learning, hidden
-surnames, `--no-credits`, zero credits and the monthly cap never unlocking, a Cloudflare
-check that clears after one page load versus one that stays (stops), signed-out sites,
-people already known being skipped, the daily cap and refresh window, ContactOut keeping
-only the work email, short and long 429 waits, an unlocked email replacing an earlier guess,
-two sites not duplicating a person, and the CLI skipping cleanly when Chrome is not open.
-
 `tests/test_freeapis.py` covers the GetProspect and Lusha clients against a fake HTTP
 session (no network): search filtered to the company's domain, one reveal per company with
 format learning, phone numbers and personal emails dropped, the key sent only in a header
 and never logged, `--no-credits` (GetProspect searches only, Lusha skipped), zero credits,
 HTTP 402, short versus plan-limit 429s, GetProspect's "searching" retry, Lusha's low daily
-window, the daily and monthly search caps, and a CLI run with only these two keys.
+window, the daily and monthly search caps, a CLI run with only these two keys, the state
+kept under `collect`, a hidden surname guessed when the format needs only the initial, and a
+revealed email replacing an earlier guess.
 
 `tests/test_quota.py` covers `--quota` with fake clients (no network): every source listed,
-no calls without keys, no Apollo API row even when an old key is passed, zero credits and
+no calls without keys, no Apollo API row even when an old key is passed, no browser rows, zero credits and
 reached caps shown as used up, Lusha's daily stop shown as paused, errors reported without
 the key, read-only state, and the one-line `QUOTA_JSON` output with keys redacted.
 

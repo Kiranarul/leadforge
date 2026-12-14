@@ -9,7 +9,6 @@ Config (agent.config.json next to this file, git-ignored):
    "key_files": {"HUNTER_API_KEY": "C:/path/to/hunter.txt", "LUSHA_API_KEY": "C:/path/to/lusha.txt"}}
 "key_files" is optional and read by verify-local.ps1 (free enrichment). Supported names:
 HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY.
-The dashboard's "collect" option adds -Collect (browser collectors; needs start-collector-chrome.cmd).
 The agent also reports each lead source's free limits (leadforge.py --quota: free balance calls only)
 at start, after every job, every 6 hours and when the dashboard asks. "data_dir" (optional) is the
 private data repo, default ../leadforge-data.
@@ -30,7 +29,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 HERE = Path(__file__).resolve().parent
 POLL_S = 10
 PUSH_S = 3
@@ -73,22 +72,6 @@ class Client:
             return json.loads(r.read() or b"{}")
 
 
-_browser: subprocess.Popen | None = None
-
-
-def maybe_browser(resp: dict) -> None:
-    """Start the live-browser helper (livebrowser.py) when the dashboard's Browser page is open."""
-    global _browser
-    if not resp.get("browser") or (_browser is not None and _browser.poll() is None):
-        return
-    say("Browser page opened on the dashboard; starting the live view")
-    log = open(HERE / "livebrowser.log", "ab")
-    _browser = subprocess.Popen([python_exe(), "-u", str(HERE / "livebrowser.py")], cwd=HERE,
-                                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    log.close()
-
-
 def kill_tree(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -106,8 +89,6 @@ def build_command(job: dict) -> list[str]:
         cmd.append("-RetryUnverified")
     if opts.get("enrich") is False:     # missing = on (verify-local.ps1 skips it when no keys are set)
         cmd.append("-NoEnrich")
-    if opts.get("collect") is True:     # opt-in: browser collectors in the user's own signed-in Chrome
-        cmd.append("-Collect")
     return cmd
 
 
@@ -155,7 +136,6 @@ def run_job(client: Client, job: dict) -> None:
             body["exit_code"] = code
         try:
             resp = client.post("/api/agent/progress", body)
-            maybe_browser(resp)
             if resp.get("cancel") and not cancelled and not finished:
                 say(f"job {job['id']} cancel requested from the dashboard")
                 cancelled = True
@@ -227,7 +207,6 @@ def main() -> None:
             if errors:
                 say("dashboard reachable again")
             errors = 0
-            maybe_browser(resp)
             if job := resp.get("job"):
                 run_job(client, job)
                 last_quota = time.monotonic()

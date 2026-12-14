@@ -8,9 +8,9 @@ counted in one place: out/enrich-state.json in the private data repo.
 * Hunter Domain Search (1 credit when it returns something): the company's email format
   ("{first}.{last}") and up to 10 addresses Hunter has seen on the web.
 
-GetProspect and Lusha live in freeapis.py and the browser collectors in collect.py; both reuse
-State, Result and merge() from here. Apollo's REST API was removed in 1.5.0 (its free plan
-refuses people search and email reveal); Apollo is still used through the browser collector.
+GetProspect and Lusha live in freeapis.py and run through the shared people pass in collect.py;
+both reuse State, Result and merge() from here. Apollo's REST API was removed in 1.5.0 (its free
+plan refuses people search and email reveal) and the browser collectors in 1.6.0.
 
 The key comes from HUNTER_API_KEY, or from a file named in HUNTER_API_KEY_FILE. It is never
 logged. Every call is paced well under the free plan's rate limits, and the provider stops for
@@ -224,7 +224,7 @@ def hunter_pattern_key(pattern: str | None, patterns: dict) -> str | None:
 
 
 def obfuscated_matches(obf: str, last: str, fold) -> bool:
-    """Apollo (and the collectors) hide surnames as "Do***e". Does a known surname fit that mask?"""
+    """Some sources hide surnames as "Do***e". Does a known surname fit that mask?"""
     o, l = fold(obf or "").strip(), fold(last or "").strip()
     if not o or not l:
         return False

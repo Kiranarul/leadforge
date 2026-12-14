@@ -4,20 +4,17 @@ For every lead source it reports whether it can run, what LeadForge used this ca
 (from out/enrich-state.json) and, where the tool offers a free balance call, what the tool
 itself says is left. Balance calls used: Hunter `/account`, GetProspect `/v2/credits`,
 Lusha `/v3/account/usage` (counts as 1 of Lusha's 100 daily requests). Nothing is searched or
-revealed and no credit is spent. The browser collectors (Apollo and ContactOut) only get a
-local check of whether the collector Chrome is open. Keys never appear in the output.
+revealed and no credit is spent. Keys never appear in the output.
 
-Apollo's REST API row was removed in 1.5.0 (its free plan refuses people calls); Apollo is
-reported only as the apollo-web browser collector. PAID stays in the status list because the
-dashboard still knows the value.
+Apollo's REST API row was removed in 1.5.0 (its free plan refuses people calls) and the browser
+collector rows (apollo-web, contactout-web) in 1.6.0. PAID and CLOSED stay in the status list
+because the dashboard still knows the values.
 """
 
 from __future__ import annotations
 
-import socket
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 
 import collect
 import enrich
@@ -34,15 +31,6 @@ def next_month(now: datetime | None = None) -> str:
     return f"{y:04d}-{m:02d}-01"
 
 
-def chrome_open(cdp_url: str) -> bool:
-    u = urlparse(cdp_url)
-    try:
-        with socket.create_connection((u.hostname or "127.0.0.1", u.port or 9222), timeout=1.5):
-            return True
-    except OSError:
-        return False
-
-
 def _status(key: bool, used: int, cap: int, left) -> str:
     if not key:
         return NO_KEY
@@ -51,8 +39,7 @@ def _status(key: bool, used: int, cap: int, left) -> str:
     return READY
 
 
-def report(out_dir, keys: dict, cdp_url: str = collect.DEFAULT_CDP, live: bool = True,
-           make=None, chrome=None) -> dict:
+def report(out_dir, keys: dict, live: bool = True, make=None) -> dict:
     """keys: provider env name -> key ('' when missing). make(name, key) builds a client (tests)."""
     now = datetime.now(timezone.utc)
     month, day = enrich.month_key(now), enrich.today()
@@ -121,14 +108,4 @@ def report(out_dir, keys: dict, cdp_url: str = collect.DEFAULT_CDP, live: bool =
         t.setdefault("status", st)
         tools.append(t)
 
-    # Browser collectors (opt-in on the dashboard)
-    up = chrome_open(cdp_url) if chrome is None else chrome
-    for name in collect.TOOLS:
-        reveals, m_searches, d_searches = coll(name)
-        cap = collect.REVEALS_PER_MONTH[name]
-        st = EXHAUSTED if reveals >= cap else READY if up else CLOSED
-        tools.append({"name": name + "-web", "label": collect.LABEL[name] + " (browser)", "kind": "browser",
-                      "unit": "unlocks", "used": reveals, "cap": cap, "left": None, "resets": resets,
-                      "searches_today": d_searches, "searches_day_cap": collect.SEARCHES_PER_DAY,
-                      "status": st, "note": "Your signed-in account in the collector Chrome; opt-in per run"})
     return {"version": 1, "checked": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "month": month, "tools": tools}

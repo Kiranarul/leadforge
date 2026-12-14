@@ -67,37 +67,35 @@ def write_state(out, collect=None, usage=None):
 
 
 def test_all_sources_listed_in_order(tmp_path):
-    rep = quota.report(tmp_path, ALL_KEYS, make=maker(), chrome=False)
+    rep = quota.report(tmp_path, ALL_KEYS, make=maker())
     assert [t["name"] for t in rep["tools"]] == [
-        "hunter", "getprospect", "lusha", "apollo-web", "contactout-web"]
+        "hunter", "getprospect", "lusha"]                     # API sources only since 1.6.0
     t = by_name(rep)
     assert t["hunter"]["status"] == "ready" and t["hunter"]["left"] == 40
     assert t["getprospect"]["status"] == "ready" and t["getprospect"]["left"] == 30
-    assert t["apollo-web"]["status"] == "chrome_closed"
     assert rep["month"] == enrich.month_key()
     assert not (tmp_path / enrich.STATE_FILE).exists()          # read only
 
 
 def test_no_keys_means_no_calls(tmp_path):
     make = maker()
-    rep = quota.report(tmp_path, {}, make=make, chrome=True)
+    rep = quota.report(tmp_path, {}, make=make)
     t = by_name(rep)
     assert make.made == {}
     for n in ("hunter", "getprospect", "lusha"):
         assert t[n]["status"] == "no_key"
-    assert t["apollo-web"]["status"] == "ready"                  # Chrome open, nothing used
 
 
 def test_old_apollo_api_key_adds_no_row_and_no_call(tmp_path):
     make = maker()
-    rep = quota.report(tmp_path, {"APOLLO_API_KEY": KEY}, make=make, chrome=False)
+    rep = quota.report(tmp_path, {"APOLLO_API_KEY": KEY}, make=make)
     assert make.made == {}
     assert "apollo" not in by_name(rep)                           # the Apollo API was removed in 1.5.0
 
 
 def test_zero_credits_is_exhausted(tmp_path):
     rep = quota.report(tmp_path, ALL_KEYS, make=maker(getprospect=Fake(credits=0, stop="GetProspect: no credits left"),
-                                                      hunter=Fake(remaining=0)), chrome=False)
+                                                      hunter=Fake(remaining=0)))
     t = by_name(rep)
     assert t["getprospect"]["status"] == "exhausted" and t["getprospect"]["left"] == 0
     assert t["hunter"]["status"] == "exhausted"
@@ -105,12 +103,12 @@ def test_zero_credits_is_exhausted(tmp_path):
 
 
 def test_lusha_daily_stop_is_paused(tmp_path):
-    rep = quota.report(tmp_path, ALL_KEYS, make=maker(lusha=Fake(stop="Lusha: daily request limit reached")), chrome=False)
+    rep = quota.report(tmp_path, ALL_KEYS, make=maker(lusha=Fake(stop="Lusha: daily request limit reached")))
     assert by_name(rep)["lusha"]["status"] == "paused"
 
 
 def test_other_errors_are_reported_without_the_key(tmp_path):
-    rep = quota.report(tmp_path, ALL_KEYS, make=maker(getprospect=Fake(stop="GetProspect: key refused (401)")), chrome=False)
+    rep = quota.report(tmp_path, ALL_KEYS, make=maker(getprospect=Fake(stop="GetProspect: key refused (401)")))
     t = by_name(rep)["getprospect"]
     assert t["status"] == "error" and "401" in t["note"]
     assert KEY not in json.dumps(rep)
@@ -121,20 +119,19 @@ def test_leadforge_caps_count_from_state(tmp_path):
     write_state(tmp_path, collect={
         "getprospect": {"months": {month: {"reveals": 50, "searches": 3}}, "days": {day: {"searches": 2}}},
         "lusha": {"months": {month: {"reveals": 2, "searches": 20}}},
-        "contactout": {"months": {month: {"reveals": 10}}},
+        "contactout": {"months": {month: {"reveals": 10}}},      # old browser-collector state: ignored
     }, usage={"hunter_credits": 50})
-    t = by_name(quota.report(tmp_path, ALL_KEYS, make=maker(), chrome=True))
+    t = by_name(quota.report(tmp_path, ALL_KEYS, make=maker()))
     assert t["getprospect"]["used"] == 50 and t["getprospect"]["status"] == "exhausted"
     assert t["getprospect"]["searches_today"] == 2 and t["getprospect"]["searches_month"] == 3
     assert t["lusha"]["status"] == "exhausted"                   # monthly search cap reached
     assert t["hunter"]["status"] == "exhausted"
-    assert t["contactout-web"]["status"] == "exhausted"
-    assert t["apollo-web"]["status"] == "ready"
+    assert "contactout-web" not in t and "apollo-web" not in t
 
 
 def test_live_false_skips_balance_calls(tmp_path):
     make = maker()
-    rep = quota.report(tmp_path, ALL_KEYS, make=make, chrome=False, live=False)
+    rep = quota.report(tmp_path, ALL_KEYS, make=make, live=False)
     assert make.made == {}
     assert by_name(rep)["lusha"]["left"] is None
 
@@ -151,7 +148,7 @@ def test_cli_prints_one_line_and_redacts_keys(tmp_path, monkeypatch, capsys):
         monkeypatch.delenv(n + "_FILE", raising=False)
     monkeypatch.setenv("LUSHA_API_KEY", KEY)
 
-    def fake_report(out, keys, cdp_url=None, **_k):
+    def fake_report(out, keys, **_k):
         assert keys["LUSHA_API_KEY"] == KEY and keys["HUNTER_API_KEY"] == ""
         return {"version": 1, "tools": [{"name": "lusha", "note": "echo " + KEY}]}
     monkeypatch.setattr(quota, "report", fake_report)

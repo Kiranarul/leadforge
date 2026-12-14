@@ -8,8 +8,8 @@ Both services include API access in their free plans (checked 2026-12-12 with fr
 * Lusha: 40 credits a month. A prospecting search costs about 1 credit per page of up to
   25 people, revealing an email 1 credit (a phone would cost 5 and is never requested).
 
-The clients look like the browser collectors in collect.py (check / search / reveal / credits)
-so collect.run drives them with the same caps, dedupe, pattern learning and state. They are
+Each client offers check / search / reveal / credits, so collect.run (the shared people pass)
+drives them with the same caps, dedupe, pattern learning and state. They are
 called from `leadforge.py --enrich`, next to Hunter. Keys come from
 GETPROSPECT_API_KEY / LUSHA_API_KEY or the *_FILE variants, are sent only in a header and
 are never logged. Only work emails on the company's domain are kept; phone numbers and
