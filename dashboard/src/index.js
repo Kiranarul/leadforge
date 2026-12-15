@@ -5,7 +5,7 @@
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 
 const GH = "https://api.github.com";
-const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv"];
+const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv", "company-info.csv"];
 const DEFAULTS = { harvest_spd: 7, verify_spd: 15, job_test: 90, job_prepare: 60, job_publish: 90, job_setup: 75 };
 const AGENT_ONLINE_S = 60;
 const AGENT_LOST_S = 300;
@@ -194,11 +194,11 @@ async function dataStats(env, force = false) {
   const cached = await kvGet(env, "stats");
   let sha = headMemo.sha;
   if (force || !sha || Date.now() - headMemo.at > 8000) { sha = await dataHead(env); headMemo = { sha, at: Date.now() }; }
-  if (!force && cached && cached.sha === sha && cached.v === 2) return cached;
+  if (!force && cached && cached.sha === sha && cached.v === 3) return cached;
 
   const names = ["domains.txt", "out/done.txt", "out/people.csv", "out/valid.csv", "out/catchall.csv", "out/review.csv", "out/new-leads.csv",
-    "out/company.csv", "out/unbound.csv"];
-  const [domainsTxt, doneTxt, people, valid, catchall, review, newLeads, company, unbound] = await Promise.all(names.map((p) => dataRaw(env, p, sha)));
+    "out/company.csv", "out/unbound.csv", "out/company-info.csv"];
+  const [domainsTxt, doneTxt, people, valid, catchall, review, newLeads, company, unbound, companyInfo] = await Promise.all(names.map((p) => dataRaw(env, p, sha)));
   const { set: domains, invalid } = parseDomains(domainsTxt);
   const done = new Set((doneTxt || "").split("\n").map((s) => s.trim().toLowerCase()).filter(Boolean));
   let pending = 0;
@@ -227,11 +227,11 @@ async function dataStats(env, force = false) {
   const commits = (await cr.json()).map((c) => ({ sha: c.sha.slice(0, 7), msg: c.commit.message.split("\n")[0].slice(0, 90), ts: iso(c.commit.committer.date) }));
 
   const stats = {
-    v: 2, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
+    v: 3, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
     people_status: byStatus, to_verify_rows: toVerify, to_verify_domains: vdom.size, tried_inconclusive: tried,
     files: { "people.csv": Math.max(0, rows.length - 1), "valid.csv": countRows(valid), "catchall.csv": countRows(catchall),
       "review.csv": countRows(review), "new-leads.csv": countRows(newLeads),
-      "company.csv": countRows(company), "unbound.csv": countRows(unbound) },
+      "company.csv": countRows(company), "unbound.csv": countRows(unbound), "company-info.csv": countRows(companyInfo) },
     phone_tiers: tiers,
     sources, useful,
     commits,

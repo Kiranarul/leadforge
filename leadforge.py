@@ -42,6 +42,7 @@ except ImportError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import collect  # noqa: E402  (the people pass shared by GetProspect and Lusha)
+import companyinfo  # noqa: E402  (Apollo company details, free API)
 import enrich  # noqa: E402  (takes this module as an argument; it never imports leadforge)
 import freeapis  # noqa: E402  (GetProspect / Lusha API clients, driven by collect.run)
 import phones  # noqa: E402
@@ -50,7 +51,7 @@ from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -1975,13 +1976,14 @@ def cmd_enrich(args) -> int:
     Outputs(out).ensure()
     keys = {}
     for name, on in (("HUNTER_API_KEY", not args.no_hunter),
-                     ("GETPROSPECT_API_KEY", not args.no_getprospect), ("LUSHA_API_KEY", not args.no_lusha)):
+                     ("GETPROSPECT_API_KEY", not args.no_getprospect), ("LUSHA_API_KEY", not args.no_lusha),
+                     (companyinfo.KEY, not args.no_apollo and not args.no_credits)):
         k = enrich.load_key(name) if on else ""
         if k:
             _add_redaction(k)
             keys[name] = k
     if not keys:
-        log("Enrich skipped: no HUNTER_API_KEY, GETPROSPECT_API_KEY or LUSHA_API_KEY is set "
+        log("Enrich skipped: no HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY or APOLLO_API_KEY is set "
             "(see README > Free API enrichment).")
         return 0
     started = time.monotonic()
@@ -1994,7 +1996,8 @@ def cmd_enrich(args) -> int:
     domains = enrich_domains(args, out)
     api_names = [n for n in freeapis.CLIENTS if freeapis.KEYS[n] in keys]
     log(f"LeadForge {VERSION}: enrich {len(domains)} compan(ies) with "
-        + ", ".join((["Hunter"] if hunter else []) + [collect.LABEL.get(n, n) for n in api_names])
+        + ", ".join((["Hunter"] if hunter else []) + [collect.LABEL.get(n, n) for n in api_names]
+                    + (["Apollo company details"] if companyinfo.KEY in keys else []))
         + ("; free calls only (--no-credits)" if args.no_credits else ""))
     counts = {"added": 0, "updated": 0, "reguessed": 0}
     stops = []
@@ -2022,6 +2025,17 @@ def cmd_enrich(args) -> int:
             counts[k] += v
         stops += res2.stops
         api_counts = res2.counts
+    org_counts = None
+    if companyinfo.KEY in keys:
+        left = None
+        if args.budget_minutes:
+            left = max(0.0, args.budget_minutes * 60 - (time.monotonic() - started))
+        oopts = companyinfo.Options(refresh_days=args.enrich_refresh_days,
+                                    max_lookups=max(0, min(args.apollo_max_lookups, companyinfo.PER_RUN)),
+                                    budget_s=left)
+        org_counts = companyinfo.run(sys.modules[__name__], out, domains, oopts,
+                                     companyinfo.ApolloOrg(keys[companyinfo.KEY]), state, log=log)
+        stops += org_counts["stops"]
     for s in stops:
         log(s)
     u = state.usage()
@@ -2031,6 +2045,9 @@ def cmd_enrich(args) -> int:
     for n in api_names:
         parts.append(f"{collect.LABEL.get(n, n)} {api_counts.get(n + '_searches', 0)} search(es) and "
                      f"{api_counts.get(n + '_reveals', 0)} reveal(s) this run")
+    if org_counts is not None:
+        parts.append(f"Apollo company details for {org_counts['found']} of {org_counts['lookups']} "
+                     f"compan(ies) looked up ({companyinfo.FILE})")
     log(f"Enrich finished: {counts['added']} new row(s), {counts['updated']} improved, "
         f"{counts['reguessed']} re-guessed with a learned email format; " + "; ".join(parts) + ".")
     return 0
@@ -2040,7 +2057,7 @@ def cmd_quota(args) -> int:
     """One QUOTA_JSON line for the PC agent / dashboard. Keys are read like --enrich and never printed."""
     import quota
     keys = {}
-    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY"):
+    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", companyinfo.KEY):
         k = enrich.load_key(name)
         if k:
             _add_redaction(k)
@@ -2179,16 +2196,21 @@ def build_parser() -> argparse.ArgumentParser:
     en = p.add_argument_group("free API enrichment (--enrich)")
     en.add_argument("--enrich", action="store_true",
                     help="enrich-only: add people from the free Hunter, GetProspect and Lusha quotas "
-                         "to --out (keys: HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY or *_FILE)")
+                         "to --out, and company details from Apollo's free API to company-info.csv "
+                         "(keys: HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY, APOLLO_API_KEY or *_FILE)")
     en.add_argument("--quota", action="store_true",
                     help="print each lead source's free limits and this month's use as one QUOTA_JSON line "
                          "(free balance calls only; no credits spent)")
     en.add_argument("--no-credits", action="store_true",
                     help="--enrich: free calls only (GetProspect people search); no reveals, "
-                         "no Hunter searches, no Lusha calls")
+                         "no Hunter searches, no Lusha calls, no Apollo lookups")
     en.add_argument("--no-hunter", action="store_true", help="--enrich: skip Hunter")
     en.add_argument("--no-getprospect", action="store_true", help="--enrich: skip GetProspect")
     en.add_argument("--no-lusha", action="store_true", help="--enrich: skip Lusha")
+    en.add_argument("--no-apollo", action="store_true", help="--enrich: skip Apollo company details")
+    en.add_argument("--apollo-max-lookups", type=int, default=companyinfo.PER_RUN,
+                    help=f"--enrich: Apollo company lookups per run (default and max {companyinfo.PER_RUN}; "
+                         f"at most {companyinfo.PER_DAY} a day)")
     en.add_argument("--api-reveals-per-domain", type=int, default=1,
                     help="--enrich: GetProspect / Lusha emails revealed per company (default 1)")
     en.add_argument("--getprospect-reveals-per-month", type=int, default=None,

@@ -171,20 +171,13 @@ def test_cli_enrich_without_keys_is_a_clean_noop(tmp_path, monkeypatch):
     assert not (out / enrich.STATE_FILE).exists()
 
 
-def test_cli_ignores_an_old_apollo_api_key(tmp_path, monkeypatch, capsys):
-    # The Apollo REST API was removed in 1.5.0: a leftover key must not lead to any call.
-    for k in ("HUNTER_API_KEY", "HUNTER_API_KEY_FILE", "GETPROSPECT_API_KEY", "LUSHA_API_KEY",
-              "GETPROSPECT_API_KEY_FILE", "LUSHA_API_KEY_FILE"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("APOLLO_API_KEY", "old-apollo-key")
-    out = tmp_path / "out"
-    write_people(out, [])
-    assert lf.main(["--enrich", "--out", str(out)]) == 0      # the no_network fixture fails any call
-    assert not (out / enrich.STATE_FILE).exists()
+def test_apollo_people_api_stays_removed():
+    # The Apollo people API was removed in 1.5.0. Since 1.7.0 an Apollo key is used only for
+    # company details (companyinfo.py, see test_companyinfo.py), never for people.
     assert not hasattr(enrich, "Apollo")
 
 
-@pytest.mark.parametrize("flag", ["--no-apollo", "--apollo-credits=5", "--apollo-reveals-per-domain=1",
+@pytest.mark.parametrize("flag", ["--apollo-credits=5", "--apollo-reveals-per-domain=1",
                                   "--apollo-max-searches=5", "--apollo-titles=CEO"])
 def test_removed_apollo_api_flags_are_rejected(flag, capsys):
     with pytest.raises(SystemExit):

@@ -16,7 +16,9 @@ LinkedIn or Google. The crawl itself needs no API keys; since 1.2.0 an optional
 when you give it your own keys (see [Free API enrichment](#free-api-enrichment)).
 Since 1.6.0 LeadForge uses **official APIs only**: the browser collectors that drove the
 Apollo and ContactOut web apps (1.3.0 to 1.5.x) were removed, because API calls are more
-reliable, faster and within each tool's terms.
+reliable, faster and within each tool's terms. Since 1.7.0 `--enrich` also saves **company
+details** (industry, staff size, address, main phone, LinkedIn page) from Apollo's free API to
+`company-info.csv` (see [Apollo company details](#apollo-company-details)).
 
 > **Read the [Legal position](#legal-position) and [Before you run this in a public repo](#before-you-run-this-in-a-public-repo)
 > sections before the first run.**
@@ -64,7 +66,8 @@ python -m pip install pytest && python -m pytest -q tests
 | `--cache-dir DIR`, `--cache-days N`, `--no-cache` | Disk cache of every fetched URL (default `.leadforge-cache`, 30 days). |
 | `--enrich` | Enrich-only (added in 1.2.0): no crawling. Adds people from the free Hunter, GetProspect and Lusha quotas to `--out` for the domains in `--domains` (default: every finished domain in `done.txt`). Does nothing when no key is set. Uses `--budget-minutes`. See [Free API enrichment](#free-api-enrichment). |
 | `--no-credits` | With `--enrich`: free calls only (GetProspect people search). No reveals, no Hunter searches, no Lusha calls (its search costs credits). |
-| `--no-hunter` / `--no-getprospect` / `--no-lusha` | With `--enrich`: skip one provider. |
+| `--no-hunter` / `--no-getprospect` / `--no-lusha` / `--no-apollo` | With `--enrich`: skip one provider (`--no-apollo` skips Apollo company details). |
+| `--apollo-max-lookups N` | With `--enrich`: Apollo company lookups per run, default and maximum 150 (LeadForge also stops at 500 a day). |
 | `--hunter-credits N`, `--hunter-max-searches N` | Hunter credits per calendar month (default 50, the free plan) and searches per run (default 50). |
 | `--api-reveals-per-domain N` | GetProspect / Lusha emails revealed per company, default 1, max 10. |
 | `--getprospect-reveals-per-month N`, `--lusha-reveals-per-month N` | Emails revealed per calendar month, default GetProspect 50 (its free plan), Lusha 20 (the other 20 of its 40 free credits pay for searches). Never above the live balance. |
@@ -84,6 +87,7 @@ Optional environment variables (these are not secrets; in Actions set them as re
 | `HUNTER_API_KEY` / `HUNTER_API_KEY_FILE` | **Secret.** Your free Hunter API key for `--enrich`, or the path of a file holding it. Never printed. |
 | `GETPROSPECT_API_KEY` / `GETPROSPECT_API_KEY_FILE` | **Secret.** Your free GetProspect API key for `--enrich` (Settings, API), or the path of a file holding it. Never printed. |
 | `LUSHA_API_KEY` / `LUSHA_API_KEY_FILE` | **Secret.** Your free Lusha API key for `--enrich` (Settings, API), or the path of a file holding it. Never printed. |
+| `APOLLO_API_KEY` / `APOLLO_API_KEY_FILE` | **Secret.** Your free Apollo API key, used only for company details (`company-info.csv`), or the path of a file holding it. Never printed. |
 | `NUMVERIFY_ALLOW_HTTP` | `1` lets the carrier lookup fall back to plain HTTP. The numverify free plan may only offer HTTP, which sends your key unencrypted; LeadForge tries HTTPS first and refuses HTTP unless you set this. |
 | `LEADFORGE_MASK_DOMAINS` | `1` replaces domain names in logs with `d:<10 hex of SHA-256>` and drops error messages that could contain them. The workflow always sets it. |
 
@@ -197,7 +201,7 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
 * **Run full flow**: harvest, then the email check starts automatically when the run
   succeeds. The flow advances on every status poll (no cron).
 * **Lead sources & free limits** (overview page): one row per source (company websites,
-  Hunter, GetProspect, Lusha) with its
+  Hunter, GetProspect, Lusha, Apollo company details) with its
   status, use this month against LeadForge's cap, what the tool itself says is left, and the
   people, emails and **useful leads** each source has added. A useful lead has a full name
   (no hidden surname), a job title and an email. The PC agent (1.1.0) runs `--quota` when it
@@ -438,8 +442,9 @@ sign of a limit.
 | [GetProspect](https://getprospect.com/api) (added in 1.4.0) | 50 email credits a month, API included; people search is free (100 calls a day, 300 a month) | `v2/people/search` by company domain and seniority (owner, C-suite, VP, head, director), then `v2/people/enrich` for one person's email | Search: 0. Reveal: 1 email credit, charged only when a valid address comes back |
 | [Lusha](https://docs.lusha.com/) (added in 1.4.0) | 40 credits a month, API included (100 requests a day) | `v3/contacts/prospecting` by company domain and seniority, only people with a known work email, then `v3/contacts/enrich` asking for emails only | Search: 1 credit per page of up to 25 people. Reveal: 1 credit. Phones (5 credits) are never asked for |
 
-Apollo's API was removed in 1.5.0: its free plan refuses people search and email reveal, so
-it only works on a paid plan. (A browser collector for Apollo's web app existed from 1.3.0 and
+Apollo's people API was removed in 1.5.0: its free plan refuses people search and email reveal,
+so it only works on a paid plan. Its free **company** lookup is used since 1.7.0 (next section).
+(A browser collector for Apollo's web app existed from 1.3.0 and
 was removed in 1.6.0; see [API sources only](#api-sources-only).)
 
 Both GetProspect and Lusha were checked with free keys on 2026-12-12: search and reveal work
@@ -492,13 +497,42 @@ and add the file paths to `agent.config.json`:
 ```json
 {"url": "...", "token_file": "...",
  "key_files": {"HUNTER_API_KEY": "C:/keys/hunter.txt", "GETPROSPECT_API_KEY": "C:/keys/getprospect.txt",
-               "LUSHA_API_KEY": "C:/keys/lusha.txt"}}
+               "LUSHA_API_KEY": "C:/keys/lusha.txt", "APOLLO_API_KEY": "C:/keys/apollo.txt"}}
 ```
 
 `verify-local.ps1` then runs `--enrich` before every email check (the dashboard's
 "Use free API credits" setting turns it off per run). Any one key alone works.
 Enrichment runs on the PC, not in GitHub Actions, so the keys never reach the public repo
 and only one writer updates the quota file.
+
+### Apollo company details
+
+Since 1.7.0, when an Apollo key is set, `--enrich` also looks up each harvested company in
+Apollo's free **organization enrichment** API (`GET /api/v1/organizations/enrich?domain=…`,
+checked with a free key on 2026-12-15). It adds no people; it writes one row per company to
+`out/company-info.csv`:
+
+`domain, name, industry, employees, founded, revenue, city, state, country, address, phone,
+linkedin, website, keywords, technologies, description, source, checked_at`
+
+* **Limits.** Apollo's free plan allows 50 calls a minute, 200 an hour and 600 a day (from its
+  response headers). LeadForge waits 1.5 s between calls, does at most 150 lookups per run and
+  500 a day, and stops early when Apollo's headers say 10 or fewer calls are left this hour or
+  20 or fewer today. The rest is picked up by the next run.
+* **Refresh.** A company is looked up again only after `--enrich-refresh-days` (default 90);
+  a newer answer replaces its row. Companies Apollo does not know are remembered and skipped
+  until then.
+* **Matching.** If Apollo answers with a different company's domain (for example a parent
+  group), the answer is not stored.
+* **State.** Lookups per day, which companies were checked and the last limits Apollo reported
+  sit under `apollo_org` in `out/enrich-state.json`. The dashboard's limits card shows
+  "lookups today" against 500 and what Apollo said was left; at the cap it shows "Paused for
+  today".
+* **Kept short.** At most 10 keywords and 15 technologies, and a description of up to 300
+  characters. Cells are made safe for spreadsheets like the other CSVs.
+* `company-info.csv` is separate from `company.csv`, which keeps holding the switchboard phone
+  lines (tier C) found by the crawl. The dashboard shows it as **Company details** on the
+  Leads page.
 
 **Other tools that were checked and not integrated** (as of 2026-12):
 
@@ -730,11 +764,15 @@ Those obligations sit with whatever system you use to send.
   free plan sizes (50 Hunter credits a month), counts by calendar month in UTC, never
   requests phone numbers or personal emails (each would cost extra credits and is personal
   data), and runs on the PC rather than in public GitHub Actions so keys and quota state stay
-  private. Apollo's API was removed in 1.5.0 because its free plan refuses people calls
+  private. Apollo's people API was removed in 1.5.0 because its free plan refuses people calls
   (checked with a free key on 2026-12-12).
 * Browser collectors were removed in 1.6.0 rather than kept off by default: API sources only
   (Hunter, GetProspect, Lusha) for reliability and to stay within each tool's terms. Old rows
   and old state entries are kept and ignored, not deleted.
+* Apollo company details (1.7.0) stay well under Apollo's free limits (150 a run, 500 a day,
+  against 200 an hour and 600 a day), are skipped with `--no-credits` because Apollo does not
+  say in its answers whether a lookup uses credits, store nothing when Apollo matches a
+  different company, and go to their own `company-info.csv` rather than changing any lead row.
 * GetProspect and Lusha (added in 1.4.0) use their official APIs, not their web apps,
   because both free plans include API access. Their caps sit under the free plans (see
   [Free API enrichment](#free-api-enrichment)), they reveal 1 person per company, never ask
@@ -762,9 +800,17 @@ network access.
 network): Hunter format mapping and re-guessing (verified rows untouched), masked-surname
 matching, key files, the key sent only in a header, Hunter's live balance and monthly cap,
 `--no-credits` making no Hunter calls, provider emails replacing guesses, a missing key or
-corrupt state file being harmless, and the removed Apollo API staying gone: a leftover
-`APOLLO_API_KEY` makes no call, the old `--apollo-*` flags are rejected, and a state file
-from before 1.5.0 still loads with its old data kept.
+corrupt state file being harmless, and the removed Apollo people API staying gone: the old
+`--apollo-*` people flags are rejected, and a state file from before 1.5.0 still loads with its
+old data kept.
+
+`tests/test_companyinfo.py` covers Apollo company details against a fake HTTP session (no
+network): one row per company with long fields trimmed, the key only in a header and never
+logged, another company's answer not stored, the refresh window, the per-run and daily caps,
+stopping when Apollo's headers say the hour is nearly used, 401 / 403 / 429 / 5xx stopping
+Apollo for the run, a refresh replacing the old row, spreadsheet formulas neutralised, a CLI
+run with only an Apollo key making company calls only, and `--no-apollo` / `--no-credits`
+skipping it.
 
 `tests/test_freeapis.py` covers the GetProspect and Lusha clients against a fake HTTP
 session (no network): search filtered to the company's domain, one reveal per company with
@@ -776,7 +822,8 @@ kept under `collect`, a hidden surname guessed when the format needs only the in
 revealed email replacing an earlier guess.
 
 `tests/test_quota.py` covers `--quota` with fake clients (no network): every source listed,
-no calls without keys, no Apollo API row even when an old key is passed, no browser rows, zero credits and
+no calls without keys, the Apollo row counted per day (paused at the daily cap, what is left
+taken from the last run's headers, key problems shown as errors), no browser rows, zero credits and
 reached caps shown as used up, Lusha's daily stop shown as paused, errors reported without
 the key, read-only state, and the one-line `QUOTA_JSON` output with keys redacted.
 

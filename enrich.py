@@ -9,8 +9,9 @@ counted in one place: out/enrich-state.json in the private data repo.
   ("{first}.{last}") and up to 10 addresses Hunter has seen on the web.
 
 GetProspect and Lusha live in freeapis.py and run through the shared people pass in collect.py;
-both reuse State, Result and merge() from here. Apollo's REST API was removed in 1.5.0 (its free
-plan refuses people search and email reveal) and the browser collectors in 1.6.0.
+both reuse State, Result and merge() from here. Apollo's people API was removed in 1.5.0 (its free
+plan refuses people search and email reveal) and the browser collectors in 1.6.0. Apollo's free
+company lookup (company details, no people) lives in companyinfo.py since 1.7.0.
 
 The key comes from HUNTER_API_KEY, or from a file named in HUNTER_API_KEY_FILE. It is never
 logged. Every call is paced well under the free plan's rate limits, and the provider stops for
@@ -85,6 +86,9 @@ class State:
         # apollo_credits / apollo_searches usage. They are kept as they are and never added to.
         if isinstance(data.get("apollo"), dict):
             self.data["apollo"] = data["apollo"]
+        # Apollo company details (companyinfo.py, 1.7.0): a separate section, never mixed with the above.
+        if isinstance(data.get("apollo_org"), dict):
+            self.data["apollo_org"] = data["apollo_org"]
 
     def usage(self, month: str | None = None) -> dict:
         u = self.data["usage"].setdefault(month or month_key(), {})

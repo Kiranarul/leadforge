@@ -5,14 +5,15 @@
 
 .DESCRIPTION
   1. git pull the data repo
-  2. free API enrichment (Hunter / GetProspect / Lusha) when keys are configured; skipped with -NoEnrich
+  2. free API enrichment (Hunter / GetProspect / Lusha people, Apollo company details) when keys
+     are configured; skipped with -NoEnrich
   3. self-test: is port 25 reachable from here? If not, the email check is skipped
      (enrichment results are still saved) and the script exits 1.
   4. EHLO name: LEADFORGE_HELO if set, else this connection's reverse-DNS (PTR) name, else the PC name
   5. leadforge.py --verify-pending --force-smtp
   6. commit + push (skipped with -NoPush)
 
-  API keys: HUNTER_ / GETPROSPECT_ / LUSHA_API_KEY_FILE from the environment, else the
+  API keys: HUNTER_ / GETPROSPECT_ / LUSHA_ / APOLLO_API_KEY_FILE from the environment, else the
   "key_files" entry of agent.config.json ({"HUNTER_API_KEY": "C:/path/to/file", ...}).
   Only file paths are configured; the keys themselves are never printed.
 
@@ -64,7 +65,7 @@ if (-not $NoEnrich) {
   $cfgPath = Join-Path $PSScriptRoot 'agent.config.json'
   $keyFiles = $null
   if (Test-Path $cfgPath) { try { $keyFiles = (Get-Content $cfgPath -Raw | ConvertFrom-Json).key_files } catch { } }
-  $keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY'
+  $keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY', 'APOLLO_API_KEY'
   foreach ($k in $keyNames) {
     $var = "$($k)_FILE"
     if (-not [Environment]::GetEnvironmentVariable($var) -and $keyFiles -and $keyFiles.$k) {
@@ -74,7 +75,7 @@ if (-not $NoEnrich) {
   $anyKey = $false
   foreach ($k in $keyNames) { if ([Environment]::GetEnvironmentVariable($k) -or [Environment]::GetEnvironmentVariable("$($k)_FILE")) { $anyKey = $true } }
   if ($anyKey) {
-    Write-Step 'Finding more people with free API quotas (Hunter / GetProspect / Lusha)'
+    Write-Step 'Finding more people and company details with free API quotas (Hunter / GetProspect / Lusha / Apollo)'
     & $Python $tool --enrich --out $outDir --budget-minutes $EnrichMinutes
     if ($LASTEXITCODE -ne 0) { Write-Host 'Note: enrichment failed; continuing with the email check.' }
   }

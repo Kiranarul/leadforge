@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import companyinfo  # noqa: E402
 import enrich  # noqa: E402
 import leadforge as lf  # noqa: E402
 import quota  # noqa: E402
 
 KEY = "test-key-not-real-456"
-ALL_KEYS = {"HUNTER_API_KEY": KEY, "GETPROSPECT_API_KEY": KEY, "LUSHA_API_KEY": KEY}
+ALL_KEYS = {"HUNTER_API_KEY": KEY, "GETPROSPECT_API_KEY": KEY, "LUSHA_API_KEY": KEY, "APOLLO_API_KEY": KEY}
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +70,7 @@ def write_state(out, collect=None, usage=None):
 def test_all_sources_listed_in_order(tmp_path):
     rep = quota.report(tmp_path, ALL_KEYS, make=maker())
     assert [t["name"] for t in rep["tools"]] == [
-        "hunter", "getprospect", "lusha"]                     # API sources only since 1.6.0
+        "hunter", "getprospect", "lusha", "apollo"]           # API sources only since 1.6.0
     t = by_name(rep)
     assert t["hunter"]["status"] == "ready" and t["hunter"]["left"] == 40
     assert t["getprospect"]["status"] == "ready" and t["getprospect"]["left"] == 30
@@ -82,15 +83,33 @@ def test_no_keys_means_no_calls(tmp_path):
     rep = quota.report(tmp_path, {}, make=make)
     t = by_name(rep)
     assert make.made == {}
-    for n in ("hunter", "getprospect", "lusha"):
+    for n in ("hunter", "getprospect", "lusha", "apollo"):
         assert t[n]["status"] == "no_key"
 
 
-def test_old_apollo_api_key_adds_no_row_and_no_call(tmp_path):
+def test_apollo_row_is_company_details_counted_per_day(tmp_path):
     make = maker()
     rep = quota.report(tmp_path, {"APOLLO_API_KEY": KEY}, make=make)
-    assert make.made == {}
-    assert "apollo" not in by_name(rep)                           # the Apollo API was removed in 1.5.0
+    a = by_name(rep)["apollo"]
+    assert list(make.made) == ["apollo"] and make.made["apollo"].checks == 1     # the free key check only
+    assert a["status"] == "ready" and a["unit"] == "lookups today" and a["cap"] == companyinfo.PER_DAY
+    assert a["used"] == 0 and a["left"] is None and "no people" in a["note"]
+
+
+def test_apollo_daily_cap_is_paused_and_left_comes_from_last_headers(tmp_path):
+    st = enrich.State(tmp_path / enrich.STATE_FILE)
+    st.data["apollo_org"] = {"checked": {"a.com": enrich.today()}, "days": {enrich.today(): companyinfo.PER_DAY},
+                             "limits": {"day_used": 520, "day_limit": 600, "date": enrich.today()}}
+    st.save()
+    a = by_name(quota.report(tmp_path, {"APOLLO_API_KEY": KEY}, make=maker()))["apollo"]
+    assert a["status"] == "paused" and a["used"] == companyinfo.PER_DAY and a["left"] == 80
+    assert a["companies"] == 1
+
+
+def test_apollo_key_problem_is_an_error(tmp_path):
+    a = by_name(quota.report(tmp_path, {"APOLLO_API_KEY": KEY},
+                             make=maker(apollo=Fake(stop="key refused (HTTP 401)"))))["apollo"]
+    assert a["status"] == "error" and "401" in a["note"]
 
 
 def test_zero_credits_is_exhausted(tmp_path):

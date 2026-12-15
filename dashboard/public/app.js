@@ -4,7 +4,8 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "Everyone"], ["review.csv", "Review"],
-  ["company.csv", "Company lines"], ["unbound.csv", "Unbound numbers"]];
+  ["company.csv", "Company lines"], ["unbound.csv", "Unbound numbers"], ["company-info.csv", "Company details"]];
+const INFO_COLS = ["domain", "name", "industry", "employees", "founded", "revenue", "city", "country", "phone", "linkedin", "website"];
 const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "tier", "line_type", "whatsapp", "linkedin"];
 const MAX_PARALLEL = 10;
 const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
@@ -211,7 +212,7 @@ function renderQuota() {
   $("#quotaState").textContent = pend ? "Checking the limits on the PC…" :
     q && q.at ? `Checked ${when(q.at)} by the PC agent${q.error ? " · last check failed: " + q.error : ""}` :
     "Not checked yet. The PC agent checks at start, after every run and every 6 hours.";
-  const head = el("tr", {}, ...["Source", "Status", "Used this month", "Left", "Leads found", "With email", "Useful", "Notes"].map((h) => el("th", { text: h })));
+  const head = el("tr", {}, ...["Source", "Status", "Used (month, or today for daily limits)", "Left", "Leads found", "With email", "Useful", "Notes"].map((h) => el("th", { text: h })));
   const leadCells = (key) => {
     const s = src[key] || {};
     return [el("td", { text: num(s.people || 0) }), el("td", { text: num(s.email || 0) }), el("td", {}, el("b", { text: num(s.useful || 0) }))];
@@ -393,7 +394,7 @@ function renderCounts() {
     kpi(st.unverified || 0, "unverified", "#818cf8"), kpi(d.tried_inconclusive, "tried, inconclusive", "#64748b"),
     kpi(st.role || 0, "role addresses", "#22d3ee"), kpi(st.name_only || 0, "names, no email", "#a78bfa"), kpi(d.files["review.csv"], "for review", "#f87171"),
     kpi(((d.phone_tiers || {}).A || 0) + ((d.phone_tiers || {}).B || 0), "person mobiles (A+B)", "#2dd4bf"),
-    kpi(d.files["company.csv"] || 0, "company lines (C)", "#94a3b8"));
+    kpi(d.files["company.csv"] || 0, "company lines (C)", "#94a3b8"), kpi(d.files["company-info.csv"] || 0, "companies with details", "#fbbf24"));
 }
 async function loadLeads(force = false) {
   if (!S || !S.data) return;
@@ -406,7 +407,7 @@ async function loadLeads(force = false) {
   } catch (e) { $("#leadsMeta").textContent = e.message; }
 }
 function renderLeads(r) {
-  const idx = SHOW_COLS.map((c) => r.header.indexOf(c)).filter((i) => i >= 0);
+  const idx = (r.file === "company-info.csv" ? INFO_COLS : SHOW_COLS).map((c) => r.header.indexOf(c)).filter((i) => i >= 0);
   const cols = idx.length ? idx : r.header.map((_, i) => i);
   const si = r.header.indexOf("status"), di = r.header.indexOf("domain"), ti = r.header.indexOf("title");
   const thead = el("thead", {}, el("tr", {}, ...cols.map((i) => el("th", { text: r.header[i] })), el("th", { text: "segment" })));

@@ -3,20 +3,23 @@
 For every lead source it reports whether it can run, what LeadForge used this calendar month
 (from out/enrich-state.json) and, where the tool offers a free balance call, what the tool
 itself says is left. Balance calls used: Hunter `/account`, GetProspect `/v2/credits`,
-Lusha `/v3/account/usage` (counts as 1 of Lusha's 100 daily requests). Nothing is searched or
-revealed and no credit is spent. Keys never appear in the output.
+Lusha `/v3/account/usage` (counts as 1 of Lusha's 100 daily requests), Apollo `/auth/health`
+(key check only; what is left today comes from the headers of the last run's lookups). Nothing
+is searched, looked up or revealed and no credit is spent. Keys never appear in the output.
 
-Apollo's REST API row was removed in 1.5.0 (its free plan refuses people calls) and the browser
-collector rows (apollo-web, contactout-web) in 1.6.0. PAID and CLOSED stay in the status list
+Apollo's people API row was removed in 1.5.0 (its free plan refuses people calls) and the browser
+collector rows (apollo-web, contactout-web) in 1.6.0. Since 1.7.0 the "apollo" row is Apollo's
+free company lookup (companyinfo.py), counted per day. PAID and CLOSED stay in the status list
 because the dashboard still knows the values.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import collect
+import companyinfo
 import enrich
 import freeapis
 
@@ -52,6 +55,8 @@ def report(out_dir, keys: dict, live: bool = True, make=None) -> dict:
             return make(name, key)
         if name == "hunter":
             return enrich.Hunter(key)
+        if name == "apollo":
+            return companyinfo.ApolloOrg(key)
         return freeapis.CLIENTS[name](key)
 
     def coll(name):
@@ -107,5 +112,26 @@ def report(out_dir, keys: dict, live: bool = True, make=None) -> dict:
             st = EXHAUSTED
         t.setdefault("status", st)
         tools.append(t)
+
+    # Apollo company details: free lookups, limited per day (no people, no credits)
+    key = keys.get(companyinfo.KEY, "")
+    org = state.data.get("apollo_org") if isinstance(state.data.get("apollo_org"), dict) else {}
+    lim = org.get("limits") if isinstance(org.get("limits"), dict) else {}
+    left = None
+    if lim.get("date") == day and isinstance(lim.get("day_limit"), int) and isinstance(lim.get("day_used"), int):
+        left = max(0, lim["day_limit"] - lim["day_used"])
+    t = {"name": "apollo", "label": "Apollo (company details)", "kind": "api", "unit": "lookups today",
+         "used": companyinfo.used_today(state), "cap": companyinfo.PER_DAY, "left": left,
+         "resets": (now + timedelta(days=1)).strftime("%Y-%m-%d"),
+         "companies": len(org.get("checked") or {}) if isinstance(org.get("checked"), dict) else 0,
+         "note": "Company facts only (industry, size, address, phone); no people. Saved to company-info.csv"}
+    if key and live:
+        try:
+            client("apollo", key).check()
+        except enrich.ProviderStop as e:
+            t["status"], t["note"] = ERROR, str(e)
+    st = _status(bool(key), t["used"], t["cap"], t["left"])
+    t.setdefault("status", PAUSED if st == EXHAUSTED else st)       # a daily limit: back tomorrow
+    tools.append(t)
 
     return {"version": 1, "checked": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "month": month, "tools": tools}
