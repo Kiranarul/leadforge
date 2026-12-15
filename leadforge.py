@@ -51,7 +51,7 @@ from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -62,7 +62,11 @@ FIELDS = [
     # Phone columns (appended so older files and tools keep their column order).
     "phone_raw", "phone_e164", "phone_type", "phone_ext", "whatsapp", "binding", "tier",
     "line_type", "line_type_confidence", "dnd_status", "source_url",
+    # The company's main line (from its own site or Apollo), filled on every lead row of the
+    # domain. It is labelled as a company number and never counts as the person's phone.
+    "company_phone", "company_phone_e164", "company_phone_type", "company_phone_source",
 ]
+COMPANY_PHONE_FIELDS = ("company_phone", "company_phone_e164", "company_phone_type", "company_phone_source")
 STATUSES = frozenset(
     {"valid", "catchall", "greylist", "invalid", "name_only", "role", "unverified"}
 )
@@ -559,9 +563,9 @@ def sanitize_cell(name: str, value) -> str:
     """Flatten newlines and neutralise spreadsheet formula injection."""
     v = "" if value is None else str(value)
     v = v.replace("\r", " ").replace("\n", " ").strip()
-    if name == "phone":
+    if name in ("phone", "company_phone"):
         return v if PHONE_OK_RE.fullmatch(v) else ""
-    if name == "phone_e164":
+    if name in ("phone_e164", "company_phone_e164"):
         return v if E164_RE.fullmatch(v) else ""
     if name == "phone_ext":
         return v if v.isdigit() else ""
@@ -1662,6 +1666,138 @@ def merge_outputs(out_dir: str | Path, sources: list[Path]) -> dict[str, int]:
             done |= {l.strip().lower() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()}
     (out / DONE_FILE).write_text("".join(f"{d}\n" for d in sorted(done)), encoding="utf-8", newline="\n")
     counts[DONE_FILE] = len(done)
+    counts["company_phone_rows"] = fill_company_phones(out)["people.csv"]
+    return counts
+
+
+# --------------------------------------------------------------------------
+# Company phone: the main line of each company, on every lead row of its domain
+# --------------------------------------------------------------------------
+LEAD_FILES = ("people.csv", "valid.csv", "catchall.csv", "review.csv", NEW_FILE)
+# Lower is better. Main lines first; a mobile is often the only number a small (Indian)
+# company publishes, so it is kept, but behind landlines and toll-free numbers.
+COMPANY_TYPE_RANK = {"fixed_line": 0, "fixed_line_or_mobile": 0, "toll_free": 1, "uan": 1,
+                     "mobile": 2, "voip": 3, "unknown": 4}
+COMPANY_SKIP_TYPES = frozenset({"premium_rate", "shared_cost", "voicemail", "forwarding", "pager",
+                                "personal_number"})
+
+
+def _calling_code(e164: str) -> str:
+    try:
+        return str(phones.pn.parse(e164, None).country_code)
+    except Exception:
+        return ""
+
+
+def _region_code(region: str) -> str:
+    try:
+        return str(phones.pn.country_code_for_region(region) or "")
+    except Exception:
+        return ""
+
+
+def _page_rank(url: str) -> int:
+    """Contact page, then home page, then other pages, then documents."""
+    path = urlparse(url or "").path.lower()
+    if path.endswith(".pdf"):
+        return 3
+    if "contact" in path:
+        return 0
+    return 1 if path in ("", "/") else 2
+
+
+def _phone_value(e164: str) -> phones.Phone | None:
+    if not E164_RE.fullmatch(e164 or ""):
+        return None
+    try:
+        return phones.normalize(e164, ("US",))
+    except Exception:
+        return None
+
+
+def pick_company_phones(site_rows: list[dict], info_rows: list[dict]) -> dict[str, dict]:
+    """One company line per domain, as the four company_phone columns.
+
+    Site candidates are the company's own published numbers that are not bound to a person
+    (unbound.csv rows, and the main number of company.csv switchboard rows). Numbers in the
+    company's home country come first: the TLD decides for country domains such as .in,
+    else Apollo's number, else the most common country among the site numbers. A site
+    landline or toll-free number in the home country wins; else Apollo's number; else the
+    best remaining site number (for example the mobile a small Indian company lists)."""
+    by_domain: dict[str, list[tuple]] = {}
+    for r in site_rows:
+        domain = (r.get("domain") or "").strip().lower()
+        ph = _phone_value((r.get("phone_e164") or "").strip())
+        if not domain or ph is None:
+            continue
+        ptype = (r.get("phone_type") or ph.phone_type or "unknown").strip()
+        if ptype in COMPANY_SKIP_TYPES:
+            continue
+        if (r.get("binding") or "none") != "none" and r.get("first") and r.get("last") and not r.get("phone_ext"):
+            continue                                   # a landline next to one person's name: theirs
+        by_domain.setdefault(domain, []).append((ph, ptype, r.get("source_url") or ""))
+    apollo: dict[str, phones.Phone] = {}
+    for r in info_rows:
+        domain = (r.get("domain") or "").strip().lower()
+        ph = _phone_value((r.get("phone") or "").strip())
+        if domain and ph is not None and ph.phone_type not in COMPANY_SKIP_TYPES:
+            apollo[domain] = ph
+
+    picks: dict[str, dict] = {}
+    for domain in sorted(set(by_domain) | set(apollo)):
+        cands = by_domain.get(domain, [])
+        region = phones.region_for_domain(domain)
+        if domain.endswith((".in", ".uk", ".us")):
+            home = _region_code(region)
+        elif domain in apollo:
+            home = _calling_code(apollo[domain].e164)
+        else:
+            codes = Counter(_calling_code(ph.e164) for ph, _, _ in cands)
+            home = sorted(codes.items(), key=lambda kv: (-kv[1], kv[0]))[0][0] if codes else ""
+        site = sorted(cands, key=lambda c: (bool(home) and _calling_code(c[0].e164) != home,
+                                            COMPANY_TYPE_RANK.get(c[1], 4), _page_rank(c[2]), c[0].e164))
+        best = site[0] if site else None
+        best_home = best is not None and (not home or _calling_code(best[0].e164) == home)
+        ap = apollo.get(domain)
+        ap_home = ap is not None and (not home or _calling_code(ap.e164) == home)
+        if best is not None and best_home and COMPANY_TYPE_RANK.get(best[1], 4) <= 1:
+            use_site = True                            # the company's own main line
+        elif ap_home:
+            use_site = False
+        elif best is not None and best_home:
+            use_site = True                            # e.g. the mobile a small Indian company lists
+        else:
+            use_site = ap is None
+        if use_site:
+            ph, ptype, src = best[0], best[1], f"website: {best[2]}".strip()
+        else:
+            ph, ptype, src = ap, ap.phone_type, "apollo"
+        picks[domain] = {"company_phone": ph.international(), "company_phone_e164": ph.e164,
+                         "company_phone_type": ptype, "company_phone_source": src.rstrip(":")}
+    return picks
+
+
+def fill_company_phones(out_dir: str | Path) -> dict[str, int]:
+    """Write each domain's company line onto its lead rows. Returns rows with a company
+    phone per lead file. Rows of a domain with no company number keep what they have."""
+    out = Path(out_dir)
+    site = read_csv_rows(out / "unbound.csv") + read_csv_rows(out / "company.csv")
+    picks = pick_company_phones(site, companyinfo.read_rows(out / companyinfo.FILE))
+    counts = {name: 0 for name in LEAD_FILES}
+    for name in LEAD_FILES:
+        p = out / name
+        if not p.exists():
+            continue
+        rows = read_csv_rows(p)
+        changed = csv_header(p) != FIELDS
+        for r in rows:
+            pick = picks.get((r.get("domain") or "").strip().lower())
+            if pick and any(r.get(k, "") != v for k, v in pick.items()):
+                r.update(pick)
+                changed = True
+        if changed:
+            write_csv_atomic(p, rows)
+        counts[name] = sum(1 for r in rows if r.get("company_phone_e164"))
     return counts
 
 
@@ -1919,6 +2055,8 @@ def cmd_run(args) -> int:
     if opts.carrier is not None:
         stats += f", {opts.carrier.used} carrier lookup(s)"
     log(f"Finished: {processed} domain(s) handled; {stats}.")
+    if processed:
+        company_phones_log(Path(args.out))
     return 0
 
 
@@ -2050,6 +2188,7 @@ def cmd_enrich(args) -> int:
                      f"compan(ies) looked up ({companyinfo.FILE})")
     log(f"Enrich finished: {counts['added']} new row(s), {counts['updated']} improved, "
         f"{counts['reguessed']} re-guessed with a learned email format; " + "; ".join(parts) + ".")
+    company_phones_log(out)
     return 0
 
 
@@ -2102,6 +2241,22 @@ def cmd_merge(args) -> int:
                     sources.add(p.parent)
     counts = merge_outputs(args.out, sorted(sources))
     log(f"Merged {len(sources)} artifact dir(s): " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    return 0
+
+
+def company_phones_log(out: Path) -> None:
+    counts = fill_company_phones(out)
+    total = len(read_csv_rows(out / "people.csv"))
+    log(f"Company phones: {counts['people.csv']} of {total} people.csv row(s) carry their company's main line "
+        f"(review.csv {counts['review.csv']}, catchall.csv {counts['catchall.csv']}).")
+
+
+def cmd_company_phones(args) -> int:
+    out = Path(args.out)
+    if not out.exists():
+        log(f"Company phones: {out} does not exist yet; run a harvest first.")
+        return 0
+    company_phones_log(out)
     return 0
 
 
@@ -2189,6 +2344,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-domains", type=int, default=300, help="--plan: cap on domains (default 300)")
     p.add_argument("--batch-size", type=int, default=40, help="--plan: domains per batch (default 40)")
     p.add_argument("--merge-from", metavar="DIR", help="workflow helper: merge artifact dirs under DIR into --out")
+    p.add_argument("--company-phones", action="store_true",
+                   help="fill the company_phone columns of the lead files in --out from unbound.csv, "
+                        "company.csv and company-info.csv (no network; runs after every harvest, enrich and merge)")
     p.add_argument("--verify-pending", action="store_true",
                    help="verify-only: SMTP-check unverified rows already in --out (needs --force-smtp or a proxy)")
     p.add_argument("--retry-unverified", action="store_true",
@@ -2234,6 +2392,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_selftest(args)
     if args.merge_from:
         return cmd_merge(args)
+    if args.company_phones:
+        return cmd_company_phones(args)
     if args.quota:
         return cmd_quota(args)
     if args.enrich:

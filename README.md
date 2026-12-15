@@ -53,7 +53,8 @@ python -m pip install pytest && python -m pytest -q tests
 | `--workers INT` | Sites crawled at the same time (added), default 8, max 16. Each site still gets its own 1-request-per-2-s limit and `Crawl-delay`; only different sites run side by side. At most 8 HTTP requests are in flight at once across all sites. Results are written by one thread. |
 | `--proxy-env` | Read `SOCKS5_PROXY` from the environment. Without this flag the variable is ignored. |
 | `--plan DIR`, `--max-domains`, `--batch-size` | Workflow helper (added): drops done domains, caps, writes `DIR/batch-NNN.txt`, prints the matrix JSON and writes `matrix`/`count` to `$GITHUB_OUTPUT`. |
-| `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`. |
+| `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`, then fills the company phone columns. |
+| `--company-phones` | No network (added in 1.8.0): fill the `company_phone` columns of the lead files in `--out` from `unbound.csv`, `company.csv` and `company-info.csv`. Also runs on its own after every harvest, `--enrich` and publish merge. See [Company phone line](#company-phone-line). |
 | `--verify-pending` | Verify-only (added): no crawling. Checks rows in `--out` that are `status=unverified` with an empty `verified_at`, rebuilds guessed candidates from the `source` column, and rewrites `people.csv`, `valid.csv`, `catchall.csv` and `new-leads.csv` in place. Needs a proxy or `--force-smtp`. Safe to run twice. |
 | `--retry-unverified` | With `--verify-pending`: also retry rows already tried once (inconclusive, `verified_at` set). |
 | `--phones` / `--no-phones` | Phone harvesting, on by default. |
@@ -305,10 +306,11 @@ All files share one schema:
 ```
 email,first,last,title,company,domain,linkedin,phone,status,dmarc,confidence,source,verified_at,
 phone_raw,phone_e164,phone_type,phone_ext,whatsapp,binding,tier,line_type,line_type_confidence,
-dnd_status,source_url
+dnd_status,source_url,company_phone,company_phone_e164,company_phone_type,company_phone_source
 ```
 
-Older CSVs with the short header are upgraded in place the first time 1.1.0 writes to them.
+Older CSVs with a shorter header are upgraded in place the first time a newer version writes
+to them (the phone columns came in 1.1.0, the company phone columns in 1.8.0).
 
 | File | Contents |
 |---|---|
@@ -361,6 +363,36 @@ records *how* it was tied to a name and *what kind of line* it is.
 | B | document binding + mobile | `people.csv` |
 | C | any binding + fixed line + extension | `company.csv`, only if that company has no A or B |
 | D | everything else | `unbound.csv` only |
+
+### Company phone line
+
+Person-grade numbers (tier A and B) are rare: most sites, and almost every US site, publish
+only a main line. Before 1.8.0 those main lines stayed in `unbound.csv`, so a lead list could
+show no phone at all. Since 1.8.0 every lead row (`people.csv`, `valid.csv`, `catchall.csv`,
+`review.csv`, `new-leads.csv`) also carries its **company's main line** in four columns:
+
+| Column | Meaning |
+|---|---|
+| `company_phone` | International format, e.g. `+91 80 2222 3333` |
+| `company_phone_e164` | The same number in E.164 |
+| `company_phone_type` | `fixed_line`, `mobile`, `toll_free`, `uan`, or `fixed_line_or_mobile` (US numbers) |
+| `company_phone_source` | `website: <page URL>` or `apollo` (from `company-info.csv`) |
+
+The `phone` column is untouched: it still means the person's own number and is filled only for
+A/B (or C) bindings. One number is picked per company:
+
+1. **Candidates**: numbers on the company's own site that are not bound to one person
+   (`unbound.csv`, plus the main number of `company.csv` switchboard rows), and Apollo's
+   company number. Premium-rate, shared-cost, voicemail and similar numbers are skipped, and so
+   is a landline printed next to one person's name.
+2. **Home country**: the TLD for country domains (`.in` means India, `+91`), else Apollo's
+   number, else the most common country among the site's numbers. Home-country numbers win.
+3. **Order**: a site landline or toll-free number (contact page first, then the home page,
+   then other pages, then PDFs); else Apollo's number; else a site mobile (many small Indian
+   companies publish only a mobile, which is kept as their company line).
+
+Indian numbers keep their `+91` country code and their real type: 10-digit mobiles starting 6
+to 9, landlines with their STD code (`+91 80 …`, `+91 22 …`), and 1800 toll-free numbers.
 
 **Line type** comes from the numbering plan, and the two countries differ:
 
@@ -772,7 +804,13 @@ Those obligations sit with whatever system you use to send.
 * Apollo company details (1.7.0) stay well under Apollo's free limits (150 a run, 500 a day,
   against 200 an hour and 600 a day), are skipped with `--no-credits` because Apollo does not
   say in its answers whether a lookup uses credits, store nothing when Apollo matches a
-  different company, and go to their own `company-info.csv` rather than changing any lead row.
+  different company, and go to their own `company-info.csv`. Since 1.8.0 Apollo's company
+  number can fill a lead row's `company_phone` column; nothing else from Apollo changes a lead row.
+* The company phone line (1.8.0) goes into its own `company_phone` columns, never into `phone`,
+  so a switchboard or a shared mobile is never presented as a person's direct number, and the
+  "has a mobile" filter on the dashboard still counts only tier A and B. A row of a company with
+  no usable number keeps whatever it had. The publish job now installs `requirements.txt`
+  because the pick needs `phonenumbers`.
 * GetProspect and Lusha (added in 1.4.0) use their official APIs, not their web apps,
   because both free plans include API access. Their caps sit under the free plans (see
   [Free API enrichment](#free-api-enrichment)), they reveal 1 person per company, never ask
@@ -811,6 +849,14 @@ stopping when Apollo's headers say the hour is nearly used, 401 / 403 / 429 / 5x
 Apollo for the run, a refresh replacing the old row, spreadsheet formulas neutralised, a CLI
 run with only an Apollo key making company calls only, and `--no-apollo` / `--no-credits`
 skipping it.
+
+`tests/test_company_phone.py` has 13 tests for the company phone line: an Indian landline
+beating an Indian mobile and keeping `+91`, an Indian mobile kept when it is the only number,
+a `.in` company preferring its Indian mobile over a foreign Apollo number, Apollo beating a
+site mobile, a site main line beating Apollo, the home country following Apollo for an Indian
+company on `.com`, contact pages first, named landlines and premium numbers skipped, old
+headers upgraded, the person's `phone` left alone, the publish merge filling `people.csv` and
+`new-leads.csv`, formula cells rejected, and the `--company-phones` flag.
 
 `tests/test_freeapis.py` covers the GetProspect and Lusha clients against a fake HTTP
 session (no network): search filtered to the company's domain, one reveal per company with

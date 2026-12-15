@@ -6,7 +6,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "Everyone"], ["review.csv", "Review"],
   ["company.csv", "Company lines"], ["unbound.csv", "Unbound numbers"], ["company-info.csv", "Company details"]];
 const INFO_COLS = ["domain", "name", "industry", "employees", "founded", "revenue", "city", "country", "phone", "linkedin", "website"];
-const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "tier", "line_type", "whatsapp", "linkedin"];
+const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "company_phone", "tier", "line_type", "whatsapp", "linkedin"];
 const MAX_PARALLEL = 10;
 const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
   domains: ["Domains", "The list the harvester works through"], leads: ["Leads", "People and emails found so far"],
@@ -394,6 +394,7 @@ function renderCounts() {
     kpi(st.unverified || 0, "unverified", "#818cf8"), kpi(d.tried_inconclusive, "tried, inconclusive", "#64748b"),
     kpi(st.role || 0, "role addresses", "#22d3ee"), kpi(st.name_only || 0, "names, no email", "#a78bfa"), kpi(d.files["review.csv"], "for review", "#f87171"),
     kpi(((d.phone_tiers || {}).A || 0) + ((d.phone_tiers || {}).B || 0), "person mobiles (A+B)", "#2dd4bf"),
+    kpi(d.company_phone_rows || 0, "leads with a company phone", "#4ade80"),
     kpi(d.files["company.csv"] || 0, "company lines (C)", "#94a3b8"), kpi(d.files["company-info.csv"] || 0, "companies with details", "#fbbf24"));
 }
 async function loadLeads(force = false) {

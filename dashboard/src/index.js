@@ -194,7 +194,7 @@ async function dataStats(env, force = false) {
   const cached = await kvGet(env, "stats");
   let sha = headMemo.sha;
   if (force || !sha || Date.now() - headMemo.at > 8000) { sha = await dataHead(env); headMemo = { sha, at: Date.now() }; }
-  if (!force && cached && cached.sha === sha && cached.v === 3) return cached;
+  if (!force && cached && cached.sha === sha && cached.v === 4) return cached;
 
   const names = ["domains.txt", "out/done.txt", "out/people.csv", "out/valid.csv", "out/catchall.csv", "out/review.csv", "out/new-leads.csv",
     "out/company.csv", "out/unbound.csv", "out/company-info.csv"];
@@ -207,9 +207,9 @@ async function dataStats(env, force = false) {
   const rows = parseCSV(people);
   const h = rows[0] || [];
   const [si, vi, ei, di, tri] = ["status", "verified_at", "email", "domain", "tier"].map((k) => h.indexOf(k));
-  const [fi, li, tti, sri] = ["first", "last", "title", "source"].map((k) => h.indexOf(k));
+  const [fi, li, tti, sri, cpi] = ["first", "last", "title", "source", "company_phone_e164"].map((k) => h.indexOf(k));
   const byStatus = {}; let toVerify = 0; let tried = 0; const vdom = new Set(); const tiers = {};
-  const sources = {}; let useful = 0;
+  const sources = {}; let useful = 0; let companyPhones = 0;
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i]; const st = r[si] || "";
     byStatus[st] = (byStatus[st] || 0) + 1;
@@ -219,6 +219,7 @@ async function dataStats(env, force = false) {
     const s = sources[sourceOf(r[sri])] ||= { people: 0, email: 0, valid: 0, useful: 0 };
     s.people++; if (r[ei]) s.email++; if (st === "valid") s.valid++; if (isUseful) s.useful++;
     if (tri >= 0 && r[tri]) tiers[r[tri]] = (tiers[r[tri]] || 0) + 1;
+    if (cpi >= 0 && r[cpi]) companyPhones++;
     if (st === "unverified" && r[ei] && r[di]) {
       if (r[vi]) tried++; else { toVerify++; vdom.add(r[di].toLowerCase()); }
     }
@@ -227,12 +228,12 @@ async function dataStats(env, force = false) {
   const commits = (await cr.json()).map((c) => ({ sha: c.sha.slice(0, 7), msg: c.commit.message.split("\n")[0].slice(0, 90), ts: iso(c.commit.committer.date) }));
 
   const stats = {
-    v: 3, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
+    v: 4, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
     people_status: byStatus, to_verify_rows: toVerify, to_verify_domains: vdom.size, tried_inconclusive: tried,
     files: { "people.csv": Math.max(0, rows.length - 1), "valid.csv": countRows(valid), "catchall.csv": countRows(catchall),
       "review.csv": countRows(review), "new-leads.csv": countRows(newLeads),
       "company.csv": countRows(company), "unbound.csv": countRows(unbound), "company-info.csv": countRows(companyInfo) },
-    phone_tiers: tiers,
+    phone_tiers: tiers, company_phone_rows: companyPhones,
     sources, useful,
     commits,
   };
