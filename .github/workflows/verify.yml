@@ -1,0 +1,99 @@
+name: leadforge-verify
+
+# Email check without a PC: asks a free verification API (QuickEmailVerification, 100 checks a
+# day) about the addresses the harvest could not settle, then pushes the result to the private
+# data repo. Port 25 is not needed, so it runs on a hosted runner.
+#
+# Needs secrets.QUICKEMAILVERIFICATION_API_KEY besides the data repo settings of the main
+# workflow. Without the key the check is skipped and nothing changes. Logs show counts and
+# masked company labels only; addresses and the key never appear.
+
+on:
+  schedule:
+    - cron: "30 2 * * *"              # once a day: the free allowance is per day
+  workflow_dispatch:
+    inputs:
+      max_checks:
+        description: "Maximum checks in this run (empty = the whole daily free allowance)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+# Same group as the harvest: both write the data repo, so they never run at the same time.
+concurrency:
+  group: leadforge
+  cancel-in-progress: false
+
+env:
+  LEADFORGE_MASK_DOMAINS: "1"
+
+jobs:
+  verify:
+    # Copies of this repo without the data repo settings (for example the upstream) do nothing.
+    if: ${{ vars.DATA_REPO != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check configuration
+        id: cfg
+        env:
+          HAS_DATA_KEY: ${{ secrets.DATA_REPO_SSH_KEY != '' }}
+          HAS_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY != '' }}
+        run: |
+          if [ "$HAS_DATA_KEY" != "true" ]; then
+            echo "::error::Missing secret DATA_REPO_SSH_KEY; see README > Private data repo"
+            exit 1
+          fi
+          if [ "$HAS_API_KEY" != "true" ]; then
+            echo "::notice::No QUICKEMAILVERIFICATION_API_KEY secret: the email check is skipped."
+          fi
+          echo "ready=$HAS_API_KEY" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ssh-key: ${{ secrets.DATA_REPO_SSH_KEY }}
+          path: data
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        if: steps.cfg.outputs.ready == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - if: steps.cfg.outputs.ready == 'true'
+        run: pip install -r requirements.txt
+      - name: Check emails through the verification API
+        if: steps.cfg.outputs.ready == 'true'
+        env:
+          QUICKEMAILVERIFICATION_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY }}
+          MAX_CHECKS: ${{ inputs.max_checks }}
+        run: |
+          test -f data/out/people.csv || { echo "No people.csv yet; run the harvest first."; exit 0; }
+          extra=""
+          case "$MAX_CHECKS" in
+            ''|*[!0-9]*) ;;
+            *) extra="--verify-api-max $MAX_CHECKS" ;;
+          esac
+          python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 20 $extra
+      - name: Commit and push to the data repo
+        if: steps.cfg.outputs.ready == 'true'
+        working-directory: data
+        run: |
+          git config user.name "leadforge-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add out/
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "leadforge: email check through the API [skip ci]"
+          git pull --rebase --autostash
+          git push

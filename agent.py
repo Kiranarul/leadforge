@@ -8,7 +8,8 @@ Config (agent.config.json next to this file, git-ignored):
   {"url": "https://<worker>.workers.dev", "token_file": "C:/path/to/AGENT_TOKEN.txt",
    "key_files": {"HUNTER_API_KEY": "C:/path/to/hunter.txt", "LUSHA_API_KEY": "C:/path/to/lusha.txt"}}
 "key_files" is optional and read by verify-local.ps1 (free enrichment). Supported names:
-HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY, APOLLO_API_KEY (company details only).
+HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY, APOLLO_API_KEY (company details only),
+QUICKEMAILVERIFICATION_API_KEY (email check through an API, for rows SMTP could not settle).
 The agent also reports each lead source's free limits (leadforge.py --quota: free balance calls only)
 at start, after every job, every 6 hours and when the dashboard asks. "data_dir" (optional) is the
 private data repo, default ../leadforge-data.
@@ -29,13 +30,14 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 HERE = Path(__file__).resolve().parent
 POLL_S = 10
 PUSH_S = 3
 LOG_LINES = 80
 QUOTA_EVERY_S = 6 * 3600
-QUOTA_KEYS = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY")
+QUOTA_KEYS = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY",
+              "QUICKEMAILVERIFICATION_API_KEY")
 PENDING_RE = re.compile(r"Verify-only: (\d+) row\(s\) pending across (\d+) domain")
 PROGRESS_RE = re.compile(r"^PROGRESS (\d+)/(\d+)")
 FINISHED_RE = re.compile(r"^(Verify-only finished: .*|STOPPED: .*|Nothing changed\. Done\.|Done\..*)$")

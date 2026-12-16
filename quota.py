@@ -18,6 +18,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import apiverify
 import collect
 import companyinfo
 import enrich
@@ -133,5 +134,22 @@ def report(out_dir, keys: dict, live: bool = True, make=None) -> dict:
     st = _status(bool(key), t["used"], t["cap"], t["left"])
     t.setdefault("status", PAUSED if st == EXHAUSTED else st)       # a daily limit: back tomorrow
     tools.append(t)
+
+    # Email check API (apiverify.py): free checks per day; the key check uses the free sandbox
+    vstate = apiverify.State(Path(out_dir) / apiverify.STATE_FILE)   # read only, never saved here
+    for name, cls in apiverify.CLIENTS.items():
+        key = keys.get(apiverify.KEYS[name], "")
+        t = {"name": name, "label": cls.label + " (email check)", "kind": "api", "unit": "checks today",
+             "used": vstate.used(name), "cap": cls.per_day, "left": vstate.left(name),
+             "resets": (now + timedelta(days=1)).strftime("%Y-%m-%d"),
+             "note": "Checks that an address exists, without port 25. No new leads come from it"}
+        if key and live:
+            try:
+                (make(name, key) if make else cls(key)).check()
+            except enrich.ProviderStop as e:
+                t["status"], t["note"] = ERROR, str(e)
+        st = _status(bool(key), t["used"], t["cap"], t["left"])
+        t.setdefault("status", PAUSED if st == EXHAUSTED else st)   # a daily limit: back tomorrow
+        tools.append(t)
 
     return {"version": 1, "checked": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "month": month, "tools": tools}

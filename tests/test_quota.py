@@ -70,7 +70,8 @@ def write_state(out, collect=None, usage=None):
 def test_all_sources_listed_in_order(tmp_path):
     rep = quota.report(tmp_path, ALL_KEYS, make=maker())
     assert [t["name"] for t in rep["tools"]] == [
-        "hunter", "getprospect", "lusha", "apollo"]           # API sources only since 1.6.0
+        "hunter", "getprospect", "lusha", "apollo",           # API sources only since 1.6.0
+        "quickemailverification"]                             # email check API since 1.9.0
     t = by_name(rep)
     assert t["hunter"]["status"] == "ready" and t["hunter"]["left"] == 40
     assert t["getprospect"]["status"] == "ready" and t["getprospect"]["left"] == 30

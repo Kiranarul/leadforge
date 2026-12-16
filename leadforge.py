@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apiverify  # noqa: E402  (email checks through a free verification API)
 import collect  # noqa: E402  (the people pass shared by GetProspect and Lusha)
 import companyinfo  # noqa: E402  (Apollo company details, free API)
 import enrich  # noqa: E402  (takes this module as an argument; it never imports leadforge)
@@ -51,7 +52,7 @@ from cache import DiskCache  # noqa: E402
 from carrier import CarrierLookup  # noqa: E402
 from sources import directories, documents, onpage, registry, tenders  # noqa: E402
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 
 # --------------------------------------------------------------------------
 # Constants
@@ -2076,7 +2077,39 @@ def phone_options(args, start: float, cache) -> PhoneOptions:
                         deadline=deadline, carrier=carrier, vertical=args.vertical or "")
 
 
+def cmd_verify_api(args) -> int:
+    """Email check through a verification API: works where port 25 is blocked (GitHub, clouds)."""
+    out = Path(args.out)
+    clients = []
+    for name, cls in apiverify.CLIENTS.items():
+        k = enrich.load_key(apiverify.KEYS[name])
+        if k:
+            _add_redaction(k)
+            clients.append(cls(k))
+    if not clients:
+        log("API check skipped: no QUICKEMAILVERIFICATION_API_KEY is set (see README > Email check without a PC).")
+        return 0
+    if not (out / "people.csv").exists():
+        log("API check: no people.csv yet; run a harvest first.")
+        return 0
+    per_day = {}
+    if args.verify_api_per_day is not None:
+        per_day = {c.name: min(args.verify_api_per_day, c.per_day) for c in clients}
+    opts = apiverify.Options(max_checks=args.verify_api_max, per_day=per_day, retry=args.retry_unverified,
+                             catchall=not args.no_recheck_catchall,
+                             budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
+    log(f"LeadForge {VERSION}: verify-only through " + ", ".join(c.label for c in clients) + ".")
+    state = apiverify.State(out / apiverify.STATE_FILE)
+    counts = apiverify.run(sys.modules[__name__], out, clients, state, opts, log=log)
+    checks = counts.pop("checks", 0)
+    log(f"API check finished: {checks} check(s) used; "
+        + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing pending"))
+    return 0
+
+
 def cmd_verify(args) -> int:
+    if args.verify_api:
+        return cmd_verify_api(args)
     proxy = load_proxy(args)
     if not proxy and not args.force_smtp:
         log("--verify-pending needs a SOCKS5 proxy (--proxy-env) or --force-smtp (direct port 25).")
@@ -2196,7 +2229,8 @@ def cmd_quota(args) -> int:
     """One QUOTA_JSON line for the PC agent / dashboard. Keys are read like --enrich and never printed."""
     import quota
     keys = {}
-    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", companyinfo.KEY):
+    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", companyinfo.KEY,
+                 *apiverify.KEYS.values()):
         k = enrich.load_key(name)
         if k:
             _add_redaction(k)
@@ -2351,6 +2385,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="verify-only: SMTP-check unverified rows already in --out (needs --force-smtp or a proxy)")
     p.add_argument("--retry-unverified", action="store_true",
                    help="--verify-pending: also retry rows tried before that stayed unverified")
+    p.add_argument("--verify-api", action="store_true",
+                   help="--verify-pending: check through a free verification API instead of SMTP "
+                        "(no port 25 needed; key: QUICKEMAILVERIFICATION_API_KEY or *_FILE)")
+    p.add_argument("--verify-api-max", type=int, default=None, metavar="N",
+                   help="--verify-api: at most N checks in this run (default: the daily free allowance)")
+    p.add_argument("--verify-api-per-day", type=int, default=None, metavar="N",
+                   help="--verify-api: use at most N of the daily free checks (default: all of them)")
+    p.add_argument("--no-recheck-catchall", action="store_true",
+                   help="--verify-api: leave catchall.csv rows alone (default: each is asked about once)")
     en = p.add_argument_group("free API enrichment (--enrich)")
     en.add_argument("--enrich", action="store_true",
                     help="enrich-only: add people from the free Hunter, GetProspect and Lusha quotas "
@@ -2407,9 +2450,14 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--enrich-refresh-days must be at least 1")
         return cmd_enrich(args)
     if args.verify_pending:
-        if args.no_smtp:
+        if args.no_smtp and not args.verify_api:
             parser.error("--verify-pending cannot be combined with --no-smtp")
+        for n in ("verify_api_max", "verify_api_per_day"):
+            if (getattr(args, n) or 0) < 0:
+                parser.error(f"--{n.replace('_', '-')} cannot be negative")
         return cmd_verify(args)
+    if args.verify_api:
+        parser.error("--verify-api needs --verify-pending")
     if not args.domains:
         parser.error("--domains is required")
     if args.plan:

@@ -56,7 +56,11 @@ python -m pip install pytest && python -m pytest -q tests
 | `--merge-from DIR` | Workflow helper (added): the publish merge. Merges every artifact folder under `DIR` into `--out`, then fills the company phone columns. |
 | `--company-phones` | No network (added in 1.8.0): fill the `company_phone` columns of the lead files in `--out` from `unbound.csv`, `company.csv` and `company-info.csv`. Also runs on its own after every harvest, `--enrich` and publish merge. See [Company phone line](#company-phone-line). |
 | `--verify-pending` | Verify-only (added): no crawling. Checks rows in `--out` that are `status=unverified` with an empty `verified_at`, rebuilds guessed candidates from the `source` column, and rewrites `people.csv`, `valid.csv`, `catchall.csv` and `new-leads.csv` in place. Needs a proxy or `--force-smtp`. Safe to run twice. |
-| `--retry-unverified` | With `--verify-pending`: also retry rows already tried once (inconclusive, `verified_at` set). |
+| `--retry-unverified` | With `--verify-pending`: also retry rows already tried once (inconclusive, `verified_at` set). With `--verify-api`: ask again about addresses asked before. |
+| `--verify-api` | With `--verify-pending` (added in 1.9.0): check through a free verification API instead of SMTP. No port 25 and no proxy needed, so it runs on GitHub. Key: `QUICKEMAILVERIFICATION_API_KEY` or `QUICKEMAILVERIFICATION_API_KEY_FILE`; without a key it does nothing. See [Email check without a PC](#option-c-email-check-without-a-pc-verification-api). |
+| `--verify-api-max N` | With `--verify-api`: at most N checks in this run. |
+| `--verify-api-per-day N` | With `--verify-api`: use at most N of the daily free checks. |
+| `--no-recheck-catchall` | With `--verify-api`: leave `catchall.csv` rows alone. |
 | `--phones` / `--no-phones` | Phone harvesting, on by default. |
 | `--only A,B` | Phone sources to run, from `onpage,documents,tenders,directories,registry`. Default `onpage,documents`. An unknown name is an error. |
 | `--no-documents` | Do not read the site's PDFs. |
@@ -140,6 +144,52 @@ stay `unverified` with `verified_at` set, meaning "tried, inconclusive".
 port 25: username auth, forwards to port 25 only, firewall on, credentials saved to
 `/root/socks5_proxy.txt` (never printed). Put the value in the `SOCKS5_PROXY` secret. Untested
 on a real server.
+
+### Option C: email check without a PC (verification API)
+
+Added in 1.9.0. `--verify-pending --verify-api` asks a verification service whether an address
+exists instead of talking to the company's mail server. It needs outbound HTTPS only, so it
+runs on a GitHub-hosted runner and no PC or proxy is involved.
+
+Service: [QuickEmailVerification](https://quickemailverification.com/). Its free plan includes
+the API with 100 checks a day (checked 2026-12-16 with a free key). One free account only:
+opening several to multiply the allowance breaks the service's terms.
+
+What is asked about, in this order, each address once (`out/verify-state.json` remembers by
+hash; the file holds no addresses):
+
+1. `people.csv` rows still `unverified`,
+2. `people.csv` rows the SMTP check left as `greylist`,
+3. `catchall.csv` rows. The SMTP check files every Microsoft 365 company there without probing,
+   and the service can often tell those addresses apart.
+
+How an answer changes a row:
+
+| Answer | Row becomes |
+|---|---|
+| valid, company does not accept everything | `valid` (moves to `people.csv` and `valid.csv`) |
+| valid, but the company accepts every address | `catchall` for every pending row of that company, for 1 check; remembered for 90 days so later rows of that company cost nothing |
+| rejected | the next guess is tried (at most 3 per person); when all are rejected: `invalid`, email cleared as the SMTP check does |
+| greylisted | `greylist` |
+| could not tell (timeout and similar) | unchanged; after 2 such answers the company is left for another day |
+| company has no mail server | unchanged, company not asked about again |
+
+A guess that is confirmed tells LeadForge the company's format, so that format is tried first
+for the next person there.
+
+**On GitHub:** `.github/workflows/verify.yml` runs it once a day (and on demand), commits
+`out/` to the data repo and shares the `leadforge` concurrency group with the harvest, so the
+two never write at once. Store the key as the repository secret
+`QUICKEMAILVERIFICATION_API_KEY` on the repo that runs the workflows. Without the secret the
+job does nothing. Logs show counts and masked company labels only.
+
+**On the PC:** `verify-local.ps1` runs the same check after the SMTP check when the key file is
+named in `agent.config.json` under `key_files` (skip with `-NoApiCheck`). With the key
+configured, a blocked port 25 no longer stops the run.
+
+Only email addresses are sent to the service: no names, titles or phone numbers. The key is
+sent as a query parameter (the service offers no header), so request URLs and error texts are
+never logged, and the key goes through the redaction filter as well.
 
 ## Dashboard (Cloudflare Worker)
 
@@ -811,6 +861,13 @@ Those obligations sit with whatever system you use to send.
   "has a mobile" filter on the dashboard still counts only tier A and B. A row of a company with
   no usable number keeps whatever it had. The publish job now installs `requirements.txt`
   because the pick needs `phonenumbers`.
+* The API email check (1.9.0) is a free third-party service, which the original brief did not
+  foresee: it was added because the PC with port 25 was a dependency. It stays inside the free
+  plan (100 checks a day, one account), sends addresses only, asks about each address once,
+  tries 3 guesses per person instead of the SMTP check's 6 to save checks, changes nothing when
+  the service cannot tell, and does nothing without a key. Its workflow is the only scheduled
+  one; the harvest stays manual. The enrichment keys (Hunter and the others) still stay on the
+  PC; only the verification key is meant to be stored as a GitHub secret.
 * GetProspect and Lusha (added in 1.4.0) use their official APIs, not their web apps,
   because both free plans include API access. Their caps sit under the free plans (see
   [Free API enrichment](#free-api-enrichment)), they reveal 1 person per company, never ask
@@ -867,11 +924,22 @@ window, the daily and monthly search caps, a CLI run with only these two keys, t
 kept under `collect`, a hidden surname guessed when the format needs only the initial, and a
 revealed email replacing an earlier guess.
 
-`tests/test_quota.py` covers `--quota` with fake clients (no network): every source listed,
+`tests/test_quota.py` covers `--quota` with fake clients (no network): every source listed
+(the email check API since 1.9.0),
 no calls without keys, the Apollo row counted per day (paused at the daily cap, what is left
 taken from the last run's headers, key problems shown as errors), no browser rows, zero credits and
 reached caps shown as used up, Lusha's daily stop shown as paused, errors reported without
 the key, read-only state, and the one-line `QUOTA_JSON` output with keys redacted.
+
+`tests/test_apiverify.py` has 27 tests for the API email check against fakes (no network): the
+key sent only as a parameter and never in an error, HTTP 401 / 402 / 403 / 429 / 5xx and a
+low-credit answer stopping the service, the key check using the free sandbox, a valid answer
+filling `valid.csv`, the next guess tried and the confirmed format going first for colleagues,
+all guesses rejected clearing the address, a published address asked once, an accept-all answer
+settling the company for one check and being remembered, a catch-all row promoted, the order
+(unverified, greylist, catch-all), each address asked once unless `--retry-unverified`, unclear
+answers and missing mail servers changing nothing, the daily allowance and run cap, logs and
+the state file holding no addresses, the CLI without a key, and the quota row.
 
 ## Roadmap
 

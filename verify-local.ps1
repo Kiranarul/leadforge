@@ -11,9 +11,12 @@
      (enrichment results are still saved) and the script exits 1.
   4. EHLO name: LEADFORGE_HELO if set, else this connection's reverse-DNS (PTR) name, else the PC name
   5. leadforge.py --verify-pending --force-smtp
-  6. commit + push (skipped with -NoPush)
+  6. when QUICKEMAILVERIFICATION_API_KEY(_FILE) is configured: leadforge.py --verify-pending
+     --verify-api for the rows SMTP could not settle (greylisted, catch-all, port 25 blocked);
+     skipped with -NoApiCheck
+  7. commit + push (skipped with -NoPush)
 
-  API keys: HUNTER_ / GETPROSPECT_ / LUSHA_ / APOLLO_API_KEY_FILE from the environment, else the
+  API keys: HUNTER_ / GETPROSPECT_ / LUSHA_ / APOLLO_ / QUICKEMAILVERIFICATION_API_KEY_FILE from the environment, else the
   "key_files" entry of agent.config.json ({"HUNTER_API_KEY": "C:/path/to/file", ...}).
   Only file paths are configured; the keys themselves are never printed.
 
@@ -30,6 +33,7 @@ param(
   [switch]$RetryUnverified,
   [switch]$NoEnrich,
   [int]$EnrichMinutes = 20,
+  [switch]$NoApiCheck,
   [switch]$NoPush
 )
 $ErrorActionPreference = 'Stop'
@@ -60,18 +64,21 @@ try {
 } catch { Write-Host 'Note: could not update Python libraries; continuing with what is installed.' }
 finally { $ErrorActionPreference = $prev }
 
-if (-not $NoEnrich) {
-  # Key file paths: environment first, then agent.config.json "key_files".
-  $cfgPath = Join-Path $PSScriptRoot 'agent.config.json'
-  $keyFiles = $null
-  if (Test-Path $cfgPath) { try { $keyFiles = (Get-Content $cfgPath -Raw | ConvertFrom-Json).key_files } catch { } }
-  $keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY', 'APOLLO_API_KEY'
-  foreach ($k in $keyNames) {
-    $var = "$($k)_FILE"
-    if (-not [Environment]::GetEnvironmentVariable($var) -and $keyFiles -and $keyFiles.$k) {
-      [Environment]::SetEnvironmentVariable($var, [string]$keyFiles.$k, 'Process')
-    }
+# Key file paths: environment first, then agent.config.json "key_files".
+$cfgPath = Join-Path $PSScriptRoot 'agent.config.json'
+$keyFiles = $null
+if (Test-Path $cfgPath) { try { $keyFiles = (Get-Content $cfgPath -Raw | ConvertFrom-Json).key_files } catch { } }
+$keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY', 'APOLLO_API_KEY'
+$checkKey = 'QUICKEMAILVERIFICATION_API_KEY'
+foreach ($k in ($keyNames + $checkKey)) {
+  $var = "$($k)_FILE"
+  if (-not [Environment]::GetEnvironmentVariable($var) -and $keyFiles -and $keyFiles.$k) {
+    [Environment]::SetEnvironmentVariable($var, [string]$keyFiles.$k, 'Process')
   }
+}
+$apiCheck = (-not $NoApiCheck) -and ([Environment]::GetEnvironmentVariable($checkKey) -or [Environment]::GetEnvironmentVariable("$($checkKey)_FILE"))
+
+if (-not $NoEnrich) {
   $anyKey = $false
   foreach ($k in $keyNames) { if ([Environment]::GetEnvironmentVariable($k) -or [Environment]::GetEnvironmentVariable("$($k)_FILE")) { $anyKey = $true } }
   if ($anyKey) {
@@ -86,8 +93,9 @@ Write-Step 'Checking that port 25 is open from this computer'
 $portBlocked = $LASTEXITCODE -ne 0
 if ($portBlocked) {
   $changed = [bool](git -C $DataDir status --porcelain -- out)
-  if (-not $changed) { Stop-Run 'Port 25 is blocked from this network. Nothing was changed.' }
-  Write-Host 'Port 25 is blocked from this network: emails are not checked this time; saving the new people only.'
+  if (-not $changed -and -not $apiCheck) { Stop-Run 'Port 25 is blocked from this network. Nothing was changed.' }
+  if ($apiCheck) { Write-Host 'Port 25 is blocked from this network: emails are checked through the verification API only.' }
+  else { Write-Host 'Port 25 is blocked from this network: emails are not checked this time; saving the new people only.' }
 }
 
 if (-not $portBlocked -and -not $env:LEADFORGE_HELO) {
@@ -109,14 +117,21 @@ if (-not $portBlocked) {
   if ($LASTEXITCODE -ne 0) { Stop-Run 'Verification failed; see the messages above. Nothing was pushed.' }
 }
 
+if ($apiCheck) {
+  Write-Step 'Checking the remaining emails through the verification API (free daily allowance)'
+  & $Python $tool --verify-pending --verify-api --out $outDir --budget-minutes $BudgetMinutes
+  if ($LASTEXITCODE -ne 0) { Write-Host 'Note: the API check failed; continuing with what was checked.' }
+}
+
 git -C $DataDir add out
 git -C $DataDir diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { Write-Host 'Nothing changed. Done.' -ForegroundColor Green; exit 0 }
-$msg = if ($portBlocked) { 'leadforge: new people from enrichment [skip ci]' } else { 'leadforge: local email verification [skip ci]' }
+$smtpSkipped = $portBlocked -and -not $apiCheck      # no email check of any kind happened
+$msg = if ($smtpSkipped) { 'leadforge: new people from enrichment [skip ci]' } elseif ($portBlocked) { 'leadforge: email check through the API [skip ci]' } else { 'leadforge: local email verification [skip ci]' }
 git -C $DataDir commit --quiet -m $msg
 if ($LASTEXITCODE -ne 0) { Stop-Run 'git commit failed.' }
 if ($NoPush) {
-  if ($portBlocked) { Stop-Run 'New people were committed locally (-NoPush), but port 25 is blocked, so emails were not checked.' }
+  if ($smtpSkipped) { Stop-Run 'New people were committed locally (-NoPush), but port 25 is blocked, so emails were not checked.' }
   Write-Host 'Committed locally (-NoPush). Done.' -ForegroundColor Green; exit 0
 }
 
@@ -128,5 +143,5 @@ if ($LASTEXITCODE -ne 0) {
 }
 git -C $DataDir push --quiet
 if ($LASTEXITCODE -ne 0) { Stop-Run 'git push failed. Your results are committed locally; run the script again later.' }
-if ($portBlocked) { Stop-Run 'New people were saved, but port 25 is blocked from this network, so emails were not checked.' }
+if ($smtpSkipped) { Stop-Run 'New people were saved, but port 25 is blocked from this network, so emails were not checked.' }
 Write-Host 'Done. Updated leads are in the private repo (valid.csv, new-leads.csv).' -ForegroundColor Green
