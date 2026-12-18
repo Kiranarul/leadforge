@@ -1,12 +1,52 @@
 """Copy verified LeadForge contacts into Postroom CRM."""
 
+import argparse
 import csv
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+
+
+def parse_source_date(raw):
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _domain_matches(host, blocked):
+    return bool(host and blocked and (host == blocked or host.endswith("." + blocked)))
+
+
+def is_ignored(address, domain, ignored_emails, ignored_domains):
+    if address in ignored_emails:
+        return True
+    mail_domain = address.partition("@")[2]
+    return any(_domain_matches(host, blocked) for host in (domain, mail_domain) for blocked in ignored_domains)
+
+
+def fetch_ignored(client, origin, token):
+    response = client.get(f"{origin}/api/integrations/leadforge/ignored", headers={"Authorization": f"Bearer {token}"},
+                          allow_redirects=False, timeout=40)
+    if response.status_code != 200:
+        raise ValueError(f"Postroom returned HTTP {response.status_code} while reading the ignored list.")
+    data = response.json()
+    emails = {str(item).strip().lower() for item in (data.get("emails") or []) if str(item).strip()}
+    domains = {str(item).strip().lower() for item in (data.get("domains") or []) if str(item).strip()}
+    return emails, domains
 
 
 def verified_contacts(path):
@@ -14,7 +54,7 @@ def verified_contacts(path):
     company_file = path.with_name("company-info.csv")
     if company_file.exists():
         with company_file.open(encoding="utf-8-sig", newline="") as source:
-            profiles = {r["domain"].strip().lower(): r for r in csv.DictReader(source)}
+            profiles = {r["domain"].strip().lower(): r for r in csv.DictReader(source) if r.get("domain")}
     with path.open(encoding="utf-8-sig", newline="") as source:
         records = csv.DictReader(source)
         if not {"email", "domain", "status", "first", "last"}.issubset(records.fieldnames or []):
@@ -28,41 +68,76 @@ def verified_contacts(path):
             if row.get("status") != "valid" or not (first or last) or not local or not domain or mail_domain != domain:
                 continue
             profile = profiles.get(domain, {})
+            source_date = (row.get("found_at") or row.get("verified_at") or profile.get("checked_at") or "").strip()[:30]
+            company_source_date = (profile.get("checked_at") or source_date).strip()[:30]
             yield {"source_domain": domain, "website": profile.get("website") or domain,
                    **{field: (profile.get(field) or "")[:300] for field in ("city", "state", "country", "address")},
                    "email": address, "first_name": first[:100], "last_name": last[:100],
                    "company": (row.get("company") or domain)[:150], "title": (row.get("title") or "")[:200],
-                   "company_phone": (row.get("company_phone_e164") or row.get("company_phone") or "")[:40]}
+                   "company_phone": (row.get("company_phone_e164") or row.get("company_phone") or "")[:40],
+                   "source_date": source_date, "company_source_date": company_source_date}
 
 
-def sync(path, origin, token):
+def sync(path, origin, token, max_age_days=None, now=None):
     parsed = urlsplit(origin)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.path or parsed.query or parsed.fragment or not token:
         raise ValueError("Postroom requires an HTTPS origin and an import credential.")
+    if max_age_days is not None and max_age_days <= 0:
+        raise ValueError("max_age_days must be greater than zero.")
     contacts = list({row["email"]: row for row in verified_contacts(path)}.values())
-    totals = dict(added=0, skipped=0, invalid=0, companies_created=0)
+    totals = dict(added=0, skipped=0, ignored=0, outdated=0, invalid=0, companies_created=0)
+    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=max_age_days)) if max_age_days else None
     with requests.Session() as client:
-        for index in range(0, len(contacts), 100):
+        ignored_emails, ignored_domains = fetch_ignored(client, origin, token)
+        sendable = []
+        for row in contacts:
+            if is_ignored(row["email"], row["source_domain"], ignored_emails, ignored_domains):
+                totals["ignored"] += 1
+                continue
+            if cutoff is not None:
+                sourced = parse_source_date(row.get("source_date"))
+                if sourced is not None and sourced < cutoff:
+                    totals["outdated"] += 1
+                    continue
+            sendable.append(row)
+        for index in range(0, len(sendable), 100):
             response = client.post(f"{origin}/api/integrations/leadforge/contacts", headers={"Authorization": f"Bearer {token}"},
-                                   json={"contacts": contacts[index:index + 100]}, allow_redirects=False, timeout=40)
+                                   json={"contacts": sendable[index:index + 100]}, allow_redirects=False, timeout=40)
             if response.status_code != 200:
                 raise ValueError(f"Postroom returned HTTP {response.status_code} on batch {index // 100 + 1}.")
             result = response.json()
-            for key in totals:
-                totals[key] += int(result[key])
+            for key in ("added", "skipped", "ignored", "invalid", "companies_created"):
+                totals[key] += int(result.get(key) or 0)
     return totals
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(description="Copy verified LeadForge contacts into Postroom CRM.")
+    parser.add_argument("path", help="Path to valid.csv")
+    parser.add_argument("--max-age-days", type=int, default=None, help="Skip leads sourced more than N days ago")
+    args = parser.parse_args(argv)
+    if args.max_age_days is None:
+        raw_env = (os.environ.get("LEADFORGE_MAX_AGE_DAYS") or "").strip()
+        if raw_env:
+            args.max_age_days = int(raw_env)
+    return args
 
 
 def main(argv):
     try:
-        result = sync(Path(argv[1]), os.environ.get("POSTROOM_URL", "").rstrip("/"), os.environ.get("LEADFORGE_IMPORT_TOKEN", ""))
-    except ValueError as error:
+        args = _parse_args(argv[1:])
+        result = sync(Path(args.path), os.environ.get("POSTROOM_URL", "").rstrip("/"),
+                      os.environ.get("LEADFORGE_IMPORT_TOKEN", ""), max_age_days=args.max_age_days)
+    except (ValueError, SystemExit) as error:
+        if isinstance(error, SystemExit):
+            return int(error.code or 1)
         print(str(error), file=sys.stderr)
         return 1
-    except (OSError, IndexError, KeyError, TypeError, requests.RequestException):
+    except (OSError, KeyError, TypeError, requests.RequestException):
         print("Postroom sync could not complete. Accepted batches can be retried safely.", file=sys.stderr)
         return 1
-    print("Postroom CRM: " + ", ".join(f"{value} {key.replace('_', ' ')}" for key, value in result.items()))
+    summary = [(key, value) for key, value in result.items() if key != "outdated" or value]
+    print("Postroom CRM: " + ", ".join(f"{value} {key.replace('_', ' ')}" for key, value in summary))
     return 0
 
 

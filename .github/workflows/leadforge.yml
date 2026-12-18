@@ -300,4 +300,5 @@ jobs:
         env:
           POSTROOM_URL: ${{ vars.POSTROOM_URL }}
           LEADFORGE_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN }}
+          LEADFORGE_MAX_AGE_DAYS: ${{ vars.LEADFORGE_MAX_AGE_DAYS }}
         run: python postroom_sync.py data/out/valid.csv

@@ -87,6 +87,7 @@ def rank(p: Person, senior_re, title_re) -> tuple:
 def name_row(lf, domain: str, p: Person, company: str, pattern: str | None) -> tuple[str, dict]:
     hint = f"; {LABEL.get(p.tool, p.tool)} has a {p.hint_label or 'work'} email" if p.email_hint else ""
     src = SOURCE.get(p.tool, p.tool)
+    stamp = lf.utc_now()
     company = company or p.company
     if p.surname_hidden:
         f, initial = lf.name_key(p.first), lf.name_key(p.last[:1])
@@ -95,17 +96,17 @@ def name_row(lf, domain: str, p: Person, company: str, pattern: str | None) -> t
             # The company's format needs only the first name (and initial), so the hidden surname does not matter.
             return ("people", lf.make_row(email=f"{local}@{domain}", first=p.first, last=p.last, title=p.title,
                                           company=company, domain=domain, status="unverified", confidence=0.6,
-                                          source=f"{src}:search; surname hidden{hint}; email=pattern:{pattern}"))
+                                          source=f"{src}:search; surname hidden{hint}; email=pattern:{pattern}", found_at=stamp))
         return ("review", lf.make_row(first=p.first, last=p.last, title=p.title, company=company, domain=domain,
                                       status="name_only", confidence=0.5,
-                                      source=f"{src}:search; surname hidden{hint}"))
+                                      source=f"{src}:search; surname hidden{hint}", found_at=stamp))
     cands = lf.permutations(p.first, p.last, domain, pattern)
     how = f"guessed:{pattern or lf.pattern_order(domain)[0]}"
     return ("people", lf.make_row(email=cands[0] if cands else "", first=p.first, last=p.last, title=p.title,
                                   company=company, domain=domain, linkedin=lf.normalize_linkedin(p.linkedin),
                                   status="unverified" if cands else "name_only",
                                   confidence=0.65 if p.email_hint else 0.6,
-                                  source=f"{src}:search{hint}; email={how}"))
+                                  source=f"{src}:search{hint}; email={how}", found_at=stamp))
 
 
 def reveal_row(lf, domain: str, p: Person, info: dict, company: str) -> tuple[tuple[str, dict] | None, str | None]:
@@ -130,7 +131,7 @@ def reveal_row(lf, domain: str, p: Person, info: dict, company: str) -> tuple[tu
     row = lf.make_row(email=email, first=first, last=last, title=title, company=company or p.company,
                       domain=domain, linkedin=lf.normalize_linkedin(p.linkedin), status="unverified",
                       confidence=conf,
-                      source=f"{SOURCE.get(p.tool, p.tool)}:reveal; email={p.tool}:{status}")
+                      source=f"{SOURCE.get(p.tool, p.tool)}:reveal; email={p.tool}:{status}", found_at=lf.utc_now())
     learned = None
     if not guess and first and last:
         learned = lf.infer_pattern(first, last, email.split("@", 1)[0])

@@ -66,6 +66,7 @@ FIELDS = [
     # The company's main line (from its own site or Apollo), filled on every lead row of the
     # domain. It is labelled as a company number and never counts as the person's phone.
     "company_phone", "company_phone_e164", "company_phone_type", "company_phone_source",
+    "found_at",
 ]
 COMPANY_PHONE_FIELDS = ("company_phone", "company_phone_e164", "company_phone_type", "company_phone_source")
 STATUSES = frozenset(
@@ -1456,16 +1457,17 @@ def default_company(domain: str) -> str:
 
 
 def phone_leads(assigned: phones.Assigned, used: set, dmarc: str = "", default_domain: str = "",
-                default_company_name: str = "") -> list[Lead]:
+                default_company_name: str = "", found_at: str = "") -> list[Lead]:
     """Rows for phone records not already attached to a person row.
     people.csv: A/B (and C when the domain has no A/B); company.csv: every C; unbound.csv: every D."""
     leads: list[Lead] = []
+    stamp = found_at or utc_now()
 
     def row_for(r: phones.Record, status: str) -> dict:
         return make_row(first=r.first, last=r.last, title=r.title,
                         company=r.company or default_company_name, domain=r.domain or default_domain,
                         status=status, dmarc=dmarc, confidence=phones.TIER_CONFIDENCE.get(r.tier, 0.3),
-                        source=f"{r.source_url}; phone={r.source}", **phones.phone_fields(r))
+                        source=f"{r.source_url}; phone={r.source}", found_at=stamp, **phones.phone_fields(r))
 
     for r in assigned.people:
         if id(r) in used:
@@ -1487,6 +1489,7 @@ def assign_phones(h: Harvest, carrier: CarrierLookup | None = None) -> phones.As
 
 def build_leads(h: Harvest, dmarc: str, mx: list[str] | None,
                 assigned: phones.Assigned | None = None) -> list[Lead]:
+    stamp = utc_now()
     company = h.company or default_company(h.domain)
     people = sorted(h.people.values(), key=lambda p: (-p.confidence, p.last, p.first))
     leads: list[Lead] = []
@@ -1504,7 +1507,7 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None,
     for email, src in sorted(h.emails.items()):
         if is_role(email) or email in h.role_emails:
             leads.append(Lead(make_row(email=email, company=company, domain=h.domain,
-                                       status="role", dmarc=dmarc, confidence=1.0, source=src), "people"))
+                                       status="role", dmarc=dmarc, confidence=1.0, source=src, found_at=stamp), "people"))
         else:
             personal[email] = src
 
@@ -1531,7 +1534,8 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None,
 
     for email, src in personal.items():
         leads.append(Lead(make_row(email=email, company=company, domain=h.domain, status="unverified",
-                                   dmarc=dmarc, confidence=0.4, source=f"{src}; email=published, no name"),
+                                   dmarc=dmarc, confidence=0.4, source=f"{src}; email=published, no name",
+                                   found_at=stamp),
                           "review"))
 
     n_verify = 0
@@ -1542,7 +1546,7 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None,
         how = "published" if p.email else f"guessed:{pattern or pattern_order(h.domain)[0]}"
         row = make_row(first=p.first, last=p.last, title=p.title, company=company, domain=h.domain,
                        linkedin=p.linkedin, dmarc=dmarc, confidence=conf,
-                       source=f"{p.source}; email={how}")
+                       source=f"{p.source}; email={how}", found_at=stamp)
         rec = by_name.get((phones._key(p.first), phones._key(p.last)))
         if rec is not None:
             used.add(id(rec))
@@ -1558,7 +1562,7 @@ def build_leads(h: Harvest, dmarc: str, mx: list[str] | None,
             verify = target == "people" and n_verify < MAX_VERIFY_PER_DOMAIN
             n_verify += verify
         leads.append(Lead(row, target, cands, verify))
-    leads += phone_leads(assigned, used, dmarc, h.domain, company)
+    leads += phone_leads(assigned, used, dmarc, h.domain, company, found_at=stamp)
     return leads
 
 

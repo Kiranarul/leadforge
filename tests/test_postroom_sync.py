@@ -1,0 +1,113 @@
+"""Tests for LeadForge -> Postroom CRM sync (ignored list, source dates, age filtering)."""
+
+import csv
+import socket
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import leadforge as lf  # noqa: E402
+import postroom_sync  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def guard(*_a, **_k):
+        raise RuntimeError("network access attempted in a unit test")
+    monkeypatch.setattr(socket.socket, "connect", guard)
+    monkeypatch.setattr(socket, "create_connection", guard)
+    monkeypatch.setattr(socket, "getaddrinfo", guard)
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, data=None):
+        self.status_code = status_code
+        self._data = data or {}
+
+    def json(self):
+        return self._data
+
+
+class FakeSession:
+    def __init__(self, ignored=None, post_replies=None):
+        self.ignored = ignored or {"emails": [], "domains": []}
+        self.post_replies = list(post_replies or [])
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def get(self, url, **_kw):
+        self.calls.append(("GET", url, None))
+        return FakeResponse(200, self.ignored)
+
+    def post(self, url, json=None, **_kw):
+        self.calls.append(("POST", url, json))
+        if self.post_replies:
+            return self.post_replies.pop(0)
+        n = len((json or {}).get("contacts") or [])
+        return FakeResponse(200, {"added": n, "skipped": 0, "ignored": 0, "invalid": 0, "companies_created": 1})
+
+
+def _write_csv(path, fieldnames, rows):
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
+def test_sync_fetches_ignored_list_and_sends_source_dates(tmp_path, monkeypatch):
+    valid = tmp_path / "valid.csv"
+    company_info = tmp_path / "company-info.csv"
+    _write_csv(company_info, ["domain", "website", "city", "state", "country", "address", "checked_at"], [
+        {"domain": "acme.com", "website": "https://acme.com", "city": "Pune", "state": "MH", "country": "India", "address": "1 Road", "checked_at": "2026-12-15"},
+        {"domain": "blocked.io", "website": "https://blocked.io", "city": "NYC", "state": "NY", "country": "US", "address": "2 Ave", "checked_at": "2026-12-14"},
+    ])
+    _write_csv(valid, lf.FIELDS, [
+        lf.make_row(email="ada@acme.com", first="Ada", last="Lovelace", title="CISO", company="Acme", domain="acme.com", status="valid", verified_at="2026-12-16T10:00:00Z"),
+        lf.make_row(email="old@acme.com", first="Old", last="Lead", title="CTO", company="Acme", domain="acme.com", status="valid", found_at="2026-06-01T00:00:00Z", verified_at="2026-12-16T10:00:00Z"),
+        lf.make_row(email="skip@acme.com", first="Skip", last="Me", domain="acme.com", status="valid", verified_at="2026-12-16T10:00:00Z"),
+        lf.make_row(email="bob@blocked.io", first="Bob", last="Blocked", domain="blocked.io", status="valid", verified_at="2026-12-16T10:00:00Z"),
+        lf.make_row(email="sub@mail.blocked.io", first="Sub", last="Blocked", domain="mail.blocked.io", status="valid", verified_at="2026-12-16T10:00:00Z"),
+    ])
+
+    session = FakeSession(ignored={"emails": ["skip@acme.com"], "domains": ["blocked.io"]})
+    monkeypatch.setattr(postroom_sync.requests, "Session", lambda: session)
+
+    result = postroom_sync.sync(valid, "https://postroom.example.com", "secret-token-value-1234567890")
+    assert result == {"added": 2, "skipped": 0, "ignored": 3, "outdated": 0, "invalid": 0, "companies_created": 1}
+    assert session.calls[0] == ("GET", "https://postroom.example.com/api/integrations/leadforge/ignored", None)
+    sent = session.calls[1][2]["contacts"]
+    assert [c["email"] for c in sent] == ["ada@acme.com", "old@acme.com"]
+    assert sent[0]["source_date"] == "2026-12-16T10:00:00Z"
+    assert sent[0]["company_source_date"] == "2026-12-15"
+    assert sent[1]["source_date"] == "2026-06-01T00:00:00Z"
+
+
+def test_sync_skips_outdated_leads_when_max_age_days_set(tmp_path, monkeypatch):
+    valid = tmp_path / "valid.csv"
+    _write_csv(valid, lf.FIELDS, [
+        lf.make_row(email="fresh@acme.com", first="Fresh", last="Lead", domain="acme.com", status="valid", verified_at="2026-12-15T10:00:00Z"),
+        lf.make_row(email="stale@acme.com", first="Stale", last="Lead", domain="acme.com", status="valid", verified_at="2026-01-01T10:00:00Z"),
+    ])
+    session = FakeSession()
+    monkeypatch.setattr(postroom_sync.requests, "Session", lambda: session)
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    result = postroom_sync.sync(valid, "https://postroom.example.com", "secret-token-value-1234567890", max_age_days=90, now=now)
+    assert result == {"added": 1, "skipped": 0, "ignored": 0, "outdated": 1, "invalid": 0, "companies_created": 1}
+    assert [c["email"] for c in session.calls[1][2]["contacts"]] == ["fresh@acme.com"]
+
+
+def test_build_leads_records_found_at():
+    h = lf.Harvest("acme.com")
+    h.emails["jane@acme.com"] = "https://acme.com/team"
+    leads = lf.build_leads(h, "reject", ["mx.acme.com"])
+    assert len(leads) == 1
+    assert leads[0].row["found_at"].endswith("Z")

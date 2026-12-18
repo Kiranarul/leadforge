@@ -272,6 +272,7 @@ def _domain_rows(rows: list[dict]) -> dict[str, list[dict]]:
 
 def hunter_rows(lf, domain: str, body: dict, company: str) -> list[tuple[str, dict]]:
     out = []
+    stamp = lf.utc_now()
     for e in body.get("emails") or []:
         if not isinstance(e, dict):
             continue
@@ -284,11 +285,11 @@ def hunter_rows(lf, domain: str, body: dict, company: str) -> list[tuple[str, di
         title = (e.get("position") or "").strip()
         if e.get("type") == "generic" or lf.is_role(email):
             out.append(("people", lf.make_row(email=email, company=company, domain=domain, status="role",
-                                              confidence=1.0, source=src)))
+                                              confidence=1.0, source=src, found_at=stamp)))
             continue
         row = lf.make_row(email=email, first=first, last=last, title=title, company=company, domain=domain,
                           linkedin=lf.normalize_linkedin(e.get("linkedin") or ""), status="unverified",
-                          confidence=round(max(0.5, min(conf / 100, 0.95)), 2), source=src)
+                          confidence=round(max(0.5, min(conf / 100, 0.95)), 2), source=src, found_at=stamp)
         out.append(("people" if first and last else "review", row))
     return out
 
@@ -415,7 +416,7 @@ def merge(lf, out_dir: str | Path, res: Result, patterns: dict) -> dict:
         email = (row.get("email") or "").lower()
         if email and email in by_email:
             _, old = by_email[email]
-            for k in ("title", "linkedin", "first", "last"):
+            for k in ("title", "linkedin", "first", "last", "found_at"):
                 if not old.get(k) and row.get(k):
                     old[k] = row[k]
             continue
