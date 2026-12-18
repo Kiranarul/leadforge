@@ -111,3 +111,14 @@ def test_build_leads_records_found_at():
     leads = lf.build_leads(h, "reject", ["mx.acme.com"])
     assert len(leads) == 1
     assert leads[0].row["found_at"].endswith("Z")
+
+
+def test_verified_contacts_skips_masked_surnames(tmp_path):
+    valid = tmp_path / "valid.csv"
+    with valid.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["email", "domain", "status", "first", "last"])
+        w.writeheader()
+        w.writerow({"email": "j***@acme.com", "domain": "acme.com", "status": "valid", "first": "Jane", "last": "D***e"})
+        w.writerow({"email": "real@acme.com", "domain": "acme.com", "status": "valid", "first": "Jane", "last": "Doe"})
+    rows = list(postroom_sync.verified_contacts(valid))
+    assert [r["email"] for r in rows] == ["real@acme.com"]

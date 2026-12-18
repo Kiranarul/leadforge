@@ -379,3 +379,74 @@ def test_revealed_email_improves_existing_guess(tmp_path):
     assert counts["updated"] == 1
     r = lf.read_csv_rows(out / "people.csv")[0]
     assert r["email"] == "sam.lee@acme.com" and "email=getprospect:valid" in r["source"]
+
+
+def test_collect_prioritizes_larger_companies_and_reveals_up_to_default_three(tmp_path):
+    out = tmp_path / "out"
+    write_people(out)
+    import companyinfo
+    companyinfo.write_rows(lf, out / companyinfo.FILE, [
+        {k: ("tiny.com" if k == "domain" else "4" if k == "employees" else "") for k in companyinfo.FIELDS},
+        {k: ("big.org" if k == "domain" else "250" if k == "employees" else "") for k in companyinfo.FIELDS},
+    ])
+    searched = []
+
+    class MultiGP(freeapis.GetProspectApi):
+        def search(self, domain, company):
+            searched.append(domain)
+            return [collect.Person("getprospect", f"{domain}-{i}", f"Pat{i}", "Lee", "CISO",
+                                   company, email_hint=True) for i in range(4)]
+
+        def reveal(self, person):
+            return {"emails": [(f"{person.first.lower()}@{searched[-1]}", "valid", False)],
+                    "first": person.first, "last": person.last, "title": person.title}
+
+    s = FakeSession({GP_CREDITS: [R({"data": {"email_search": {"available": 20}}})]})
+    t = MultiGP(KEY, session=s, sleep=Sleeps())
+    state = enrich.State(out / enrich.STATE_FILE)
+    opts = collect.Options(reveals_per_domain=collect.REVEALS_PER_DOMAIN, reveals_per_month={"getprospect": 20})
+    res = collect.run(lf, out, ["tiny.com", "alpha.com", "big.org"], opts, [t], state, log=lambda _m: None)
+    assert searched == ["big.org", "alpha.com", "tiny.com"]
+    assert res.counts["getprospect_reveals"] == 9
+
+
+def test_cmd_enrich_runs_apollo_before_people_apis(tmp_path, monkeypatch):
+    import companyinfo
+    for k in ("HUNTER_API_KEY", "HUNTER_API_KEY_FILE", "LUSHA_API_KEY", "LUSHA_API_KEY_FILE",
+              "GETPROSPECT_API_KEY_FILE", "APOLLO_API_KEY_FILE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("APOLLO_API_KEY", KEY)
+    monkeypatch.setenv("GETPROSPECT_API_KEY", KEY)
+    calls = []
+
+    class FakeApollo:
+        def __init__(self, _k):
+            self.limits = {}
+
+        def check(self):
+            pass
+
+        def lookup(self, domain):
+            calls.append(("apollo", domain))
+            return {"name": "Big Corp", "primary_domain": domain, "estimated_num_employees": 120 if domain == "big.org" else 3}
+
+        def low(self):
+            return None
+
+    class OrderGP(freeapis.GetProspectApi):
+        def check(self):
+            self.credits = 5
+
+        def search(self, domain, _company):
+            calls.append(("getprospect", domain))
+            return []
+
+    monkeypatch.setattr(companyinfo, "ApolloOrg", FakeApollo)
+    monkeypatch.setitem(freeapis.CLIENTS, "getprospect", lambda key: OrderGP(key, sleep=Sleeps()))
+    out = tmp_path / "out"
+    write_people(out)
+    dfile = tmp_path / "d.txt"
+    dfile.write_text("small.com\nbig.org\n", encoding="utf-8")
+    assert lf.main(["--enrich", "--out", str(out), "--domains", str(dfile)]) == 0
+    assert [c[0] for c in calls[:2]] == ["apollo", "apollo"]
+    assert [c[1] for c in calls[2:]] == ["big.org", "small.com"]

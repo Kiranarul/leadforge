@@ -32,7 +32,7 @@ export default {
     await gh(env.GH_RUN_TOKEN, `${wfPath(env)}/dispatches`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ref: env.RUN_BRANCH, inputs: { autopilot: "true", max_domains: "30" } }),
+      body: JSON.stringify({ ref: env.RUN_BRANCH, inputs: { autopilot: "true", max_domains: "150" } }),
     });
   },
 
@@ -419,6 +419,21 @@ async function syncRunner(env) {
   return false;
 }
 
+async function dispatchPostroomSync(env) {
+  if (!env.GH_RUN_TOKEN) return;
+  try {
+    await syncRunner(env);
+    await gh(env.GH_RUN_TOKEN, `/repos/${env.RUN_REPO}/actions/workflows/sync-postroom.yml/dispatches`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ref: env.RUN_BRANCH }),
+    });
+    await addEvent(env, "Postroom CRM sync started");
+  } catch (e) {
+    await addEvent(env, `Postroom CRM sync skipped: ${String((e && e.message) || e).slice(0, 120)}`);
+  }
+}
+
 async function startHarvest(env, opts) {
   const max = clampInt(opts.max_domains, 1, 5000, 300);
   const bs = clampInt(opts.batch_size, 5, 200, 30);
@@ -797,6 +812,7 @@ async function agentApi(req, env, url) {
         await kvPut(env, "learn", L);
       }
       await addEvent(env, `${job.kind === "verify" ? "Email check" : "Port 25 test"} ${final}${summary ? ": " + summary : ""}`);
+      if (job.kind === "verify" && final === "done") await dispatchPostroomSync(env);
       headMemo = { sha: null, at: 0 };
       try { await advanceFlow(env); } catch (e) { console.error("advanceFlow", e.message); }
     }

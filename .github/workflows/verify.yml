@@ -82,6 +82,7 @@ jobs:
           esac
           python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 20 $extra
       - name: Commit and push to the data repo
+        id: save-data
         if: steps.cfg.outputs.ready == 'true'
         working-directory: data
         run: |
@@ -95,3 +96,12 @@ jobs:
           git commit -m "leadforge: email check through the API [skip ci]"
           git pull --rebase --autostash
           git push
+      - name: Sync verified leads to Postroom CRM
+        if: ${{ !cancelled() && steps.save-data.outcome == 'success' && vars.POSTROOM_URL != '' }}
+        env:
+          POSTROOM_URL: ${{ vars.POSTROOM_URL }}
+          LEADFORGE_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN }}
+          LEADFORGE_MAX_AGE_DAYS: ${{ vars.LEADFORGE_MAX_AGE_DAYS }}
+        run: |
+          test -f data/out/valid.csv || exit 0
+          python postroom_sync.py data/out/valid.csv

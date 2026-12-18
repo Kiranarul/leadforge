@@ -126,8 +126,8 @@ class GetProspectApi(_Api):
     name = "getprospect"
     label = "GetProspect"
     gap_s = GP_GAP_S
-    max_searches_per_day = 10           # free plan: 100 a day but 300 a month, so spread them
-    max_searches_per_month = 250        # leaves room under the 300 monthly search calls
+    max_searches_per_day = 95           # free plan: 100 requests/day; leave room for /v2/credits
+    max_searches_per_month = 290        # free plan: 300/month
 
     def _headers(self) -> dict:
         return {"x-api-key": self.key, "Content-Type": "application/json", "Accept": "application/json"}
@@ -203,7 +203,7 @@ class LushaApi(_Api):
     label = "Lusha"
     gap_s = LUSHA_GAP_S
     search_costs_credits = True
-    max_searches_per_day = 5            # 40 credits a month: spread them over the month
+    max_searches_per_day = 20           # daily limit is 100; monthly cap and live credits still bound usage
     max_searches_per_month = 20         # 20 searches + 20 reveals = the 40 monthly credits
 
     def __init__(self, *a, **kw) -> None:

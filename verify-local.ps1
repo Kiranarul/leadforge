@@ -66,15 +66,22 @@ finally { $ErrorActionPreference = $prev }
 
 # Key file paths: environment first, then agent.config.json "key_files".
 $cfgPath = Join-Path $PSScriptRoot 'agent.config.json'
+$cfgObj = $null
 $keyFiles = $null
-if (Test-Path $cfgPath) { try { $keyFiles = (Get-Content $cfgPath -Raw | ConvertFrom-Json).key_files } catch { } }
+if (Test-Path $cfgPath) { try { $cfgObj = Get-Content $cfgPath -Raw | ConvertFrom-Json; $keyFiles = $cfgObj.key_files } catch { } }
 $keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY', 'APOLLO_API_KEY'
 $checkKey = 'QUICKEMAILVERIFICATION_API_KEY'
-foreach ($k in ($keyNames + $checkKey)) {
+foreach ($k in ($keyNames + $checkKey + 'LEADFORGE_IMPORT_TOKEN')) {
   $var = "$($k)_FILE"
   if (-not [Environment]::GetEnvironmentVariable($var) -and $keyFiles -and $keyFiles.$k) {
     [Environment]::SetEnvironmentVariable($var, [string]$keyFiles.$k, 'Process')
   }
+}
+if (-not $env:LEADFORGE_IMPORT_TOKEN -and $env:LEADFORGE_IMPORT_TOKEN_FILE -and (Test-Path $env:LEADFORGE_IMPORT_TOKEN_FILE)) {
+  $env:LEADFORGE_IMPORT_TOKEN = (Get-Content $env:LEADFORGE_IMPORT_TOKEN_FILE -Raw).Trim()
+}
+if (-not $env:POSTROOM_URL -and $cfgObj -and $cfgObj.postroom_url) {
+  $env:POSTROOM_URL = [string]$cfgObj.postroom_url
 }
 $apiCheck = (-not $NoApiCheck) -and ([Environment]::GetEnvironmentVariable($checkKey) -or [Environment]::GetEnvironmentVariable("$($checkKey)_FILE"))
 
@@ -144,4 +151,11 @@ if ($LASTEXITCODE -ne 0) {
 git -C $DataDir push --quiet
 if ($LASTEXITCODE -ne 0) { Stop-Run 'git push failed. Your results are committed locally; run the script again later.' }
 if ($smtpSkipped) { Stop-Run 'New people were saved, but port 25 is blocked from this network, so emails were not checked.' }
+$validPath = Join-Path $outDir 'valid.csv'
+$syncScript = Join-Path $PSScriptRoot 'postroom_sync.py'
+if ((Test-Path $validPath) -and (Test-Path $syncScript) -and $env:POSTROOM_URL -and $env:LEADFORGE_IMPORT_TOKEN) {
+  Write-Step 'Syncing verified leads to Postroom CRM'
+  & $Python $syncScript $validPath
+  if ($LASTEXITCODE -ne 0) { Write-Host 'Note: Postroom sync failed; verify finished and was saved to GitHub.' }
+}
 Write-Host 'Done. Updated leads are in the private repo (valid.csv, new-leads.csv).' -ForegroundColor Green

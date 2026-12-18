@@ -1,0 +1,61 @@
+name: sync-postroom
+
+# Pushes verified leads (out/valid.csv) from the private data repo into Postroom CRM.
+# Dispatched automatically after the PC agent completes email verification, or manually.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leadforge
+  cancel-in-progress: false
+
+env:
+  LEADFORGE_MASK_DOMAINS: "1"
+
+jobs:
+  sync:
+    if: ${{ vars.DATA_REPO != '' && vars.POSTROOM_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check configuration
+        env:
+          HAS_DATA_KEY: ${{ secrets.DATA_REPO_SSH_KEY != '' }}
+          HAS_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN != '' }}
+        run: |
+          if [ "$HAS_DATA_KEY" != "true" ]; then
+            echo "::error::Missing secret DATA_REPO_SSH_KEY"
+            exit 1
+          fi
+          if [ "$HAS_IMPORT_TOKEN" != "true" ]; then
+            echo "::error::Missing secret LEADFORGE_IMPORT_TOKEN"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ssh-key: ${{ secrets.DATA_REPO_SSH_KEY }}
+          path: data
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Sync verified leads to Postroom CRM
+        env:
+          POSTROOM_URL: ${{ vars.POSTROOM_URL }}
+          LEADFORGE_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN }}
+          LEADFORGE_MAX_AGE_DAYS: ${{ vars.LEADFORGE_MAX_AGE_DAYS }}
+        run: |
+          test -f data/out/valid.csv || { echo "No valid.csv to sync yet."; exit 0; }
+          python postroom_sync.py data/out/valid.csv

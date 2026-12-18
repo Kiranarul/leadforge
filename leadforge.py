@@ -2176,7 +2176,23 @@ def cmd_enrich(args) -> int:
         + ("; free calls only (--no-credits)" if args.no_credits else ""))
     counts = {"added": 0, "updated": 0, "reguessed": 0}
     stops = []
+    org_counts = None
+    # Run Apollo company details first so Hunter/GetProspect/Lusha know company sizes.
+    if companyinfo.KEY in keys:
+        oopts = companyinfo.Options(refresh_days=args.enrich_refresh_days,
+                                    max_lookups=max(0, min(args.apollo_max_lookups, companyinfo.PER_RUN)),
+                                    budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
+        org_counts = companyinfo.run(sys.modules[__name__], out, domains, oopts,
+                                     companyinfo.ApolloOrg(keys[companyinfo.KEY]), state, log=log)
+        stops += org_counts["stops"]
     if hunter:
+        left = None
+        if args.budget_minutes:
+            left = max(0.0, args.budget_minutes * 60 - (time.monotonic() - started))
+        opts = enrich.Options(
+            hunter_credits=args.hunter_credits, hunter_max_searches=args.hunter_max_searches,
+            refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
+            budget_s=left)
         res = enrich.run(sys.modules[__name__], out, domains, opts, hunter, state, log=log)
         for k, v in enrich.merge(sys.modules[__name__], out, res, res.patterns).items():
             counts[k] += v
@@ -2200,17 +2216,6 @@ def cmd_enrich(args) -> int:
             counts[k] += v
         stops += res2.stops
         api_counts = res2.counts
-    org_counts = None
-    if companyinfo.KEY in keys:
-        left = None
-        if args.budget_minutes:
-            left = max(0.0, args.budget_minutes * 60 - (time.monotonic() - started))
-        oopts = companyinfo.Options(refresh_days=args.enrich_refresh_days,
-                                    max_lookups=max(0, min(args.apollo_max_lookups, companyinfo.PER_RUN)),
-                                    budget_s=left)
-        org_counts = companyinfo.run(sys.modules[__name__], out, domains, oopts,
-                                     companyinfo.ApolloOrg(keys[companyinfo.KEY]), state, log=log)
-        stops += org_counts["stops"]
     for s in stops:
         log(s)
     u = state.usage()
@@ -2416,8 +2421,8 @@ def build_parser() -> argparse.ArgumentParser:
     en.add_argument("--apollo-max-lookups", type=int, default=companyinfo.PER_RUN,
                     help=f"--enrich: Apollo company lookups per run (default and max {companyinfo.PER_RUN}; "
                          f"at most {companyinfo.PER_DAY} a day)")
-    en.add_argument("--api-reveals-per-domain", type=int, default=1,
-                    help="--enrich: GetProspect / Lusha emails revealed per company (default 1)")
+    en.add_argument("--api-reveals-per-domain", type=int, default=collect.REVEALS_PER_DOMAIN,
+                    help=f"--enrich: GetProspect / Lusha emails revealed per company (default {collect.REVEALS_PER_DOMAIN})")
     en.add_argument("--getprospect-reveals-per-month", type=int, default=None,
                     help=f"GetProspect emails revealed per calendar month (default "
                          f"{freeapis.REVEALS_PER_MONTH['getprospect']}, the free plan); never above its live balance")

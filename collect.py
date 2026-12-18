@@ -22,12 +22,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from enrich import ProviderStop, Result, month_key, today
+from enrich import ProviderStop, Result, month_key, size_tiers, today
 
 LABEL = {"getprospect": "GetProspect", "lusha": "Lusha"}
 SOURCE = {"getprospect": "getprospect", "lusha": "lusha"}      # `source` column prefix
-SEARCHES_PER_DAY = 40
-REVEALS_PER_DOMAIN = 1
+SEARCHES_PER_DAY = 100
+REVEALS_PER_DOMAIN = 3
 MAX_NAMES_PER_DOMAIN = 10
 
 
@@ -189,7 +189,8 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list, state, log=
         active.append(t)
         log(f"{t.label}: {getattr(t, 'ready_text', 'ready')}" + (f", {t.credits} credit(s) left" if t.credits is not None else ""))
 
-    order = sorted(domains, key=lambda d: (len(seen.get(d, ())), d))
+    tiers = size_tiers(out)
+    order = sorted(domains, key=lambda d: (tiers.get(d.lower(), 1), len(seen.get(d, ())), d))
     for i, d in enumerate(order, 1):
         if not active or out_of_time():
             break

@@ -20,6 +20,7 @@ the run on the first sign of a quota or key problem.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -56,6 +57,25 @@ def month_key(now: datetime | None = None) -> str:
 
 def today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def size_tiers(out_dir: str | Path) -> dict[str, int]:
+    """Rank domains from company-info.csv: 0 for 11+ staff, 1 unknown, 2 for 1-10."""
+    path = Path(out_dir) / "company-info.csv"
+    if not path.exists():
+        return {}
+    tiers: dict[str, int] = {}
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as fh:
+            for row in csv.DictReader(fh):
+                domain = (row.get("domain") or "").strip().lower()
+                raw = (row.get("employees") or "").strip()
+                if not domain or not raw.isdigit():
+                    continue
+                tiers[domain] = 0 if int(raw) >= 11 else 2
+    except OSError:
+        return {}
+    return tiers
 
 
 # --------------------------------------------------------------------------
@@ -324,8 +344,9 @@ def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunt
     def out_of_time():
         return opts.budget_s is not None and clock() - start > opts.budget_s
 
-    # Companies with the fewest named people first: that is where the APIs add most.
-    order = sorted(domains, key=lambda d: (len(named(d)), d))
+    # Companies with 11+ staff and fewest named people first: that is where the APIs add most.
+    tiers = size_tiers(out)
+    order = sorted(domains, key=lambda d: (tiers.get(d.lower(), 1), len(named(d)), d))
 
     # ---- Hunter: email format + addresses seen on the web (1 credit per search with results)
     if hunter is not None and opts.spend_credits:
@@ -336,7 +357,7 @@ def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunt
             live = 0
         left = min(opts.hunter_credits - usage["hunter_credits"], live if live is not None else 10 ** 9)
         todo = [d for d in order if not state.searched_recently("hunter", d, opts.refresh_days)]
-        todo.sort(key=lambda d: (has_pattern(d), len(named(d)), d))
+        todo.sort(key=lambda d: (has_pattern(d), tiers.get(d.lower(), 1), len(named(d)), d))
         searches = 0
         log(f"Hunter: {max(0, int(left))} credit(s) usable this month, {len(todo)} compan(ies) not searched yet.")
         for d in todo:

@@ -35,7 +35,7 @@ FIELDS = ["domain", "name", "industry", "employees", "founded", "revenue", "city
           "address", "phone", "linkedin", "website", "keywords", "technologies", "description",
           "source", "checked_at"]
 GAP_S = 1.5                 # free limit 50/min; this stays at 40/min
-PER_RUN = 150               # free limit 200/hour
+PER_RUN = 180               # free limit 200/hour (SPARE_HOUR leaves margin)
 PER_DAY = 500               # free limit 600/day
 SPARE_HOUR = 10             # stop when the hour window has this many calls or fewer left
 SPARE_DAY = 20              # same for the day window

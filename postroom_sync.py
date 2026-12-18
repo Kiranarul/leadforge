@@ -65,7 +65,7 @@ def verified_contacts(path):
             first = (row.get("first") or "").strip()
             last = (row.get("last") or "").strip()
             local, _, mail_domain = address.partition("@")
-            if row.get("status") != "valid" or not (first or last) or not local or not domain or mail_domain != domain:
+            if row.get("status") != "valid" or not (first or last) or "*" in first or "*" in last or not local or not domain or mail_domain != domain:
                 continue
             profile = profiles.get(domain, {})
             source_date = (row.get("found_at") or row.get("verified_at") or profile.get("checked_at") or "").strip()[:30]
