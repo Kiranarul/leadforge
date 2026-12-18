@@ -31,6 +31,7 @@
       <a href="#domains" data-view="domains"><i data-icon="globe"></i>Domains <em id="navDomains"></em></a>
       <a href="#leads" data-view="leads"><i data-icon="users"></i>Leads <em id="navLeads"></em></a>
       <a href="#activity" data-view="activity"><i data-icon="pulse"></i>Activity</a>
+      <a href="#settings" data-view="settings"><i data-icon="sliders"></i>Settings</a>
     </nav>
     <div class="side-foot">
       <div id="agentPill" class="pill">PC agent…</div>
@@ -60,8 +61,9 @@
 
       <div class="card">
         <div class="card-h">
-          <div><h2>Pipeline</h2><div id="flowState" class="muted small"></div></div>
-          <div class="row gap">
+          <div><h2>Pipeline</h2><div id="flowState" class="muted small"></div><div id="schedSummary" class="muted small"></div></div>
+          <div class="row gap wrap">
+            <a href="#settings" class="btn ghost sm"><i data-icon="sliders"></i>Schedule settings</a>
             <button id="flowCancelBtn" class="btn danger hidden">Cancel flow</button>
             <button id="flowBtn" class="btn primary"><i data-icon="play"></i>Run full flow</button>
           </div>
@@ -227,6 +229,40 @@
       <div class="grid2">
         <div class="card"><h2><i data-icon="pulse"></i>Activity</h2><ul id="events" class="list tall"></ul></div>
         <div class="card"><h2><i data-icon="git"></i>Data repo changes</h2><ul id="commits" class="list tall"></ul></div>
+      </div>
+    </section>
+
+    <!-- ============================== SETTINGS -->
+    <section id="view-settings" class="view hidden">
+      <div class="card">
+        <div class="card-h wrap">
+          <div>
+            <h2><i data-icon="sliders"></i>Scheduled runs</h2>
+            <div class="muted small">Checked every 30 minutes (:00 and :30) in each run's timezone. Add one or more runs with their own timing, lead profile, and targets.</div>
+          </div>
+          <div class="row gap wrap">
+            <button id="addSchedRunBtn" type="button" class="btn"><i data-icon="plus"></i>Add scheduled run</button>
+            <button id="saveSchedBtn" type="button" class="btn primary"><i data-icon="save"></i>Save settings</button>
+          </div>
+        </div>
+        <div id="schedRuns" class="sched-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h wrap">
+          <div>
+            <h2><i data-icon="play"></i>Manual run defaults</h2>
+            <div class="muted small">Saved defaults for Run full flow, Harvest only, and Check emails only on the Overview page.</div>
+          </div>
+          <button id="saveDefsBtn" type="button" class="btn"><i data-icon="save"></i>Save defaults</button>
+        </div>
+        <div class="controls">
+          <label>Max domains per run <input id="defMaxDomains" type="number" min="1" max="5000" value="150"></label>
+          <label>Batch size <input id="defBatchSize" type="number" min="5" max="200" value="30"></label>
+          <label>Email check time limit (min) <input id="defBudget" type="number" min="5" max="600" value="60"></label>
+          <label class="chk"><input id="defRetry" type="checkbox"> Re-try inconclusive emails</label>
+          <label class="chk"><input id="defEnrich" type="checkbox" checked> Use free API credits (Hunter, GetProspect, Lusha)</label>
+        </div>
       </div>
     </section>
     <footer class="muted small">Time estimates learn from every run.</footer>

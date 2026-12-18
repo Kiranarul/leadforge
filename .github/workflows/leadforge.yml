@@ -13,6 +13,16 @@ on:
         required: false
         default: false
         type: boolean
+      discover:
+        description: "Run company discovery when autopilot is true"
+        required: false
+        default: true
+        type: boolean
+      schedule_id:
+        description: "Scheduled run profile ID from the LeadForge dashboard"
+        required: false
+        default: ""
+        type: string
       max_domains:
         description: "Maximum domains to process in this run"
         required: false
@@ -23,6 +33,26 @@ on:
         required: false
         default: 30
         type: number
+      enrich:
+        description: "Run free API enrichment when autopilot is true"
+        required: false
+        default: true
+        type: boolean
+      verify_api:
+        description: "Run QuickEmailVerification API check when autopilot is true"
+        required: false
+        default: true
+        type: boolean
+      sync_postroom:
+        description: "Sync verified leads to Postroom CRM when autopilot is true"
+        required: false
+        default: true
+        type: boolean
+      max_age_days:
+        description: "Skip leads sourced more than N days ago during Postroom sync (optional)"
+        required: false
+        default: ""
+        type: string
 
 # Pushes go to the data repo through the deploy key, so this repo only needs read access.
 permissions:
@@ -41,7 +71,7 @@ env:
 jobs:
   discover:
     needs: test
-    if: ${{ vars.DATA_REPO != '' && inputs.autopilot }}
+    if: ${{ vars.DATA_REPO != '' && inputs.autopilot && inputs.discover }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -54,6 +84,7 @@ jobs:
         env:
           LEADFORGE_DASHBOARD_URL: ${{ vars.LEADFORGE_DASHBOARD_URL }}
           FINDER_AUTOMATION_TOKEN: ${{ secrets.FINDER_AUTOMATION_TOKEN }}
+          LEADFORGE_SCHEDULE_ID: ${{ inputs.schedule_id }}
         run: python automation.py
 
   test:
@@ -262,6 +293,7 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Enrich with the existing provider limits
         id: enrich
+        if: ${{ inputs.enrich }}
         env:
           HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
           GETPROSPECT_API_KEY: ${{ secrets.GETPROSPECT_API_KEY }}
@@ -276,7 +308,7 @@ jobs:
           python leadforge.py --enrich --out data/out --budget-minutes 25
       - name: Verify email through QuickEmailVerification
         id: verify
-        if: ${{ !cancelled() && (steps.enrich.outcome == 'success' || steps.enrich.outcome == 'failure') }}
+        if: ${{ !cancelled() && inputs.verify_api && steps.enrich.outcome != 'cancelled' }}
         env:
           QUICKEMAILVERIFICATION_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY }}
         run: |
@@ -285,7 +317,7 @@ jobs:
           python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 20
       - name: Save the completed work
         id: save-data
-        if: ${{ !cancelled() && steps.verify.outcome != 'skipped' }}
+        if: ${{ !cancelled() && (steps.enrich.outcome == 'success' || steps.verify.outcome == 'success') }}
         working-directory: data
         run: |
           git config user.name "leadforge-bot"
@@ -296,9 +328,11 @@ jobs:
           git pull --rebase --autostash
           git push
       - name: Sync verified leads to Postroom CRM
-        if: ${{ !cancelled() && steps.save-data.outcome == 'success' && vars.POSTROOM_URL != '' }}
+        if: ${{ !cancelled() && inputs.sync_postroom && steps.save-data.outcome != 'failure' && steps.save-data.outcome != 'cancelled' && vars.POSTROOM_URL != '' }}
         env:
           POSTROOM_URL: ${{ vars.POSTROOM_URL }}
           LEADFORGE_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN }}
-          LEADFORGE_MAX_AGE_DAYS: ${{ vars.LEADFORGE_MAX_AGE_DAYS }}
-        run: python postroom_sync.py data/out/valid.csv
+          LEADFORGE_MAX_AGE_DAYS: ${{ inputs.max_age_days || vars.LEADFORGE_MAX_AGE_DAYS }}
+        run: |
+          test -f data/out/valid.csv || { echo "No valid.csv to sync yet."; exit 0; }
+          python postroom_sync.py data/out/valid.csv

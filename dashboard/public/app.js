@@ -10,8 +10,8 @@ const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "stat
 const MAX_PARALLEL = 10;
 const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
   domains: ["Domains", "The list the harvester works through"], leads: ["Leads", "People and emails found so far"],
-  activity: ["Activity", "What happened and when"] };
-let S = null, timer = null, leadsFile = "valid.csv", leadsSha = null, domainsLoaded = false, busy = false;
+  activity: ["Activity", "What happened and when"], settings: ["Settings", "Configure scheduled runs, lead filters, and default limits"] };
+let S = null, timer = null, leadsFile = "valid.csv", leadsSha = null, domainsLoaded = false, defaultsApplied = false, busy = false;
 
 // ------------------------------------------------------------------ icons
 const ICONS = {
@@ -100,6 +100,7 @@ function setView() {
   if (name === "find") loadFinder();
   if (name === "domains") loadDomains();
   if (name === "leads") loadLeads(true);
+  if (name === "settings") loadSettings();
 }
 window.addEventListener("hashchange", setView);
 
@@ -192,6 +193,8 @@ function render() {
   const d = S.data;
   $("#navDomains").textContent = d && d.pending_domains ? String(d.pending_domains) : "";
   $("#navLeads").textContent = d && d.files["valid.csv"] ? String(d.files["valid.csv"]) : "";
+  applyDefaults();
+  renderScheduleSummary();
   renderKpis(); renderPipeline(); renderQuota(); renderDomainStats(); renderHarvest(); renderVerify(); renderEvents(); renderCounts();
 }
 
@@ -765,6 +768,363 @@ async function addSelected(thenRun) {
 }
 $("#addBtn").addEventListener("click", () => addSelected(false));
 $("#addRunBtn").addEventListener("click", () => addSelected(true));
+
+// ------------------------------------------------------------------ schedule & settings
+const DAY_OPTS = [["mon", "Mon"], ["tue", "Tue"], ["wed", "Wed"], ["thu", "Thu"], ["fri", "Fri"], ["sat", "Sat"], ["sun", "Sun"]];
+const MODE_OPTS = [
+  ["discover_harvest_sync", "Full pipeline (Discover + Harvest + Enrich + API Verify + Postroom)"],
+  ["harvest_sync", "Harvest queued domains (+ Enrich + API Verify + Postroom)"],
+  ["verify_api_sync", "Cloud email check only (QuickEmailVerification + Postroom)"],
+  ["verify_pc_sync", "Laptop PC email check (Port 25 + Enrich + Postroom)"],
+];
+const REGION_MODE_OPTS = [
+  ["pair_us_india", "Pair 1 US + 1 non-US region each run"],
+  ["rotate", "Rotate N regions in order each run"],
+  ["all", "Run up to N regions until company target is met"],
+];
+const TIME_OPTS = [];
+for (let h = 0; h < 24; h++) for (const m of ["00", "30"]) TIME_OPTS.push(`${String(h).padStart(2, "0")}:${m}`);
+const LOCAL_TZ = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
+const TZ_OPTS = [...new Set([LOCAL_TZ, "Asia/Kolkata", "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Europe/London", "Asia/Singapore", "UTC"].filter(Boolean))];
+let schedState = null, schedPresets = { us: [], india: [] };
+
+function applyDefaults() {
+  if (defaultsApplied || !S || !S.schedule || !S.schedule.defaults) return;
+  const df = S.schedule.defaults;
+  $("#maxDomains").value = df.max_domains ?? 150;
+  $("#batchSize").value = df.batch_size ?? 30;
+  $("#budget").value = df.budget_minutes ?? 60;
+  $("#retry").checked = !!df.retry;
+  $("#enrich").checked = df.enrich !== false;
+  defaultsApplied = true;
+}
+
+function renderScheduleSummary() {
+  const box = $("#schedSummary");
+  if (!box || !S || !S.schedule) return;
+  const active = (S.schedule.runs || []).filter((r) => r.enabled);
+  box.textContent = active.length
+    ? `Scheduled: ${active.map((r) => `${r.name} (${r.time} ${r.timezone})`).join(" · ")}`
+    : "Scheduled automation: paused (enable a run in Settings)";
+}
+
+function makeSelect(options, current, onChange) {
+  const sel = el("select", {});
+  for (const [val, label] of options) sel.append(el("option", { value: val, text: label }));
+  sel.value = current;
+  sel.addEventListener("change", () => onChange(sel.value));
+  return sel;
+}
+
+function newBlankRun(n) {
+  const us = schedPresets.us.length ? schedPresets.us : ["New York City, United States", "Boston, United States"];
+  return {
+    id: `run-${Date.now().toString(36)}-${n}`,
+    name: `US Scheduled Run ${n}`,
+    enabled: true,
+    time: "09:00",
+    timezone: LOCAL_TZ || "Asia/Kolkata",
+    days: ["mon", "tue", "wed", "thu", "fri"],
+    mode: "discover_harvest_sync",
+    seller: ($("#fSeller") && $("#fSeller").value) || "Infinitesol",
+    offering: ($("#fOffering") && $("#fOffering").value) || "Vulnerability assessment and penetration testing (VAPT)",
+    industry: "Healthcare",
+    regions: [...us],
+    region_mode: "rotate",
+    regions_per_run: 2,
+    sizes: ["11-50", "51-200", "201-1000", "1001+"],
+    size_unknown: true,
+    min_fit: 4,
+    sources: { map: true, wikidata: true, ai: true },
+    skip_chains: true,
+    skip_gov: true,
+    daily_companies: 150,
+    max_domains: 150,
+    batch_size: 30,
+    enrich: true,
+    verify_api: true,
+    sync_postroom: true,
+    max_age_days: 0,
+    budget_minutes: 60,
+    retry: false,
+  };
+}
+
+async function loadSettings() {
+  try {
+    const r = await call("/api/schedule");
+    schedState = structuredClone(r.schedule);
+    schedPresets = r.presets || schedPresets;
+    renderSettings();
+  } catch (e) { toast(e.message, true); }
+}
+
+function readDefaultsForm() {
+  return {
+    max_domains: +$("#defMaxDomains").value || 150,
+    batch_size: +$("#defBatchSize").value || 30,
+    budget_minutes: +$("#defBudget").value || 60,
+    retry: $("#defRetry").checked,
+    enrich: $("#defEnrich").checked,
+  };
+}
+
+function renderSettings() {
+  if (!schedState) return;
+  const df = schedState.defaults || {};
+  $("#defMaxDomains").value = df.max_domains ?? 150;
+  $("#defBatchSize").value = df.batch_size ?? 30;
+  $("#defBudget").value = df.budget_minutes ?? 60;
+  $("#defRetry").checked = !!df.retry;
+  $("#defEnrich").checked = df.enrich !== false;
+
+  const list = $("#schedRuns");
+  const runs = schedState.runs || [];
+  if (!runs.length) {
+    fill(list, el("div", { class: "muted", text: "No scheduled runs yet. Click \"Add scheduled run\" to create one." }));
+    return;
+  }
+  fill(list, ...runs.map((run, idx) => renderRunCard(run, idx)));
+}
+
+function renderRunCard(run, idx) {
+  const card = el("div", { class: "sched-card" + (run.enabled ? "" : " off") });
+  const enBox = el("input", { type: "checkbox" });
+  enBox.checked = !!run.enabled;
+  enBox.addEventListener("change", () => { run.enabled = enBox.checked; card.classList.toggle("off", !run.enabled); });
+
+  const nameIn = el("input", { type: "text", maxlength: "80", placeholder: "Run name" });
+  nameIn.value = run.name || "";
+  nameIn.addEventListener("input", () => { run.name = nameIn.value; });
+
+  const modeSel = makeSelect(MODE_OPTS, run.mode, (v) => { run.mode = v; renderSettings(); });
+  const runNowBtn = el("button", { type: "button", class: "btn sm", text: "Run now" });
+  runNowBtn.addEventListener("click", () => runScheduleNow(run.id, runNowBtn));
+  const dupBtn = el("button", { type: "button", class: "btn ghost sm", text: "Duplicate" });
+  dupBtn.addEventListener("click", () => {
+    const copy = structuredClone(run);
+    copy.id = `${run.id.slice(0, 24)}-copy-${Date.now().toString(36).slice(-4)}`;
+    copy.name = `${run.name} (copy)`.slice(0, 80);
+    delete copy.last_slot; delete copy.last_triggered; delete copy.last_status;
+    schedState.runs.splice(idx + 1, 0, copy);
+    renderSettings();
+  });
+  const delBtn = el("button", { type: "button", class: "btn danger sm", text: "Delete" });
+  delBtn.addEventListener("click", () => {
+    if (schedState.runs.length <= 1 && !confirm("Delete the last scheduled run?")) return;
+    schedState.runs.splice(idx, 1);
+    renderSettings();
+  });
+
+  const head = el("div", { class: "sched-head" },
+    el("div", { class: "sched-title" },
+      el("label", { class: "chk" }, enBox, "Enabled"),
+      nameIn,
+      modeSel),
+    el("div", { class: "row gap wrap" }, runNowBtn, dupBtn, delBtn));
+
+  const timeSel = makeSelect(TIME_OPTS.map((t) => [t, t]), run.time || "08:00", (v) => { run.time = v; });
+  const tzList = TZ_OPTS.includes(run.timezone) ? TZ_OPTS : [run.timezone, ...TZ_OPTS];
+  const tzSel = makeSelect(tzList.map((z) => [z, z]), run.timezone || "Asia/Kolkata", (v) => { run.timezone = v; });
+  const daySet = new Set(run.days || []);
+  const dayBox = el("div", { class: "sched-days" });
+  const syncDays = () => { run.days = DAY_OPTS.map(([k]) => k).filter((k) => daySet.has(k)); };
+  const rebuildDays = () => {
+    fill(dayBox,
+      ...DAY_OPTS.map(([k, label]) => {
+        const b = el("button", { type: "button", class: "pick" + (daySet.has(k) ? " on" : ""), text: label });
+        b.addEventListener("click", () => { daySet.has(k) ? daySet.delete(k) : daySet.add(k); syncDays(); b.classList.toggle("on", daySet.has(k)); });
+        return b;
+      }),
+      el("button", { type: "button", class: "btn ghost sm", text: "Every day" }),
+      el("button", { type: "button", class: "btn ghost sm", text: "Weekdays" }));
+    dayBox.children[7].addEventListener("click", () => { DAY_OPTS.forEach(([k]) => daySet.add(k)); syncDays(); rebuildDays(); });
+    dayBox.children[8].addEventListener("click", () => { daySet.clear(); ["mon", "tue", "wed", "thu", "fri"].forEach((k) => daySet.add(k)); syncDays(); rebuildDays(); });
+  };
+  rebuildDays();
+
+  const lastTxt = run.last_triggered
+    ? `Last triggered ${when(run.last_triggered)}${run.last_status ? " · " + run.last_status : ""}`
+    : "Not triggered by schedule yet";
+  const timingBox = el("div", { class: "sched-box" },
+    el("div", { class: "subh", text: "Schedule time" }),
+    el("div", { class: "sched-grid" },
+      el("label", {}, "Run time (local to timezone)", timeSel),
+      el("label", {}, "Timezone", tzSel),
+      el("label", {}, "Last run status", el("div", { class: "muted small", text: lastTxt }))),
+    el("div", { class: "row gap wrap" }, el("span", { class: "muted small", text: "Days" }), dayBox));
+
+  const kids = [head, timingBox];
+
+  if (run.mode === "discover_harvest_sync") {
+    const sellerIn = el("input", { type: "text", maxlength: "80", placeholder: "Infinitesol" });
+    sellerIn.value = run.seller || "";
+    sellerIn.addEventListener("input", () => { run.seller = sellerIn.value; });
+
+    const offerIn = el("input", { type: "text", maxlength: "120", placeholder: "What you sell" });
+    offerIn.value = run.offering || "";
+    offerIn.addEventListener("input", () => { run.offering = offerIn.value; });
+
+    const indIn = el("input", { type: "text", maxlength: "80", list: "industries", placeholder: "Healthcare" });
+    indIn.value = run.industry || "";
+    indIn.addEventListener("input", () => { run.industry = indIn.value; });
+
+    const rModeSel = makeSelect(REGION_MODE_OPTS, run.region_mode || "pair_us_india", (v) => { run.region_mode = v; });
+    const rPerIn = el("input", { type: "number", min: "1", max: "10" });
+    rPerIn.value = run.regions_per_run ?? 2;
+    rPerIn.addEventListener("input", () => { run.regions_per_run = +rPerIn.value || 1; });
+
+    const regArea = el("textarea", { spellcheck: "false", placeholder: "One city/region per line, e.g.\nNew York City, United States\nBoston, United States" });
+    regArea.value = (run.regions || []).join("\n");
+    regArea.addEventListener("input", () => { run.regions = regArea.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean); });
+
+    const setPreset = (arr, rMode, count) => {
+      run.regions = [...arr];
+      regArea.value = arr.join("\n");
+      run.region_mode = rMode; rModeSel.value = rMode;
+      run.regions_per_run = count; rPerIn.value = count;
+    };
+    const pUs = el("button", { type: "button", class: "btn ghost sm", text: "Fill US metros (16)" });
+    pUs.addEventListener("click", () => setPreset(schedPresets.us, "rotate", 2));
+    const pIn = el("button", { type: "button", class: "btn ghost sm", text: "Fill India metros (8)" });
+    pIn.addEventListener("click", () => setPreset(schedPresets.india, "rotate", 1));
+    const pBoth = el("button", { type: "button", class: "btn ghost sm", text: "Fill US + India (24)" });
+    pBoth.addEventListener("click", () => setPreset([...schedPresets.us, ...schedPresets.india], "pair_us_india", 2));
+
+    const sizeSet = new Set(run.sizes || []);
+    const sizeBox = el("div", { class: "chips picks" });
+    sizePicks(sizeBox, sizeSet, () => { run.sizes = SIZE_BANDS.filter((k) => sizeSet.has(k)); });
+    const unkBox = el("input", { type: "checkbox" });
+    unkBox.checked = run.size_unknown !== false;
+    unkBox.addEventListener("change", () => { run.size_unknown = unkBox.checked; });
+
+    const fitSel = makeSelect([["4", "Fit 4–5 (Recommended)"], ["5", "Fit 5 only"], ["3", "Fit 3–5"], ["1", "Any fit (1–5)"]],
+      String(run.min_fit || 4), (v) => { run.min_fit = +v || 4; });
+
+    const sMap = el("input", { type: "checkbox" }); sMap.checked = !run.sources || run.sources.map !== false;
+    const sWiki = el("input", { type: "checkbox" }); sWiki.checked = !run.sources || run.sources.wikidata !== false;
+    const sAi = el("input", { type: "checkbox" }); sAi.checked = !run.sources || run.sources.ai !== false;
+    const syncSrc = () => { run.sources = { map: sMap.checked, wikidata: sWiki.checked, ai: sAi.checked }; };
+    [sMap, sWiki, sAi].forEach((b) => b.addEventListener("change", syncSrc));
+
+    const cChains = el("input", { type: "checkbox" }); cChains.checked = run.skip_chains !== false;
+    cChains.addEventListener("change", () => { run.skip_chains = cChains.checked; });
+    const cGov = el("input", { type: "checkbox" }); cGov.checked = run.skip_gov !== false;
+    cGov.addEventListener("change", () => { run.skip_gov = cGov.checked; });
+
+    kids.push(el("div", { class: "sched-box" },
+      el("div", { class: "subh", text: "What type of leads to fetch" }),
+      el("div", { class: "sched-grid" },
+        el("label", {}, "Your company / seller", sellerIn),
+        el("label", {}, "What you sell", offerIn),
+        el("label", {}, "Target industry", indIn),
+        el("label", {}, "Minimum AI fit score", fitSel),
+        el("label", {}, "Region selection mode", rModeSel),
+        el("label", {}, "Regions searched per run", rPerIn)),
+      el("div", { class: "sched-wide" },
+        el("div", { class: "row gap wrap" },
+          el("span", { class: "muted small", text: "Target regions (one city/country per line)" }),
+          pUs, pIn, pBoth),
+        regArea),
+      el("div", { class: "row gap wrap" },
+        el("span", { class: "muted small", text: "Company sizes" }), sizeBox,
+        el("label", { class: "chk small" }, unkBox, "Keep unknown sizes")),
+      el("div", { class: "controls" },
+        el("label", { class: "chk" }, sMap, "OpenStreetMap"),
+        el("label", { class: "chk" }, sWiki, "Wikidata"),
+        el("label", { class: "chk" }, sAi, "AI suggestions"),
+        el("label", { class: "chk" }, cChains, "Skip shop/pharmacy chains"),
+        el("label", { class: "chk" }, cGov, "Skip government sites"))));
+  }
+
+  const limitInputs = [];
+  if (run.mode === "discover_harvest_sync") {
+    const dcIn = el("input", { type: "number", min: "1", max: "500" });
+    dcIn.value = run.daily_companies ?? 150;
+    dcIn.addEventListener("input", () => { run.daily_companies = +dcIn.value || 150; });
+    limitInputs.push(el("label", {}, "Max new companies queued", dcIn));
+  }
+  if (run.mode === "discover_harvest_sync" || run.mode === "harvest_sync") {
+    const mdIn = el("input", { type: "number", min: "1", max: "5000" });
+    mdIn.value = run.max_domains ?? 150;
+    mdIn.addEventListener("input", () => { run.max_domains = +mdIn.value || 150; });
+    const bsIn = el("input", { type: "number", min: "5", max: "200" });
+    bsIn.value = run.batch_size ?? 30;
+    bsIn.addEventListener("input", () => { run.batch_size = +bsIn.value || 30; });
+    limitInputs.push(el("label", {}, "Max domains to harvest", mdIn), el("label", {}, "Batch size", bsIn));
+  }
+  if (run.mode === "verify_pc_sync") {
+    const bIn = el("input", { type: "number", min: "5", max: "600" });
+    bIn.value = run.budget_minutes ?? 60;
+    bIn.addEventListener("input", () => { run.budget_minutes = +bIn.value || 60; });
+    limitInputs.push(el("label", {}, "PC time limit (min)", bIn));
+  }
+  if (run.mode !== "verify_pc_sync") {
+    const ageIn = el("input", { type: "number", min: "0", max: "3650" });
+    ageIn.value = run.max_age_days ?? 0;
+    ageIn.addEventListener("input", () => { run.max_age_days = Math.max(0, +ageIn.value || 0); });
+    limitInputs.push(el("label", { title: "0 = sync all valid leads regardless of source date" }, "Sync max lead age (days, 0 = all)", ageIn));
+  }
+
+  const stageChecks = [];
+  if (run.mode !== "verify_api_sync") {
+    const enrChk = el("input", { type: "checkbox" }); enrChk.checked = run.enrich !== false;
+    enrChk.addEventListener("change", () => { run.enrich = enrChk.checked; });
+    stageChecks.push(el("label", { class: "chk" }, enrChk, "Enrich with free APIs (Apollo, Hunter, GetProspect, Lusha)"));
+  }
+  if (run.mode === "discover_harvest_sync" || run.mode === "harvest_sync") {
+    const vaChk = el("input", { type: "checkbox" }); vaChk.checked = run.verify_api !== false;
+    vaChk.addEventListener("change", () => { run.verify_api = vaChk.checked; });
+    stageChecks.push(el("label", { class: "chk" }, vaChk, "Check emails with QuickEmailVerification (100/day)"));
+  }
+  if (run.mode === "verify_pc_sync") {
+    const rChk = el("input", { type: "checkbox" }); rChk.checked = !!run.retry;
+    rChk.addEventListener("change", () => { run.retry = rChk.checked; });
+    stageChecks.push(el("label", { class: "chk" }, rChk, "Re-try inconclusive emails"));
+  }
+  const syncChk = el("input", { type: "checkbox" }); syncChk.checked = run.sync_postroom !== false;
+  syncChk.addEventListener("change", () => { run.sync_postroom = syncChk.checked; });
+  stageChecks.push(el("label", { class: "chk" }, syncChk, "Sync verified leads to Postroom CRM"));
+
+  kids.push(el("div", { class: "sched-box" },
+    el("div", { class: "subh", text: "Limits & workflow steps" }),
+    el("div", { class: "controls" }, ...limitInputs),
+    el("div", { class: "controls" }, ...stageChecks)));
+
+  card.replaceChildren(...kids);
+  return card;
+}
+
+async function saveScheduleSettings(applyToOverview = false) {
+  const payload = { defaults: readDefaultsForm(), runs: (schedState && schedState.runs) || [] };
+  const r = await call("/api/schedule", { method: "PUT", body: payload });
+  schedState = structuredClone(r.schedule);
+  if (applyToOverview) { defaultsApplied = false; applyDefaults(); }
+  renderSettings();
+  return r.schedule;
+}
+
+async function runScheduleNow(id, btn) {
+  if (busy) return;
+  busy = true; btn.disabled = true;
+  try {
+    await saveScheduleSettings();
+    const r = await call("/api/schedule/run", { method: "POST", body: { id } });
+    schedState = structuredClone(r.schedule);
+    renderSettings();
+    toast(r.status || "Scheduled run started.");
+    await load();
+  } catch (e) { toast(e.message, true); }
+  finally { busy = false; btn.disabled = false; }
+}
+
+$("#addSchedRunBtn").addEventListener("click", () => {
+  if (!schedState) return;
+  schedState.runs.push(newBlankRun(schedState.runs.length + 1));
+  renderSettings();
+});
+$("#saveSchedBtn").addEventListener("click", (e) => act(e.currentTarget, () => saveScheduleSettings(true), "Schedule settings saved."));
+$("#saveDefsBtn").addEventListener("click", (e) => act(e.currentTarget, () => saveScheduleSettings(true), "Manual run defaults saved."));
 
 // ------------------------------------------------------------------ start
 function start() {

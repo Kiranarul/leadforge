@@ -25,7 +25,8 @@ def test_rank_domains_prefers_larger_companies_and_higher_fit():
         {"domain": "big.org", "status": "new", "mail": "Google", "fit": 5, "size": "201-1000", "locations": 2},
         {"domain": "unk.org", "status": "new", "mail": "Google", "fit": 5, "size": "unknown", "locations": 1},
     ]
-    assert automation.rank_domains(candidates) == ["big.org", "mid.org", "unk.org", "tiny.com"]
+    assert automation.rank_domains(candidates) == ["big.org", "mid.org", "unk.org"]
+    assert automation.rank_domains(candidates, sizes=[]) == ["big.org", "mid.org", "unk.org", "tiny.com"]
 
 
 def test_discover_enables_ai_and_prioritizes_larger_orgs():
@@ -36,7 +37,7 @@ def test_discover_enables_ai_and_prioritizes_larger_orgs():
         if op == "plan":
             assert body["sources"] == {"map": True, "wikidata": True, "ai": True}
             assert body["sizes"] == list(automation.PRIORITY_SIZES)
-            assert body["count"] == 150
+            assert body["count"] == 40
             return {"search": {"id": 99}}
         if op == "source" and body["source"] == "ai":
             raise RuntimeError("transient ai error")
@@ -55,3 +56,52 @@ def test_discover_enables_ai_and_prioritizes_larger_orgs():
     assert added == 1
     add_call = next(body for op, body, _ in calls if op == "add")
     assert add_call["domains"] == ["hospital.org"]
+
+
+def test_pick_regions_respects_rotate_and_custom_profile():
+    profile = {
+        "regions": ["Austin, United States", "Dallas, United States", "Miami, United States"],
+        "region_mode": "rotate",
+        "regions_per_run": 2,
+    }
+    d1 = automation.pick_regions(profile, date(2026, 12, 18))
+    d2 = automation.pick_regions(profile, date(2026, 12, 19))
+    assert len(d1) == 2 and len(d2) == 2
+    assert d1 != d2
+
+
+def test_rank_domains_respects_min_fit_and_size_exclusion():
+    candidates = [
+        {"domain": "fit3.org", "status": "new", "mail": "Google", "fit": 3, "size": "51-200", "locations": 1},
+        {"domain": "unk.org", "status": "new", "mail": "Google", "fit": 5, "size": "unknown", "locations": 1},
+        {"domain": "fit5.org", "status": "new", "mail": "Google", "fit": 5, "size": "51-200", "locations": 1},
+    ]
+    assert automation.rank_domains(candidates, min_fit=3, sizes=["51-200"], size_unknown=False) == ["fit5.org", "fit3.org"]
+
+
+def test_fetch_profile_reads_schedule_endpoint_and_falls_back_on_404():
+    class FakeResp:
+        def __init__(self, status_code, data=None):
+            self.status_code = status_code
+            self._data = data or {}
+
+        def json(self):
+            return self._data
+
+    class FakeHttp:
+        def __init__(self, resp):
+            self.resp = resp
+            self.calls = []
+
+        def get(self, url, params=None, **_k):
+            self.calls.append((url, params))
+            return self.resp
+
+    http_ok = FakeHttp(FakeResp(200, {"industry": "Technology", "daily_companies": 75}))
+    prof = automation.fetch_profile(http_ok, "https://dash.example.com", "us-tech")
+    assert prof["industry"] == "Technology" and prof["daily_companies"] == 75
+    assert http_ok.calls[0] == ("https://dash.example.com/api/automation/schedule", {"id": "us-tech"})
+
+    http_404 = FakeHttp(FakeResp(404))
+    fallback = automation.fetch_profile(http_404, "https://dash.example.com")
+    assert fallback["industry"] == "Healthcare" and fallback["daily_companies"] == automation.DAILY_COMPANIES

@@ -3,6 +3,7 @@
 //   -> email check (local PC agent, port 25) -> results (private data repo).
 // Secrets: DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN.
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
+import { defaultSettings, normalizeSettings, isRunDue, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
 
 const GH = "https://api.github.com";
 const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv", "company-info.csv"];
@@ -29,20 +30,39 @@ function json(obj, status = 200, headers = {}) {
 
 export default {
   async scheduled(controller, env) {
-    await gh(env.GH_RUN_TOKEN, `${wfPath(env)}/dispatches`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ref: env.RUN_BRANCH, inputs: { autopilot: "true", max_domains: "150" } }),
-    });
+    const raw = await kvGet(env, "schedule");
+    const settings = normalizeSettings(raw || defaultSettings(), raw);
+    const ms = Number(controller && controller.scheduledTime) || Date.now();
+    let changed = !raw;
+    for (const run of settings.runs) {
+      const { due, slot } = isRunDue(run, ms);
+      if (!due) continue;
+      run.last_slot = slot.key;
+      run.last_triggered = now();
+      changed = true;
+      try {
+        run.last_status = await dispatchRun(run, env, { gh, wfPath, syncRunner, enqueueJob, activeJob, addEvent });
+      } catch (e) {
+        const msg = String((e && e.message) || e).slice(0, 140);
+        run.last_status = `Failed: ${msg}`;
+        await addEvent(env, `Scheduled run "${run.name}" failed: ${msg}`).catch(() => {});
+      }
+    }
+    if (changed) await kvPut(env, "schedule", settings);
   },
 
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {
       if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
-      if (url.pathname.startsWith("/api/automation/finder/")) {
+      if (url.pathname === "/api/automation/schedule" || url.pathname.startsWith("/api/automation/finder/")) {
         if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
           throw new HttpError(401, "Automation token required");
+        }
+        if (url.pathname === "/api/automation/schedule") {
+          if (req.method !== "GET") throw new HttpError(405, "GET only");
+          const settings = normalizeSettings((await kvGet(env, "schedule")) || defaultSettings());
+          return json(automationProfile(settings, url.searchParams.get("id") || ""));
         }
         const operation = url.pathname.split("/").pop();
         const allowed = req.method === "GET" ? ["search"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
@@ -478,7 +498,12 @@ async function resolvePendingDispatch(env, runs) {
 
 async function enqueueJob(env, kind, opts, flowId = null) {
   if (await activeJob(env)) throw new HttpError(409, "A job is already queued or running on the PC.");
-  const o = kind === "verify" ? { budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60), retry: !!opts.retry, enrich: opts.enrich !== false } : {};
+  const o = kind === "verify" ? {
+    budget_minutes: clampInt(opts.budget_minutes, 5, 600, 60),
+    retry: !!opts.retry,
+    enrich: opts.enrich !== false,
+    sync_postroom: opts.sync_postroom !== false,
+  } : {};
   const r = await env.DB.prepare("INSERT INTO jobs (kind, status, options, created, flow_id) VALUES (?, 'queued', ?, ?, ?)")
     .bind(kind, JSON.stringify(o), now(), flowId).run();
   await addEvent(env, kind === "verify" ? "Email check queued for this PC" : "Port 25 test queued for this PC");
@@ -719,6 +744,7 @@ async function status(env) {
   out.quota_req = (await kvGet(env, "quota_req")) || 0;
   try { out.finder = await lastSearch(env); } catch (e) { out.errors.finder = e.message; }
   out.ai = !!env.AI;
+  out.schedule = normalizeSettings((await kvGet(env, "schedule")) || defaultSettings());
   out.events = (await env.DB.prepare("SELECT ts, text FROM events ORDER BY id DESC LIMIT 30").all()).results;
   return out;
 }
@@ -726,11 +752,36 @@ async function status(env) {
 // ---------------------------------------------------------------- router
 const helpers = { HttpError, json, kvGet, kvPut, addEvent, dataHead, dataRaw, normDomain, parseDomains, getDomains, putDomains };
 
+async function saveSchedule(env, body) {
+  const prev = await kvGet(env, "schedule");
+  const next = normalizeSettings(body, prev);
+  await kvPut(env, "schedule", next);
+  await addEvent(env, `Schedule settings saved (${next.runs.filter((r) => r.enabled).length} active run(s))`);
+  return next;
+}
+
+async function runScheduleNow(env, body) {
+  const raw = await kvGet(env, "schedule");
+  const settings = normalizeSettings(raw || defaultSettings(), raw);
+  const id = String((body && body.id) || "");
+  const run = settings.runs.find((r) => r.id === id);
+  if (!run) throw new HttpError(404, "Scheduled run not found.");
+  run.last_triggered = now();
+  run.last_status = await dispatchRun(run, env, { gh, wfPath, syncRunner, enqueueJob, activeJob, addEvent });
+  await kvPut(env, "schedule", settings);
+  return { ok: true, status: run.last_status, schedule: settings };
+}
+
 async function api(req, env, url) {
   const p = url.pathname; const m = req.method;
   if (p === "/api/finder" || p.startsWith("/api/finder/")) return finderApi(req, env, url, helpers);
   const body = m === "POST" || m === "PUT" ? await req.json().catch(() => ({})) : {};
   if (p === "/api/status" && m === "GET") return json(await status(env));
+  if (p === "/api/schedule" && m === "GET") {
+    return json({ schedule: normalizeSettings((await kvGet(env, "schedule")) || defaultSettings()), presets: { us: US_HEALTH_REGIONS, india: IN_HEALTH_REGIONS } });
+  }
+  if (p === "/api/schedule" && m === "PUT") return json({ schedule: await saveSchedule(env, body) });
+  if (p === "/api/schedule/run" && m === "POST") return json(await runScheduleNow(env, body));
   if (p === "/api/refresh" && m === "POST") { headMemo = { sha: null, at: 0 }; return json(await dataStats(env, true)); }
   if (p === "/api/domains" && m === "GET") return json(await getDomains(env));
   if (p === "/api/domains" && m === "PUT") return json(await putDomains(env, body));
@@ -812,7 +863,8 @@ async function agentApi(req, env, url) {
         await kvPut(env, "learn", L);
       }
       await addEvent(env, `${job.kind === "verify" ? "Email check" : "Port 25 test"} ${final}${summary ? ": " + summary : ""}`);
-      if (job.kind === "verify" && final === "done") await dispatchPostroomSync(env);
+      const jobOpts = job.options ? JSON.parse(job.options) : {};
+      if (job.kind === "verify" && final === "done" && jobOpts.sync_postroom !== false) await dispatchPostroomSync(env);
       headMemo = { sha: null, at: 0 };
       try { await advanceFlow(env); } catch (e) { console.error("advanceFlow", e.message); }
     }

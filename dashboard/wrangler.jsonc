@@ -15,7 +15,7 @@
     "WORKFLOW_FILE": "leadforge.yml"
   },
   "ai": { "binding": "AI" },
-  "triggers": { "crons": ["30 2 * * *"] },
+  "triggers": { "crons": ["*/30 * * * *"] },
   "observability": { "enabled": true }
   // Secrets (wrangler secret put): DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN, FINDER_AUTOMATION_TOKEN
 }
