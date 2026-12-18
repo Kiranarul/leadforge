@@ -10,6 +10,11 @@ import requests
 
 
 def verified_contacts(path):
+    profiles = {}
+    company_file = path.with_name("company-info.csv")
+    if company_file.exists():
+        with company_file.open(encoding="utf-8-sig", newline="") as source:
+            profiles = {r["domain"].strip().lower(): r for r in csv.DictReader(source)}
     with path.open(encoding="utf-8-sig", newline="") as source:
         records = csv.DictReader(source)
         if not {"email", "domain", "status", "first", "last"}.issubset(records.fieldnames or []):
@@ -22,7 +27,10 @@ def verified_contacts(path):
             local, _, mail_domain = address.partition("@")
             if row.get("status") != "valid" or not (first or last) or not local or not domain or mail_domain != domain:
                 continue
-            yield {"email": address, "first_name": first[:100], "last_name": last[:100],
+            profile = profiles.get(domain, {})
+            yield {"source_domain": domain, "website": profile.get("website") or domain,
+                   **{field: (profile.get(field) or "")[:300] for field in ("city", "state", "country", "address")},
+                   "email": address, "first_name": first[:100], "last_name": last[:100],
                    "company": (row.get("company") or domain)[:150], "title": (row.get("title") or "")[:200],
                    "company_phone": (row.get("company_phone_e164") or row.get("company_phone") or "")[:40]}
 
