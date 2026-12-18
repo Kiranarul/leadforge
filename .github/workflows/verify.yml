@@ -9,8 +9,6 @@ name: leadforge-verify
 # masked company labels only; addresses and the key never appear.
 
 on:
-  schedule:
-    - cron: "30 2 * * *"              # once a day: the free allowance is per day
   workflow_dispatch:
     inputs:
       max_checks:

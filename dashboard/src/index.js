@@ -32,6 +32,16 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
+      if (url.pathname.startsWith("/api/automation/finder/")) {
+        if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
+          throw new HttpError(401, "Automation token required");
+        }
+        const operation = url.pathname.split("/").pop();
+        const allowed = req.method === "GET" ? ["search"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
+        if (!allowed.includes(operation)) throw new HttpError(404, "Not found");
+        url.pathname = `/api/finder/${operation}`;
+        return await finderApi(req, env, url, helpers, { automated: true });
+      }
       if (url.pathname === "/api/login") return await login(req, env);
       if (url.pathname === "/api/logout") {
         return json({ ok: true }, 200, { "set-cookie": "lf_s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });

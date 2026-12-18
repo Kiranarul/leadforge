@@ -671,7 +671,21 @@ rows will be stale. See [Roadmap](#roadmap).
 
 ## Workflow (`.github/workflows/leadforge.yml`)
 
-Trigger: manual only (no schedule), `workflow_dispatch` with `max_domains` (300) and
+The daily 02:30 UTC (8:00 am India time) run searches one Indian or US metro for healthcare
+organizations that fit Infinitesol's VAPT services. It uses the dashboard's Wikidata and map
+searches, confirms mail servers, scores company fit, and queues up to 20 new domains. GitHub
+then harvests up to 30 queued sites, enriches with the existing provider limits, checks email
+through QuickEmailVerification and saves the results in the private data repo. It uses no PC
+agent or SMTP proxy. `autopilot: true` runs the same stages on demand.
+
+To enable discovery, put the deployed dashboard HTTPS origin in the runner repository variable
+`LEADFORGE_DASHBOARD_URL`. Set the same dedicated `FINDER_AUTOMATION_TOKEN` secret on the dashboard
+Worker and the runner. For hosted enrichment, set `HUNTER_API_KEY`, `GETPROSPECT_API_KEY`,
+`LUSHA_API_KEY` and `APOLLO_API_KEY` as runner secrets. The existing QuickEmailVerification key
+continues to be used. Discovery failure is shown in GitHub while pre-existing queued work can
+still run. The standalone verification workflow remains available on demand.
+
+Manual trigger: `workflow_dispatch` with `max_domains` (300) and
 `batch_size` (30). Each job crawls 8 sites at once (`WORKERS`). Concurrency group `leadforge`, no cancel-in-progress. This repo needs
 only `contents: read`: all writes go to the data repo through its deploy key.
 
@@ -865,9 +879,8 @@ Those obligations sit with whatever system you use to send.
   foresee: it was added because the PC with port 25 was a dependency. It stays inside the free
   plan (100 checks a day, one account), sends addresses only, asks about each address once,
   tries 3 guesses per person instead of the SMTP check's 6 to save checks, changes nothing when
-  the service cannot tell, and does nothing without a key. Its workflow is the only scheduled
-  one; the harvest stays manual. The enrichment keys (Hunter and the others) still stay on the
-  PC; only the verification key is meant to be stored as a GitHub secret.
+  the service cannot tell, and does nothing without a key. `verify.yml` is available for manual
+  verification. The daily workflow runs the same check after enrichment.
 * GetProspect and Lusha (added in 1.4.0) use their official APIs, not their web apps,
   because both free plans include API access. Their caps sit under the free plans (see
   [Free API enrichment](#free-api-enrichment)), they reveal 1 person per company, never ask

@@ -16,5 +16,5 @@
   },
   "ai": { "binding": "AI" },
   "observability": { "enabled": true }
-  // Secrets (wrangler secret put): DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN
+  // Secrets (wrangler secret put): DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN, FINDER_AUTOMATION_TOKEN
 }

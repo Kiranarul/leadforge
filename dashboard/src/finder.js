@@ -586,7 +586,7 @@ async function addDomains(env, s, body) {
 }
 
 // ---------------------------------------------------------------- plan
-async function plan(env, body) {
+async function plan(env, body, automated) {
   const p = {
     seller: str(body.seller, 80), offering: str(body.offering, 120), industry: str(body.industry, 80), region: str(body.region, 100),
     count: Math.min(500, Math.max(10, parseInt(body.count, 10) || 100)),
@@ -596,7 +596,7 @@ async function plan(env, body) {
     size_unknown: body.size_unknown !== false,
   };
   if (!p.offering || !p.industry || !p.region) throw new H.HttpError(400, "Fill in what you sell, the industry and the region.");
-  await H.kvPut(env, "finder_profile", { seller: p.seller, offering: p.offering });
+  if (!automated) await H.kvPut(env, "finder_profile", { seller: p.seller, offering: p.offering });
   const region = await geocode(env, p.region);
   const preset = PRESETS.find((x) => x.re.test(p.industry));
   let ai = null; let aiError = null;
@@ -645,7 +645,7 @@ export async function targetTitles(env, searchId) {
 }
 
 // ---------------------------------------------------------------- router
-export async function finderApi(req, env, url, helpers) {
+export async function finderApi(req, env, url, helpers, { automated = false } = {}) {
   H = helpers;
   const p = url.pathname; const m = req.method;
   const body = m === "POST" ? await req.json().catch(() => ({})) : {};
@@ -658,7 +658,7 @@ export async function finderApi(req, env, url, helpers) {
     }
     return H.json({ ai: !!env.AI, profile: (await H.kvGet(env, "finder_profile")) || {}, searches, sizes: SIZE_BANDS.map((k) => ({ k, label: SIZE_TEXT[k] })) });
   }
-  if (p === "/api/finder/plan" && m === "POST") return H.json(await plan(env, body));
+  if (p === "/api/finder/plan" && m === "POST") return H.json(await plan(env, body, automated));
   const id = Number(body.id || url.searchParams.get("id")) || 0;
   const s = await getSearch(env, id);
   if (p === "/api/finder/search" && m === "GET") {
