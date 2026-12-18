@@ -284,6 +284,7 @@ jobs:
           test -f data/out/people.csv || { echo "No people to verify yet."; exit 0; }
           python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 20
       - name: Save the completed work
+        id: save-data
         if: ${{ !cancelled() && steps.verify.outcome != 'skipped' }}
         working-directory: data
         run: |
@@ -294,3 +295,9 @@ jobs:
           git commit -m "leadforge: publish enrichment and email checks [skip ci]"
           git pull --rebase --autostash
           git push
+      - name: Sync verified leads to Postroom CRM
+        if: ${{ !cancelled() && steps.save-data.outcome == 'success' && vars.POSTROOM_URL != '' }}
+        env:
+          POSTROOM_URL: ${{ vars.POSTROOM_URL }}
+          LEADFORGE_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN }}
+        run: python postroom_sync.py data/out/valid.csv

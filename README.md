@@ -686,6 +686,13 @@ Worker and the runner. For hosted enrichment, set `HUNTER_API_KEY`, `GETPROSPECT
 continues to be used. Discovery failure is shown in GitHub while pre-existing queued work can
 still run. The standalone verification workflow remains available on demand.
 
+Set `POSTROOM_URL` on the runner and set the shared `LEADFORGE_IMPORT_TOKEN` secret on the
+runner and Postroom Worker to enable CRM sync. After saving the results, LeadForge copies
+verified named contacts with a work email on their company domain to Postroom's Contacts.
+Reruns can safely recheck the full verified export. Postroom tags new records `leadforge` and
+skips existing, deleted or suppressed addresses. The import records no consent and creates
+no campaigns or recipients.
+
 Manual trigger: `workflow_dispatch` with `max_domains` (300) and
 `batch_size` (30). Each job crawls 8 sites at once (`WORKERS`). Concurrency group `leadforge`, no cancel-in-progress. This repo needs
 only `contents: read`: all writes go to the data repo through its deploy key.
