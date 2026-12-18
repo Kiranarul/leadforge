@@ -28,6 +28,14 @@ function json(obj, status = 200, headers = {}) {
 }
 
 export default {
+  async scheduled(controller, env) {
+    await gh(env.GH_RUN_TOKEN, `${wfPath(env)}/dispatches`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ref: env.RUN_BRANCH, inputs: { autopilot: "true", max_domains: "30" } }),
+    });
+  },
+
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {

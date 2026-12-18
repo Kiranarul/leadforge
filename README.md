@@ -671,7 +671,8 @@ rows will be stale. See [Roadmap](#roadmap).
 
 ## Workflow (`.github/workflows/leadforge.yml`)
 
-The daily 02:30 UTC (8:00 am India time) run searches one Indian or US metro for healthcare
+The dashboard Worker starts the daily run at 02:30 UTC (8:00 am India time), independent of
+the public runner repo's activity. The run searches one Indian or US metro for healthcare
 organizations that fit Infinitesol's VAPT services. It uses the dashboard's Wikidata and map
 searches, confirms mail servers, scores company fit, and queues up to 20 new domains. GitHub
 then harvests up to 30 queued sites, enriches with the existing provider limits, checks email
