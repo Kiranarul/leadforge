@@ -166,10 +166,12 @@ def test_cli_prints_one_line_and_redacts_keys(tmp_path, monkeypatch, capsys):
     for n in ALL_KEYS:
         monkeypatch.delenv(n, raising=False)
         monkeypatch.delenv(n + "_FILE", raising=False)
+        monkeypatch.delenv(n + "S", raising=False)
+        monkeypatch.delenv(n + "S_FILE", raising=False)
     monkeypatch.setenv("LUSHA_API_KEY", KEY)
 
     def fake_report(out, keys, **_k):
-        assert keys["LUSHA_API_KEY"] == KEY and keys["HUNTER_API_KEY"] == ""
+        assert keys["LUSHA_API_KEY"] == [KEY] and keys["HUNTER_API_KEY"] == []
         return {"version": 1, "tools": [{"name": "lusha", "note": "echo " + KEY}]}
     monkeypatch.setattr(quota, "report", fake_report)
     assert lf.main(["--quota", "--out", str(tmp_path)]) == 0
@@ -178,3 +180,29 @@ def test_cli_prints_one_line_and_redacts_keys(tmp_path, monkeypatch, capsys):
     rep = json.loads(out[0][len("QUOTA_JSON "):])
     assert rep["tools"][0]["note"] == "echo [redacted]"
     assert KEY not in out[0]
+
+
+def test_multi_key_quota_sums_limits_and_reports_accounts(tmp_path):
+    k1, k2 = "key-one-secret-111", "key-two-secret-222"
+    st = enrich.State(tmp_path / enrich.STATE_FILE)
+    month = enrich.month_key()
+    st.data["usage"][month] = {
+        "hunter_credits": 50, "hunter_searches": 50,
+        "by_key": {
+            enrich.key_id(k1): {"hunter_credits": 50, "hunter_searches": 50},
+            enrich.key_id(k2): {"hunter_credits": 10, "hunter_searches": 10},
+        },
+    }
+    st.save()
+
+    def make(name, key):
+        assert name == "hunter"
+        return Fake(remaining=0 if key == k1 else 40)
+
+    rep = quota.report(tmp_path, {"HUNTER_API_KEY": [k1, k2]}, make=make)
+    h = by_name(rep)["hunter"]
+    assert h["keys_count"] == 2 and h["keys_ready"] == 1
+    assert h["status"] == "ready" and h["used"] == 60 and h["cap"] == enrich.HUNTER_FREE_CREDITS * 2
+    assert h["left"] == 40
+    assert [a["status"] for a in h["accounts"]] == ["exhausted", "ready"]
+    assert k1 not in json.dumps(rep) and k2 not in json.dumps(rep)

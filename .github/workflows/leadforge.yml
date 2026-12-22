@@ -295,24 +295,35 @@ jobs:
         id: enrich
         if: ${{ inputs.enrich }}
         env:
+          LEADFORGE_DASHBOARD_URL: ${{ vars.LEADFORGE_DASHBOARD_URL }}
+          FINDER_AUTOMATION_TOKEN: ${{ secrets.FINDER_AUTOMATION_TOKEN }}
           HUNTER_API_KEY: ${{ secrets.HUNTER_API_KEY }}
+          HUNTER_API_KEYS: ${{ secrets.HUNTER_API_KEYS }}
           GETPROSPECT_API_KEY: ${{ secrets.GETPROSPECT_API_KEY }}
+          GETPROSPECT_API_KEYS: ${{ secrets.GETPROSPECT_API_KEYS }}
           LUSHA_API_KEY: ${{ secrets.LUSHA_API_KEY }}
+          LUSHA_API_KEYS: ${{ secrets.LUSHA_API_KEYS }}
           APOLLO_API_KEY: ${{ secrets.APOLLO_API_KEY }}
+          APOLLO_API_KEYS: ${{ secrets.APOLLO_API_KEYS }}
         run: |
-          for key in HUNTER_API_KEY GETPROSPECT_API_KEY LUSHA_API_KEY APOLLO_API_KEY; do
-            if [ -z "${!key}" ]; then
-              echo "::warning::${key} is missing; that provider will be skipped."
-            fi
-          done
+          if [ -z "$LEADFORGE_DASHBOARD_URL" ] || [ -z "$FINDER_AUTOMATION_TOKEN" ]; then
+            for key in HUNTER_API_KEY GETPROSPECT_API_KEY LUSHA_API_KEY APOLLO_API_KEY; do
+              plural="${key}S"
+              if [ -z "${!key}" ] && [ -z "${!plural}" ]; then
+                echo "::warning::${key} / ${plural} is missing; that provider will be skipped unless added in Dashboard Settings."
+              fi
+            done
+          fi
           python leadforge.py --enrich --out data/out --budget-minutes 25
       - name: Verify email through QuickEmailVerification
         id: verify
         if: ${{ !cancelled() && inputs.verify_api && steps.enrich.outcome != 'cancelled' }}
         env:
+          LEADFORGE_DASHBOARD_URL: ${{ vars.LEADFORGE_DASHBOARD_URL }}
+          FINDER_AUTOMATION_TOKEN: ${{ secrets.FINDER_AUTOMATION_TOKEN }}
           QUICKEMAILVERIFICATION_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY }}
+          QUICKEMAILVERIFICATION_API_KEYS: ${{ secrets.QUICKEMAILVERIFICATION_API_KEYS }}
         run: |
-          test -n "$QUICKEMAILVERIFICATION_API_KEY" || { echo "::error::Missing QuickEmailVerification key"; exit 1; }
           test -f data/out/people.csv || { echo "No people to verify yet."; exit 0; }
           python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 20
       - name: Save the completed work

@@ -49,14 +49,14 @@ jobs:
         id: cfg
         env:
           HAS_DATA_KEY: ${{ secrets.DATA_REPO_SSH_KEY != '' }}
-          HAS_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY != '' }}
+          HAS_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY != '' || secrets.QUICKEMAILVERIFICATION_API_KEYS != '' || (vars.LEADFORGE_DASHBOARD_URL != '' && secrets.FINDER_AUTOMATION_TOKEN != '') }}
         run: |
           if [ "$HAS_DATA_KEY" != "true" ]; then
             echo "::error::Missing secret DATA_REPO_SSH_KEY; see README > Private data repo"
             exit 1
           fi
           if [ "$HAS_API_KEY" != "true" ]; then
-            echo "::notice::No QUICKEMAILVERIFICATION_API_KEY secret: the email check is skipped."
+            echo "::notice::No QUICKEMAILVERIFICATION_API_KEY(S) secret or dashboard key source: the email check is skipped."
           fi
           echo "ready=$HAS_API_KEY" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
@@ -81,7 +81,10 @@ jobs:
       - name: Check emails through the verification API
         if: steps.cfg.outputs.ready == 'true'
         env:
+          LEADFORGE_DASHBOARD_URL: ${{ vars.LEADFORGE_DASHBOARD_URL }}
+          FINDER_AUTOMATION_TOKEN: ${{ secrets.FINDER_AUTOMATION_TOKEN }}
           QUICKEMAILVERIFICATION_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY }}
+          QUICKEMAILVERIFICATION_API_KEYS: ${{ secrets.QUICKEMAILVERIFICATION_API_KEYS }}
           MAX_CHECKS: ${{ inputs.max_checks }}
         run: |
           test -f data/out/people.csv || { echo "No people.csv yet; run the harvest first."; exit 0; }

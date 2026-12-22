@@ -324,3 +324,19 @@ def test_quota_row_counts_todays_checks(tmp_path):
     assert (t["used"], t["cap"], t["left"], t["status"]) == (3, 100, 97, "ready")
     none = quota.report(tmp_path, {}, make=lambda n, k: Ok())
     assert {x["name"]: x for x in none["tools"]}["quickemailverification"]["status"] == "no_key"
+
+
+def test_apiverify_rotates_across_multiple_keys(tmp_path):
+    ps = [person(f, "Doe", f"{f.lower()}.com") for f in ("Ann", "Bob", "Cy")]
+    out = setup(tmp_path, ps)
+    f1 = Fake(default=("valid", "accepted_email", False), stop_after=1)
+    f1.key = "qev-key-one-111"
+    f2 = Fake(default=("valid", "accepted_email", False))
+    f2.key = "qev-key-two-222"
+    state = av.State(out / av.STATE_FILE)
+    counts = av.run(lf, out, [f1, f2], state, av.Options(), log=lambda _m: None)
+    assert counts["valid"] == 3 and counts["checks"] == 3
+    raw = (out / av.STATE_FILE).read_text(encoding="utf-8")
+    assert "qev-key-one-111" not in raw and "qev-key-two-222" not in raw
+    assert state.used(f1.name, kid=enrich.key_id("qev-key-one-111")) == 1
+    assert state.used(f2.name, kid=enrich.key_id("qev-key-two-222")) == 2

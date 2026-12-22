@@ -201,3 +201,19 @@ def test_cli_no_apollo_and_no_credits_skip_it(tmp_path, monkeypatch):
     for flag in ("--no-apollo", "--no-credits"):
         assert lf.main(["--enrich", flag, "--out", str(out)]) == 0   # the no_network fixture fails any call
     assert not (out / companyinfo.FILE).exists()
+
+
+def test_apollo_rotates_to_second_key_on_401(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    state = enrich.State(out / enrich.STATE_FILE)
+    s1 = FakeSession({"a.com": Resp(401, {})})
+    s2 = FakeSession({"a.com": Resp(200, {"organization": org("a.com")}),
+                      "b.com": Resp(200, {"organization": org("b.com")})})
+    a1 = REAL("apollo-key-one-111", session=s1, sleep=lambda _x: None)
+    a2 = REAL("apollo-key-two-222", session=s2, sleep=lambda _x: None)
+    counts = companyinfo.run(lf, out, ["a.com", "b.com"], companyinfo.Options(), [a1, a2], state, log=lambda _m: None)
+    assert counts["found"] == 2 and counts["lookups"] == 2
+    assert any("Apollo #1" in x for x in counts["stops"])
+    raw = (out / enrich.STATE_FILE).read_text(encoding="utf-8")
+    assert "apollo-key-one-111" not in raw and "apollo-key-two-222" not in raw

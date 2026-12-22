@@ -251,6 +251,39 @@
       <div class="card">
         <div class="card-h wrap">
           <div>
+            <h2><i data-icon="key"></i>API keys</h2>
+            <div class="muted small">Add as many keys per provider as you have. Keys are encrypted at rest, never shown again in full, and LeadForge rotates automatically to the next key when one runs out.</div>
+          </div>
+        </div>
+        <form id="apiKeysForm" class="key-form">
+          <div class="sched-grid">
+            <label>Provider
+              <select id="keyProvider">
+                <option value="hunter">Hunter</option>
+                <option value="getprospect">GetProspect</option>
+                <option value="lusha">Lusha</option>
+                <option value="apollo">Apollo (company details)</option>
+                <option value="quickemailverification">QuickEmailVerification</option>
+              </select>
+            </label>
+            <label>Label (optional)
+              <input id="keyLabel" type="text" maxlength="60" placeholder="e.g. Sales team or Client A">
+            </label>
+          </div>
+          <label class="key-ta-wrap">API key or keys (one per line, or comma-separated)
+            <textarea id="keyValue" spellcheck="false" autocomplete="off" placeholder="Paste one key or several keys, one per line"></textarea>
+          </label>
+          <div class="row gap wrap">
+            <button id="addKeysBtn" type="submit" class="btn primary"><i data-icon="plus"></i>Add key(s)</button>
+            <span class="muted small">Use keys from separate team, client, or paid accounts. Creating multiple free accounts on one provider to multiply free limits may violate that provider's terms.</span>
+          </div>
+        </form>
+        <div id="savedKeysList" class="keys-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h wrap">
+          <div>
             <h2><i data-icon="play"></i>Manual run defaults</h2>
             <div class="muted small">Saved defaults for Run full flow, Harvest only, and Check emails only on the Overview page.</div>
           </div>

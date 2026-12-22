@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from enrich import ProviderStop, Result, month_key, size_tiers, today
+from enrich import ProviderStop, Result, key_id, month_key, size_tiers, today
 
 LABEL = {"getprospect": "GetProspect", "lusha": "Lusha"}
 SOURCE = {"getprospect": "getprospect", "lusha": "lusha"}      # `source` column prefix
@@ -51,11 +51,27 @@ class Person:
 def tool_state(state, tool: str) -> dict:
     c = state.data.setdefault("collect", {})
     t = c.get(tool) if isinstance(c.get(tool), dict) else {}
-    for k in ("searched", "revealed", "days", "months"):
+    for k in ("searched", "revealed", "days", "months", "by_key"):
         if not isinstance(t.get(k), dict):
             t[k] = {}
     c[tool] = t
     return t
+
+
+def key_state(ts: dict, kid: str, single_legacy: bool = False) -> dict:
+    by_key = ts.setdefault("by_key", {})
+    if kid not in by_key or not isinstance(by_key.get(kid), dict):
+        if single_legacy and not by_key:
+            days = {k: dict(v) for k, v in (ts.get("days") or {}).items() if isinstance(v, dict)}
+            months = {k: dict(v) for k, v in (ts.get("months") or {}).items() if isinstance(v, dict)}
+            by_key[kid] = {"days": days, "months": months}
+        else:
+            by_key[kid] = {"days": {}, "months": {}}
+    ks = by_key[kid]
+    for k in ("days", "months"):
+        if not isinstance(ks.get(k), dict):
+            ks[k] = {}
+    return ks
 
 
 def searched_recently(ts: dict, domain: str, refresh_days: int) -> bool:
@@ -179,15 +195,25 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list, state, log=
     def out_of_time():
         return opts.budget_s is not None and clock() - start > opts.budget_s
 
+    per_tool_count: dict[str, int] = {}
+    for t in tools:
+        per_tool_count[t.name] = per_tool_count.get(t.name, 0) + 1
+    seen_idx: dict[str, int] = {}
+    labels: dict[int, str] = {}
+    kids: dict[int, str] = {}
     active = []
     for t in tools:
+        seen_idx[t.name] = seen_idx.get(t.name, 0) + 1
+        lbl = f"{t.label} #{seen_idx[t.name]}" if per_tool_count[t.name] > 1 else t.label
+        labels[id(t)] = lbl
+        kids[id(t)] = key_id(getattr(t, "key", "") or f"{t.name}-{seen_idx[t.name]}")
         try:
             t.check()
         except ProviderStop as e:
-            res.stops.append(f"{t.label}: {e}")
+            res.stops.append(f"{lbl}: {e}")
             continue
         active.append(t)
-        log(f"{t.label}: {getattr(t, 'ready_text', 'ready')}" + (f", {t.credits} credit(s) left" if t.credits is not None else ""))
+        log(f"{lbl}: {getattr(t, 'ready_text', 'ready')}" + (f", {t.credits} credit(s) left" if t.credits is not None else ""))
 
     tiers = size_tiers(out)
     order = sorted(domains, key=lambda d: (tiers.get(d.lower(), 1), len(seen.get(d, ())), d))
@@ -197,39 +223,48 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list, state, log=
         company = company_of(d)
         known = seen.setdefault(d, set())
         for t in list(active):
+            if t not in active:
+                continue
+            lbl = labels[id(t)]
             ts = tool_state(state, t.name)
             if searched_recently(ts, d, opts.refresh_days):
                 continue
             if getattr(t, "search_costs_credits", False) and (not opts.spend_credits or
                                                                (t.credits is not None and t.credits < 1)):
                 # Lusha bills its search too: no free calls there, so --no-credits or 0 credits skips it.
-                res.stops.append(f"{t.label}: " + ("its search costs credits; skipped with --no-credits"
-                                                   if not opts.spend_credits else "no credits left this month"))
+                res.stops.append(f"{lbl}: " + ("its search costs credits; skipped with --no-credits"
+                                               if not opts.spend_credits else "no credits left this month"))
                 active.remove(t)
                 continue
-            day = _count(ts["days"], today(), "searches")
+            ks = key_state(ts, kids[id(t)], single_legacy=per_tool_count[t.name] == 1)
+            kday = _count(ks["days"], today(), "searches")
             day_cap = min(opts.searches_per_day, getattr(t, "max_searches_per_day", opts.searches_per_day))
-            if day["searches"] >= day_cap:
-                res.stops.append(f"{t.label}: daily search cap ({day_cap}) reached; "
+            if kday["searches"] >= day_cap:
+                res.stops.append(f"{lbl}: daily search cap ({day_cap}) reached; "
                                  "the rest waits for tomorrow")
                 active.remove(t)
                 continue
-            month_s = _count(ts["months"], month_key(), "searches")
+            kmonth_s = _count(ks["months"], month_key(), "searches")
             month_cap = getattr(t, "max_searches_per_month", None)
-            if month_cap is not None and month_s["searches"] >= month_cap:
-                res.stops.append(f"{t.label}: monthly search cap ({month_cap}) reached; "
+            if month_cap is not None and kmonth_s["searches"] >= month_cap:
+                res.stops.append(f"{lbl}: monthly search cap ({month_cap}) reached; "
                                  "the rest waits for next month")
                 active.remove(t)
                 continue
             try:
                 people = t.search(d, company)
             except ProviderStop as e:
-                res.stops.append(f"{t.label}: {e}")
+                res.stops.append(f"{lbl}: {e}")
                 active.remove(t)
                 continue
+            day = _count(ts["days"], today(), "searches")
+            month_s = _count(ts["months"], month_key(), "searches")
+            kday["searches"] += 1
+            kmonth_s["searches"] += 1
             day["searches"] += 1
             month_s["searches"] += 1
             ts["searched"][d] = today()
+            _prune_days(ks)
             _prune_days(ts)
             res.bump(f"{t.name}_searches")
             fresh = [p for p in people if p.first and
@@ -237,20 +272,22 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list, state, log=
             fresh.sort(key=lambda p: rank(p, lf.SENIOR_RE, lf.TITLE_RE))
 
             revealed = set()
+            kmonth = _count(ks["months"], month_key(), "reveals")
             month = _count(ts["months"], month_key(), "reveals")
             cap = opts.reveals_per_month.get(t.name, 0)
             budget = 0
             if opts.spend_credits and t.credits:
-                budget = max(0, min(opts.reveals_per_domain, cap - month["reveals"], t.credits))
+                budget = max(0, min(opts.reveals_per_domain, cap - kmonth["reveals"], t.credits))
             for p in [p for p in fresh if p.email_hint and p.id not in ts["revealed"]][:budget]:
                 try:
                     info = t.reveal(p)
                 except ProviderStop as e:
-                    res.stops.append(f"{t.label}: {e}")
+                    res.stops.append(f"{lbl}: {e}")
                     if t in active:
                         active.remove(t)
                     break
                 ts["revealed"][p.id] = today()
+                kmonth["reveals"] += 1
                 month["reveals"] += 1
                 res.bump(f"{t.name}_reveals")
                 row, learned = reveal_row(lf, d, p, info, company)

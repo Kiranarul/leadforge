@@ -210,3 +210,13 @@ td.wrapcell { white-space: normal; min-width: 180px; }
 .sched-box { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: rgba(20, 24, 36, .65); display: grid; gap: 10px; }
 .sched-box .subh { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); font-weight: 700; }
 
+/* api keys vault */
+.key-form { display: grid; gap: 12px; }
+.key-ta-wrap { display: grid; gap: 6px; font-size: 12px; color: var(--muted); font-weight: 550; }
+.key-ta-wrap textarea { min-height: 76px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.keys-list { display: grid; gap: 10px; margin-top: 14px; }
+.key-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg2); }
+.key-row.off { opacity: .65; }
+.key-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.key-hint { font-size: 12px; padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,.06); color: var(--text); }
+

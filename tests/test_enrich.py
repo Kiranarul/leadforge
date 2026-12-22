@@ -1,6 +1,7 @@
 """Tests for the Hunter enrichment pass and the shared state / merge. No network: a fake session answers."""
 
 import json
+import os
 import socket
 import sys
 from pathlib import Path
@@ -206,3 +207,67 @@ def test_state_from_before_1_5_loads_and_keeps_old_apollo_data(tmp_path):
     st.save()
     saved = json.loads(p.read_text(encoding="utf-8"))
     assert saved["apollo"] == old["apollo"] and saved["usage"]["2026-11"]["apollo_credits"] == 3
+
+
+def test_parse_and_load_multiple_keys(tmp_path, monkeypatch):
+    for k in list(os.environ):
+        if k.startswith("TEST_MULTI_KEY"):
+            monkeypatch.delenv(k, raising=False)
+    kf = tmp_path / "keys.txt"
+    kf.write_text("# comment\nk-file-1\nk-file-2, k-env-1\n", encoding="utf-8")
+    monkeypatch.setenv("TEST_MULTI_KEY", "k-env-1")
+    monkeypatch.setenv("TEST_MULTI_KEY_FILE", str(kf))
+    monkeypatch.setenv("TEST_MULTI_KEYS", '["k-plural-1","k-file-2"]')
+    monkeypatch.setenv("TEST_MULTI_KEY_2", "k-num-2")
+    monkeypatch.setenv("TEST_MULTI_KEY_10", "k-num-10")
+    loaded = enrich.load_keys("TEST_MULTI_KEY")
+    assert loaded == ["k-env-1", "k-file-1", "k-file-2", "k-plural-1", "k-num-2", "k-num-10"]
+
+
+def test_fetch_dashboard_keys_in_memory(monkeypatch):
+    import requests
+    calls = []
+
+    class Resp:
+        def __init__(self, code, data):
+            self.status_code, self._data = code, data
+
+        def json(self):
+            return self._data
+
+    def fake_req(method, url, headers=None, timeout=15, allow_redirects=False):
+        calls.append((method, url, headers["Authorization"], allow_redirects))
+        return Resp(200, {"keys": {"hunter": ["h1-secret", "h2-secret"], "apollo": ["a1-secret"]}})
+
+    monkeypatch.setattr(requests, "request", fake_req)
+    monkeypatch.setenv("LEADFORGE_DASHBOARD_URL", "https://dash.example.com")
+    monkeypatch.setenv("FINDER_AUTOMATION_TOKEN", "auto-tok")
+    got = enrich.fetch_dashboard_keys()
+    assert got == {"HUNTER_API_KEY": ["h1-secret", "h2-secret"], "APOLLO_API_KEY": ["a1-secret"]}
+    assert calls[0] == ("GET", "https://dash.example.com/api/automation/keys", "Bearer auto-tok", False)
+
+    # Bad (non-HTTPS) URL is refused without making a call.
+    calls.clear()
+    monkeypatch.setenv("LEADFORGE_DASHBOARD_URL", "http://dash.example.com")
+    assert enrich.fetch_dashboard_keys() == {} and calls == []
+
+
+def test_hunter_rotates_to_second_key_when_first_runs_out(tmp_path):
+    out = tmp_path / "out"
+    write_people(out, [])
+    s1 = FakeSession({
+        ("GET", "/account"): [Resp(body={"data": {"requests": {"searches": {"available": 50, "used": 50, "remaining": 0}}}})],
+    })
+    s2 = FakeSession(hunter_routes(remaining=5, emails=[
+        {"value": "ceo@a.com", "type": "personal", "confidence": 90, "first_name": "Ada",
+         "last_name": "Lovelace", "position": "CEO"}]))
+    h1 = enrich.Hunter("hunter-key-one-111", session=s1, sleep=lambda _x: None)
+    h2 = enrich.Hunter("hunter-key-two-222", session=s2, sleep=lambda _x: None)
+    state = enrich.State(out / enrich.STATE_FILE)
+    res = enrich.run(lf, out, ["a.com"], enrich.Options(hunter_credits=50), [h1, h2], state, log=lambda _m: None)
+    assert res.counts["hunter_searches"] == 1
+    assert any("Hunter #1" in x for x in res.stops)
+    by_key = state.data["usage"][enrich.month_key()]["by_key"]
+    assert enrich.key_id("hunter-key-two-222") in by_key
+    raw_state = (out / enrich.STATE_FILE).read_text(encoding="utf-8")
+    assert "hunter-key-one-111" not in raw_state and "hunter-key-two-222" not in raw_state

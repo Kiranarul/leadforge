@@ -6,8 +6,10 @@ and streams progress back. Standard library only.
 
 Config (agent.config.json next to this file, git-ignored):
   {"url": "https://<worker>.workers.dev", "token_file": "C:/path/to/AGENT_TOKEN.txt",
-   "key_files": {"HUNTER_API_KEY": "C:/path/to/hunter.txt", "LUSHA_API_KEY": "C:/path/to/lusha.txt"}}
-"key_files" is optional and read by verify-local.ps1 (free enrichment). Supported names:
+   "key_files": {"HUNTER_API_KEY": ["C:/path/to/hunter1.txt", "C:/path/to/hunter2.txt"],
+                 "LUSHA_API_KEY": "C:/path/to/lusha.txt"}}
+"key_files" is optional and accepts a single file path or a list of file paths (or plural *_KEYS).
+Enabled keys saved in the dashboard Settings -> API keys tab are also fetched automatically in memory.
 HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY, APOLLO_API_KEY (company details only),
 QUICKEMAILVERIFICATION_API_KEY (email check through an API, for rows SMTP could not settle).
 The agent also reports each lead source's free limits (leadforge.py --quota: free balance calls only)
@@ -30,7 +32,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 HERE = Path(__file__).resolve().parent
 POLL_S = 10
 PUSH_S = 3
@@ -94,12 +96,43 @@ def build_command(job: dict) -> list[str]:
     return cmd
 
 
+def apply_key_env(env: dict, cfg: dict | None = None) -> dict:
+    """Expose key file paths (single or list) and dashboard key access without reading secrets."""
+    cfg = cfg if cfg is not None else read_config()
+    if cfg.get("url") and not env.get("LEADFORGE_DASHBOARD_URL"):
+        env["LEADFORGE_DASHBOARD_URL"] = str(cfg["url"]).rstrip("/")
+    if cfg.get("token_file") and Path(cfg["token_file"]).exists() and not env.get("LEADFORGE_AGENT_TOKEN_FILE"):
+        env["LEADFORGE_AGENT_TOKEN_FILE"] = str(cfg["token_file"])
+    files = cfg.get("key_files") or {}
+    for name in QUOTA_KEYS:
+        for entry_name in (name, name + "S"):
+            raw = files.get(entry_name)
+            if not raw:
+                continue
+            paths = raw if isinstance(raw, list) else [raw]
+            for raw_path in paths:
+                p = str(raw_path or "").strip()
+                if not p or not Path(p).exists():
+                    continue
+                if entry_name == name + "S" and not env.get(name + "S_FILE"):
+                    env[name + "S_FILE"] = p
+                    continue
+                if not env.get(name + "_FILE"):
+                    env[name + "_FILE"] = p
+                    continue
+                slot = 2
+                while env.get(f"{name}_{slot}_FILE") or env.get(f"{name}_{slot}"):
+                    slot += 1
+                env[f"{name}_{slot}_FILE"] = p
+    return env
+
+
 def run_job(client: Client, job: dict) -> None:
     say(f"job {job['id']} ({job['kind']}) started")
     state = {"phase": "Starting", "done": 0, "total": None, "rows": None, "summary": ""}
     tail: deque[str] = deque(maxlen=LOG_LINES)
     lock = threading.Lock()
-    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    env = apply_key_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
     proc = subprocess.Popen(build_command(job), cwd=HERE, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -160,13 +193,7 @@ def python_exe() -> str:
 
 def quota_env() -> dict:
     """Key FILE paths from agent.config.json (the keys themselves are never read here)."""
-    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-    files = read_config().get("key_files") or {}
-    for name in QUOTA_KEYS:
-        path = files.get(name)
-        if path and Path(path).exists() and not env.get(name) and not env.get(name + "_FILE"):
-            env[name + "_FILE"] = str(path)
-    return env
+    return apply_key_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
 
 
 def refresh_quota(client: Client) -> None:

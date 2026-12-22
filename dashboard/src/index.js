@@ -4,6 +4,7 @@
 // Secrets: DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN.
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 import { defaultSettings, normalizeSettings, isRunDue, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
+import { KEY_PROVIDERS, listKeysMasked, addKeys, updateKey, deleteKey, exportEnabledKeys } from "./keys.js";
 
 const GH = "https://api.github.com";
 const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv", "company-info.csv"];
@@ -55,7 +56,7 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
-      if (url.pathname === "/api/automation/schedule" || url.pathname.startsWith("/api/automation/finder/")) {
+      if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/")) {
         if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
           throw new HttpError(401, "Automation token required");
         }
@@ -63,6 +64,10 @@ export default {
           if (req.method !== "GET") throw new HttpError(405, "GET only");
           const settings = normalizeSettings((await kvGet(env, "schedule")) || defaultSettings());
           return json(automationProfile(settings, url.searchParams.get("id") || ""));
+        }
+        if (url.pathname === "/api/automation/keys") {
+          if (req.method !== "GET") throw new HttpError(405, "GET only");
+          return json({ keys: await exportEnabledKeys(env, kvGet, HttpError) });
         }
         const operation = url.pathname.split("/").pop();
         const allowed = req.method === "GET" ? ["search"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
@@ -297,11 +302,18 @@ const QUOTA_STATUS = ["ready", "exhausted", "paused", "no_key", "paid_plan", "ch
 function cleanQuota(q) {
   const n = (v) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.round(Number(v)) : null);
   const s = (v, k = 80) => String(v ?? "").slice(0, k);
+  const cleanAcct = (a) => ({
+    id: s(a && a.id, 16), label: s(a && a.label, 20), used: n(a && a.used), cap: n(a && a.cap), left: n(a && a.left),
+    status: QUOTA_STATUS.includes(a && a.status) ? a.status : "error", note: s(a && a.note, 160),
+    searches_today: n(a && a.searches_today), searches_month: n(a && a.searches_month),
+  });
   const tools = (Array.isArray(q && q.tools) ? q.tools : []).slice(0, 12).map((t) => ({
     name: s(t.name, 30), label: s(t.label, 40), kind: t.kind === "browser" ? "browser" : "api", unit: s(t.unit, 20),
     status: QUOTA_STATUS.includes(t.status) ? t.status : "error", used: n(t.used), cap: n(t.cap), left: n(t.left),
     resets: s(t.resets, 10), note: s(t.note, 160), searches_today: n(t.searches_today), searches_day_cap: n(t.searches_day_cap),
     searches_month: n(t.searches_month), searches_month_cap: n(t.searches_month_cap),
+    keys_count: n(t.keys_count), keys_ready: n(t.keys_ready),
+    accounts: Array.isArray(t.accounts) ? t.accounts.slice(0, 50).map(cleanAcct) : [],
   }));
   return { checked: s(q && q.checked, 25), month: s(q && q.month, 7), tools };
 }
@@ -775,8 +787,27 @@ async function runScheduleNow(env, body) {
 async function api(req, env, url) {
   const p = url.pathname; const m = req.method;
   if (p === "/api/finder" || p.startsWith("/api/finder/")) return finderApi(req, env, url, helpers);
-  const body = m === "POST" || m === "PUT" ? await req.json().catch(() => ({})) : {};
+  const body = m === "POST" || m === "PUT" || m === "PATCH" ? await req.json().catch(() => ({})) : {};
   if (p === "/api/status" && m === "GET") return json(await status(env));
+  if (p === "/api/keys" && m === "GET") {
+    return json({ providers: KEY_PROVIDERS, keys: await listKeysMasked(env, kvGet) });
+  }
+  if (p === "/api/keys" && m === "POST") {
+    const res = await addKeys(env, { kvGet, kvPut, HttpError }, body);
+    if (res.added > 0) await addEvent(env, `Added ${res.added} ${res.provider} API key(s)`);
+    return json(res);
+  }
+  const keyMatch = p.match(/^\/api\/keys\/(k-[a-f0-9]+)$/);
+  if (keyMatch && m === "PATCH") {
+    const res = await updateKey(env, { kvGet, kvPut, HttpError }, keyMatch[1], body);
+    await addEvent(env, `Updated ${res.key.provider} API key (${res.key.enabled ? "enabled" : "disabled"})`);
+    return json(res);
+  }
+  if (keyMatch && m === "DELETE") {
+    const res = await deleteKey(env, { kvGet, kvPut, HttpError }, keyMatch[1]);
+    await addEvent(env, "Removed an API key from Settings");
+    return json(res);
+  }
   if (p === "/api/schedule" && m === "GET") {
     return json({ schedule: normalizeSettings((await kvGet(env, "schedule")) || defaultSettings()), presets: { us: US_HEALTH_REGIONS, india: IN_HEALTH_REGIONS } });
   }
@@ -809,6 +840,10 @@ async function agentApi(req, env, url) {
   const prevAgent = (await kvGet(env, "agent")) || {};
   const agent = { host: String(body.host || prevAgent.host || "").slice(0, 80), version: String(body.version || prevAgent.version || "").slice(0, 20), last_seen: t };
   await kvPut(env, "agent", agent);
+
+  if (url.pathname === "/api/agent/keys") {
+    return json({ keys: await exportEnabledKeys(env, kvGet, HttpError) });
+  }
 
   if (url.pathname === "/api/agent/poll") {
     // The agent only polls when idle, so a job still marked running was orphaned by a restart.

@@ -450,3 +450,38 @@ def test_cmd_enrich_runs_apollo_before_people_apis(tmp_path, monkeypatch):
     assert lf.main(["--enrich", "--out", str(out), "--domains", str(dfile)]) == 0
     assert [c[0] for c in calls[:2]] == ["apollo", "apollo"]
     assert [c[1] for c in calls[2:]] == ["big.org", "small.com"]
+
+
+def test_collect_rotates_across_two_keys_with_global_domain_dedupe(tmp_path):
+    searched = []
+
+    class RotGP(freeapis.GetProspectApi):
+        def __init__(self, key, fail_search=False):
+            super().__init__(key, sleep=Sleeps())
+            self.fail_search = fail_search
+
+        def check(self):
+            self.credits = 5
+
+        def search(self, domain, _company):
+            searched.append((self.key, domain))
+            if self.fail_search:
+                raise enrich.ProviderStop("daily limit reached")
+            return [collect.Person("getprospect", f"id-{domain}", "Ada", "Lovelace", "CEO", company=domain, email_hint=True)]
+
+        def reveal(self, person):
+            return {"emails": [(f"ada@{person.company}", "verified", False)]}
+
+    out = tmp_path / "out"
+    write_people(out)
+    state = enrich.State(out / enrich.STATE_FILE)
+    k1, k2 = "gp-key-one-111", "gp-key-two-222"
+    res = collect.run(lf, out, ["acme.com", "beta.com"],
+                      collect.Options(reveals_per_domain=1, reveals_per_month={"getprospect": 50}),
+                      [RotGP(k1, fail_search=True), RotGP(k2, fail_search=False)], state, log=lambda _m: None)
+    assert res.counts["getprospect_searches"] == 2
+    assert res.counts["getprospect_reveals"] == 2
+    assert [d for k, d in searched if k == k2] == ["acme.com", "beta.com"]
+    assert any("GetProspect #1" in s for s in res.stops)
+    raw = (out / enrich.STATE_FILE).read_text(encoding="utf-8")
+    assert k1 not in raw and k2 not in raw

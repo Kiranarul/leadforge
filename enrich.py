@@ -21,6 +21,7 @@ the run on the first sign of a quota or key problem.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HUNTER_BASE = "https://api.hunter.io/v2"
 STATE_FILE = "enrich-state.json"
@@ -37,18 +39,158 @@ HUNTER_GAP_S = 1.0                  # free limit 15/s; one a second is plenty
 TIMEOUT = (5, 30)
 
 
-def load_key(name: str) -> str:
-    """Key from NAME or from the file named in NAME_FILE. Empty when neither is set."""
-    value = os.environ.get(name, "").strip()
-    if value:
-        return value
-    path = os.environ.get(name + "_FILE", "").strip()
-    if path:
+PROVIDER_ENV_NAMES = (
+    "HUNTER_API_KEY",
+    "GETPROSPECT_API_KEY",
+    "LUSHA_API_KEY",
+    "APOLLO_API_KEY",
+    "QUICKEMAILVERIFICATION_API_KEY",
+)
+DASHBOARD_KEY_MAP = {
+    "hunter": "HUNTER_API_KEY",
+    "getprospect": "GETPROSPECT_API_KEY",
+    "lusha": "LUSHA_API_KEY",
+    "apollo": "APOLLO_API_KEY",
+    "quickemailverification": "QUICKEMAILVERIFICATION_API_KEY",
+}
+
+
+def key_id(key: str) -> str:
+    """Stable non-reversible fingerprint for per-key quota state (never stores plaintext)."""
+    return hashlib.sha256((key or "").strip().encode("utf-8")).hexdigest()[:12]
+
+
+def parse_keys(raw: str) -> list[str]:
+    """Parse one or more keys from JSON array, newlines, commas, semicolons, or spaces."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    items: list[str] = []
+    if text.startswith("["):
         try:
-            return Path(path).read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
-    return ""
+            loaded = json.loads(text)
+            if isinstance(loaded, list):
+                items = [str(x).strip() for x in loaded if isinstance(x, (str, int, float))]
+        except ValueError:
+            items = []
+    if not items:
+        for line in text.splitlines():
+            clean = line.strip()
+            if not clean or clean.startswith("#"):
+                continue
+            for part in re.split(r"[,;\s]+", clean):
+                token = part.strip()
+                if token and not token.startswith("#"):
+                    items.append(token)
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in items:
+        if token and token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out
+
+
+def _read_key_file(path: str) -> list[str]:
+    p = (path or "").strip()
+    if not p:
+        return []
+    try:
+        return parse_keys(Path(p).read_text(encoding="utf-8"))
+    except OSError:
+        return []
+
+
+def load_keys(name: str, extra_keys: list[str] | None = None, extra_files: list[str] | None = None) -> list[str]:
+    """Load all unique keys for NAME from NAME, NAME_FILE, NAME+S, NAME+S_FILE, NAME_2..N, and extras."""
+    found: list[str] = []
+    plural = name + "S"
+    found.extend(parse_keys(os.environ.get(name, "")))
+    found.extend(_read_key_file(os.environ.get(name + "_FILE", "")))
+    found.extend(parse_keys(os.environ.get(plural, "")))
+    found.extend(_read_key_file(os.environ.get(plural + "_FILE", "")))
+    pattern = re.compile(rf"^{re.escape(name)}_(\d+)(_FILE)?$")
+    numbered: list[tuple[int, bool, str]] = []
+    for env_name, env_val in os.environ.items():
+        m = pattern.match(env_name)
+        if m:
+            numbered.append((int(m.group(1)), bool(m.group(2)), env_val))
+    for _, is_file, val in sorted(numbered, key=lambda x: (x[0], x[1])):
+        found.extend(_read_key_file(val) if is_file else parse_keys(val))
+    for path in extra_files or []:
+        found.extend(_read_key_file(path))
+    for k in extra_keys or []:
+        found.extend(parse_keys(k))
+    out: list[str] = []
+    seen: set[str] = set()
+    for k in found:
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def load_key(name: str) -> str:
+    """First configured key for NAME, or empty string when none is set."""
+    keys = load_keys(name)
+    return keys[0] if keys else ""
+
+
+def fetch_dashboard_keys(log=None, timeout: int = 15) -> dict[str, list[str]]:
+    """Fetch enabled API keys stored in the LeadForge dashboard, purely in memory."""
+    raw_url = (os.environ.get("LEADFORGE_DASHBOARD_URL") or "").strip().rstrip("/")
+    if not raw_url:
+        return {}
+    parsed = urlsplit(raw_url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.path or parsed.query or parsed.fragment:
+        return {}
+    auto_tok = (os.environ.get("FINDER_AUTOMATION_TOKEN") or "").strip()
+    agent_tok = (os.environ.get("LEADFORGE_AGENT_TOKEN") or "").strip()
+    if not agent_tok:
+        agent_file = (os.environ.get("LEADFORGE_AGENT_TOKEN_FILE") or "").strip()
+        if agent_file:
+            try:
+                agent_tok = Path(agent_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                agent_tok = ""
+    if auto_tok:
+        endpoint, method, token = f"{raw_url}/api/automation/keys", "GET", auto_tok
+    elif agent_tok:
+        endpoint, method, token = f"{raw_url}/api/agent/keys", "POST", agent_tok
+    else:
+        return {}
+    try:
+        import requests
+        resp = requests.request(method, endpoint, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                                timeout=timeout, allow_redirects=False)
+        if resp.status_code == 404:
+            return {}
+        if resp.status_code != 200:
+            if log:
+                log(f"Dashboard keys unavailable (HTTP {resp.status_code}); using local/env keys only.")
+            return {}
+        body = resp.json()
+    except Exception:
+        if log:
+            log("Dashboard keys unreachable; using local/env keys only.")
+        return {}
+    raw_keys = (body.get("keys") if isinstance(body, dict) and isinstance(body.get("keys"), dict) else body) if isinstance(body, dict) else {}
+    out: dict[str, list[str]] = {}
+    for slug, env_name in DASHBOARD_KEY_MAP.items():
+        vals = raw_keys.get(slug) if isinstance(raw_keys, dict) else None
+        if vals is None and isinstance(raw_keys, dict):
+            vals = raw_keys.get(env_name)
+        if isinstance(vals, list):
+            cleaned = [str(v).strip() for v in vals if isinstance(v, str) and v.strip()]
+            if cleaned:
+                out[env_name] = cleaned
+    return out
+
+
+def load_all_keys(names: tuple[str, ...] = PROVIDER_ENV_NAMES, log=None) -> dict[str, list[str]]:
+    """Merge local env/file keys with enabled dashboard keys (deduplicated, in order)."""
+    dash = fetch_dashboard_keys(log=log)
+    return {name: load_keys(name, extra_keys=dash.get(name)) for name in names}
 
 
 def month_key(now: datetime | None = None) -> str:
@@ -115,6 +257,21 @@ class State:
         for k in ("hunter_credits", "hunter_searches"):
             u.setdefault(k, 0)
         return u
+
+    def hunter_key_usage(self, kid: str, single_legacy: bool = False, month: str | None = None) -> dict:
+        u = self.usage(month)
+        by_key = u.setdefault("by_key", {})
+        if not isinstance(by_key, dict):
+            by_key = {}
+            u["by_key"] = by_key
+        if kid not in by_key:
+            seed_c = u["hunter_credits"] if (single_legacy and not by_key) else 0
+            seed_s = u["hunter_searches"] if (single_legacy and not by_key) else 0
+            by_key[kid] = {"hunter_credits": seed_c, "hunter_searches": seed_s}
+        entry = by_key[kid]
+        entry.setdefault("hunter_credits", 0)
+        entry.setdefault("hunter_searches", 0)
+        return entry
 
     def searched_recently(self, provider: str, domain: str, refresh_days: int) -> bool:
         when = self.data[provider]["searched"].get(domain)
@@ -314,9 +471,9 @@ def hunter_rows(lf, domain: str, body: dict, company: str) -> list[tuple[str, di
     return out
 
 
-def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunter | None,
+def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunter | list[Hunter] | None,
         state: State, log=print, clock=time.monotonic) -> Result:
-    """Search Hunter and learn email formats; returns the rows to merge. Saves state as it goes."""
+    """Search Hunter (rotating across one or more keys) and learn email formats; returns rows to merge."""
     out = Path(out_dir)
     res = Result()
     start = clock()
@@ -348,43 +505,67 @@ def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunt
     tiers = size_tiers(out)
     order = sorted(domains, key=lambda d: (tiers.get(d.lower(), 1), len(named(d)), d))
 
+    hunters = [h for h in (hunter if isinstance(hunter, (list, tuple)) else [hunter]) if h is not None]
     # ---- Hunter: email format + addresses seen on the web (1 credit per search with results)
-    if hunter is not None and opts.spend_credits:
-        try:
-            live = hunter.remaining()
-        except ProviderStop as e:
-            res.stops.append(f"Hunter: {e}")
-            live = 0
-        left = min(opts.hunter_credits - usage["hunter_credits"], live if live is not None else 10 ** 9)
+    if hunters and opts.spend_credits:
+        multi = len(hunters) > 1
+        active: list[tuple[int, Hunter, str, dict, float, int]] = []
+        for idx, h in enumerate(hunters, 1):
+            label = f"Hunter #{idx}" if multi else "Hunter"
+            kid = key_id(h.key)
+            k_usage = state.hunter_key_usage(kid, single_legacy=not multi)
+            try:
+                live = h.remaining()
+            except ProviderStop as e:
+                res.stops.append(f"{label}: {e}")
+                continue
+            left = min(opts.hunter_credits - k_usage["hunter_credits"], live if live is not None else 10 ** 9)
+            if left < 1:
+                res.stops.append(f"{label}: monthly credits exhausted")
+                continue
+            active.append((idx, h, label, k_usage, left, 0))
         todo = [d for d in order if not state.searched_recently("hunter", d, opts.refresh_days)]
         todo.sort(key=lambda d: (has_pattern(d), tiers.get(d.lower(), 1), len(named(d)), d))
+        total_left = sum(max(0, int(item[4])) for item in active)
+        total_cap = opts.hunter_max_searches * max(1, len(active))
+        log(f"Hunter: {total_left} credit(s) usable across {len(active)} key(s), {len(todo)} compan(ies) not searched yet.")
         searches = 0
-        log(f"Hunter: {max(0, int(left))} credit(s) usable this month, {len(todo)} compan(ies) not searched yet.")
         for d in todo:
-            if left < 1 or searches >= opts.hunter_max_searches or out_of_time():
+            if not active or out_of_time():
                 break
-            try:
-                body, credits = hunter.domain_search(d)
-            except ProviderStop as e:
-                res.stops.append(f"Hunter: {e}")
+            while active:
+                idx, h, label, k_usage, left, k_searches = active[0]
+                if left < 1 or k_searches >= opts.hunter_max_searches:
+                    active.pop(0)
+                    continue
+                try:
+                    body, credits = h.domain_search(d)
+                except ProviderStop as e:
+                    res.stops.append(f"{label}: {e}")
+                    active.pop(0)
+                    continue
+                searches += 1
+                k_searches += 1
+                left -= credits
+                active[0] = (idx, h, label, k_usage, left, k_searches)
+                k_usage["hunter_credits"] = round(k_usage["hunter_credits"] + credits, 2)
+                k_usage["hunter_searches"] += 1
+                usage["hunter_credits"] = round(usage["hunter_credits"] + credits, 2)
+                usage["hunter_searches"] += 1
+                res.bump("hunter_searches")
+                res.bump("hunter_credits", credits)
+                state.mark_searched("hunter", d)
+                key = hunter_pattern_key(body.get("pattern"), lf.PATTERNS)
+                if key:
+                    state.set_pattern(d, key, "hunter")
+                    res.patterns[d] = key
+                rows = hunter_rows(lf, d, body, company_of(d, body.get("organization") or ""))
+                res.new += rows
+                res.bump("hunter_rows", len(rows))
+                state.save()
+                log(f"[{lf.dlabel(d)}] hunter: {len(rows)} address(es)" + (", email format found" if key else ""))
+                log(f"PROGRESS {searches}/{min(len(todo), total_cap)}")
                 break
-            searches += 1
-            left -= credits
-            usage["hunter_credits"] = round(usage["hunter_credits"] + credits, 2)
-            usage["hunter_searches"] += 1
-            res.bump("hunter_searches")
-            res.bump("hunter_credits", credits)
-            state.mark_searched("hunter", d)
-            key = hunter_pattern_key(body.get("pattern"), lf.PATTERNS)
-            if key:
-                state.set_pattern(d, key, "hunter")
-                res.patterns[d] = key
-            rows = hunter_rows(lf, d, body, company_of(d, body.get("organization") or ""))
-            res.new += rows
-            res.bump("hunter_rows", len(rows))
-            state.save()
-            log(f"[{lf.dlabel(d)}] hunter: {len(rows)} address(es)" + (", email format found" if key else ""))
-            log(f"PROGRESS {searches}/{min(len(todo), opts.hunter_max_searches)}")
 
     state.save()
     return res

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from enrich import ProviderStop, TIMEOUT, _Client, today
+from enrich import ProviderStop, TIMEOUT, _Client, key_id, today
 
 APOLLO_BASE = "https://api.apollo.io/api/v1"
 KEY = "APOLLO_API_KEY"
@@ -221,59 +221,99 @@ class Options:
     budget_s: float | None = None
 
 
-def run(lf, out_dir, domains: list[str], opts: Options, client: ApolloOrg, state,
+def run(lf, out_dir, domains: list[str], opts: Options, client: ApolloOrg | list[ApolloOrg], state,
         log=print, clock=time.monotonic) -> dict:
-    """Look up companies not checked recently and write company-info.csv. Returns counts."""
+    """Look up companies not checked recently (rotating across one or more Apollo keys) and write company-info.csv."""
     out = Path(out_dir)
     path = out / FILE
     start = clock()
     sec = section(state)
     day = today()
-    # keep the day counter small: only the last 7 days
     for d in sorted(sec["days"])[:-7]:
         sec["days"].pop(d, None)
+    clients = [c for c in (client if isinstance(client, (list, tuple)) else [client]) if c is not None]
+    multi = len(clients) > 1
+    by_key = sec.setdefault("by_key", {})
+    if not isinstance(by_key, dict):
+        by_key = {}
+        sec["by_key"] = by_key
+    active = []
+    for idx, c in enumerate(clients, 1):
+        lbl = f"Apollo #{idx}" if multi else "Apollo"
+        kid = key_id(getattr(c, "key", "") or f"apollo-{idx}")
+        if kid not in by_key or not isinstance(by_key.get(kid), dict):
+            if not multi and not by_key:
+                by_key[kid] = {"days": dict(sec["days"]), "limits": dict(sec.get("limits") or {})}
+            else:
+                by_key[kid] = {"days": {}, "limits": {}}
+        ks = by_key[kid]
+        if not isinstance(ks.get("days"), dict):
+            ks["days"] = {}
+        for d in sorted(ks["days"])[:-7]:
+            ks["days"].pop(d, None)
+        used_k = int(ks["days"].get(day) or 0)
+        if not multi and len(by_key) == 1:
+            used_k = max(used_k, int(sec["days"].get(day) or 0))
+            ks["days"][day] = used_k
+        room = max(0, min(opts.max_lookups, opts.per_day - used_k))
+        if room > 0:
+            active.append([c, lbl, ks, 0, room])
     counts = {"lookups": 0, "found": 0, "not_found": 0, "other_company": 0}
     stops: list[str] = []
     todo = [d for d in domains if not checked_recently(state, d, opts.refresh_days)]
-    room = max(0, min(opts.max_lookups, opts.per_day - int(sec["days"].get(day) or 0)))
-    log(f"Apollo company details: {len(todo)} compan(ies) to look up, room for {room} today.")
+    total_room = sum(item[4] for item in active)
+    log(f"Apollo company details: {len(todo)} compan(ies) to look up, room for {total_room} today"
+        + (f" across {len(active)} key(s)." if multi else "."))
     rows = {r["domain"]: r for r in read_rows(path) if r.get("domain")}
     changed = False
     for d in todo:
-        if counts["lookups"] >= room:
+        if not active:
             break
         if opts.budget_s is not None and clock() - start > opts.budget_s:
             stops.append("Apollo: time budget used; the rest runs next time")
             break
-        try:
-            org = client.lookup(d)
-        except ProviderStop as e:
-            stops.append(f"Apollo: {e}")
-            break
-        counts["lookups"] += 1
-        sec["days"][day] = int(sec["days"].get(day) or 0) + 1
-        sec["checked"][d] = day
-        if org is None:
-            counts["not_found"] += 1
-        elif not same_company(org, d):
-            counts["other_company"] += 1          # Apollo matched another company: not stored
-        else:
-            rows[d] = org_row(d, org, day)
-            counts["found"] += 1
-            changed = True
-        if counts["lookups"] % 10 == 0:
-            if changed:
-                write_rows(lf, path, list(rows.values()))
-            state.save()
-        log(f"PROGRESS {counts['lookups']}/{min(len(todo), room)}")
-        why = client.low()
-        if why:
-            stops.append(f"Apollo: {why}")
+        while active:
+            c, lbl, ks, used_run, max_run = active[0]
+            if used_run >= max_run:
+                active.pop(0)
+                continue
+            try:
+                org = c.lookup(d)
+            except ProviderStop as e:
+                stops.append(f"{lbl}: {e}")
+                if c.limits:
+                    ks["limits"] = dict(c.limits, date=day)
+                    sec["limits"] = dict(c.limits, date=day)
+                active.pop(0)
+                continue
+            counts["lookups"] += 1
+            active[0][3] = used_run + 1
+            ks["days"][day] = int(ks["days"].get(day) or 0) + 1
+            sec["days"][day] = int(sec["days"].get(day) or 0) + 1
+            sec["checked"][d] = day
+            if c.limits:
+                ks["limits"] = dict(c.limits, date=day)
+                sec["limits"] = dict(c.limits, date=day)
+            if org is None:
+                counts["not_found"] += 1
+            elif not same_company(org, d):
+                counts["other_company"] += 1          # Apollo matched another company: not stored
+            else:
+                rows[d] = org_row(d, org, day)
+                counts["found"] += 1
+                changed = True
+            if counts["lookups"] % 10 == 0:
+                if changed:
+                    write_rows(lf, path, list(rows.values()))
+                state.save()
+            log(f"PROGRESS {counts['lookups']}/{min(len(todo), total_room)}")
+            why = c.low()
+            if why:
+                stops.append(f"{lbl}: {why}")
+                active.pop(0)
             break
     if changed:
         write_rows(lf, path, list(rows.values()))
-    if client.limits:
-        sec["limits"] = dict(client.limits, date=day)
     state.save()
     counts["stops"] = stops
     return counts

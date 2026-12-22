@@ -2084,14 +2084,14 @@ def phone_options(args, start: float, cache) -> PhoneOptions:
 def cmd_verify_api(args) -> int:
     """Email check through a verification API: works where port 25 is blocked (GitHub, clouds)."""
     out = Path(args.out)
+    loaded = enrich.load_all_keys(tuple(apiverify.KEYS.values()), log=log)
     clients = []
     for name, cls in apiverify.CLIENTS.items():
-        k = enrich.load_key(apiverify.KEYS[name])
-        if k:
+        for k in loaded.get(apiverify.KEYS[name], []):
             _add_redaction(k)
             clients.append(cls(k))
     if not clients:
-        log("API check skipped: no QUICKEMAILVERIFICATION_API_KEY is set (see README > Email check without a PC).")
+        log("API check skipped: no QUICKEMAILVERIFICATION_API_KEY(S) or dashboard key is set (see README > Email check without a PC).")
         return 0
     if not (out / "people.csv").exists():
         log("API check: no people.csv yet; run a harvest first.")
@@ -2102,7 +2102,9 @@ def cmd_verify_api(args) -> int:
     opts = apiverify.Options(max_checks=args.verify_api_max, per_day=per_day, retry=args.retry_unverified,
                              catchall=not args.no_recheck_catchall,
                              budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
-    log(f"LeadForge {VERSION}: verify-only through " + ", ".join(c.label for c in clients) + ".")
+    labels = list(dict.fromkeys(c.label for c in clients))
+    suffix = f" ({len(clients)} keys)" if len(clients) > 1 else ""
+    log(f"LeadForge {VERSION}: verify-only through " + ", ".join(labels) + suffix + ".")
     state = apiverify.State(out / apiverify.STATE_FILE)
     counts = apiverify.run(sys.modules[__name__], out, clients, state, opts, log=log)
     checks = counts.pop("checks", 0)
@@ -2149,16 +2151,20 @@ def cmd_enrich(args) -> int:
         log("Enrich: no people.csv and no --domains yet; run a harvest first.")
         return 0
     Outputs(out).ensure()
-    keys = {}
-    for name, on in (("HUNTER_API_KEY", not args.no_hunter),
-                     ("GETPROSPECT_API_KEY", not args.no_getprospect), ("LUSHA_API_KEY", not args.no_lusha),
-                     (companyinfo.KEY, not args.no_apollo and not args.no_credits)):
-        k = enrich.load_key(name) if on else ""
-        if k:
-            _add_redaction(k)
-            keys[name] = k
+    want = [name for name, on in (("HUNTER_API_KEY", not args.no_hunter),
+                                  ("GETPROSPECT_API_KEY", not args.no_getprospect),
+                                  ("LUSHA_API_KEY", not args.no_lusha),
+                                  (companyinfo.KEY, not args.no_apollo and not args.no_credits)) if on]
+    loaded = enrich.load_all_keys(tuple(want), log=log) if want else {}
+    keys: dict[str, list[str]] = {}
+    for name in want:
+        vals = loaded.get(name) or []
+        if vals:
+            for k in vals:
+                _add_redaction(k)
+            keys[name] = vals
     if not keys:
-        log("Enrich skipped: no HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY or APOLLO_API_KEY is set "
+        log("Enrich skipped: no HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY, APOLLO_API_KEY or dashboard key is set "
             "(see README > Free API enrichment).")
         return 0
     started = time.monotonic()
@@ -2167,25 +2173,28 @@ def cmd_enrich(args) -> int:
         hunter_credits=args.hunter_credits, hunter_max_searches=args.hunter_max_searches,
         refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
         budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
-    hunter = enrich.Hunter(keys["HUNTER_API_KEY"]) if "HUNTER_API_KEY" in keys else None
+    hunters = [enrich.Hunter(k) for k in keys.get("HUNTER_API_KEY", [])]
+    apollos = [companyinfo.ApolloOrg(k) for k in keys.get(companyinfo.KEY, [])]
     domains = enrich_domains(args, out)
     api_names = [n for n in freeapis.CLIENTS if freeapis.KEYS[n] in keys]
+    def _lbl(name: str, count: int) -> str:
+        return f"{name} ({count} keys)" if count > 1 else name
     log(f"LeadForge {VERSION}: enrich {len(domains)} compan(ies) with "
-        + ", ".join((["Hunter"] if hunter else []) + [collect.LABEL.get(n, n) for n in api_names]
-                    + (["Apollo company details"] if companyinfo.KEY in keys else []))
+        + ", ".join(([_lbl("Hunter", len(hunters))] if hunters else [])
+                    + [_lbl(collect.LABEL.get(n, n), len(keys[freeapis.KEYS[n]])) for n in api_names]
+                    + ([_lbl("Apollo company details", len(apollos))] if apollos else []))
         + ("; free calls only (--no-credits)" if args.no_credits else ""))
     counts = {"added": 0, "updated": 0, "reguessed": 0}
     stops = []
     org_counts = None
     # Run Apollo company details first so Hunter/GetProspect/Lusha know company sizes.
-    if companyinfo.KEY in keys:
+    if apollos:
         oopts = companyinfo.Options(refresh_days=args.enrich_refresh_days,
                                     max_lookups=max(0, min(args.apollo_max_lookups, companyinfo.PER_RUN)),
                                     budget_s=args.budget_minutes * 60 if args.budget_minutes else None)
-        org_counts = companyinfo.run(sys.modules[__name__], out, domains, oopts,
-                                     companyinfo.ApolloOrg(keys[companyinfo.KEY]), state, log=log)
+        org_counts = companyinfo.run(sys.modules[__name__], out, domains, oopts, apollos, state, log=log)
         stops += org_counts["stops"]
-    if hunter:
+    if hunters:
         left = None
         if args.budget_minutes:
             left = max(0.0, args.budget_minutes * 60 - (time.monotonic() - started))
@@ -2193,7 +2202,7 @@ def cmd_enrich(args) -> int:
             hunter_credits=args.hunter_credits, hunter_max_searches=args.hunter_max_searches,
             refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
             budget_s=left)
-        res = enrich.run(sys.modules[__name__], out, domains, opts, hunter, state, log=log)
+        res = enrich.run(sys.modules[__name__], out, domains, opts, hunters, state, log=log)
         for k, v in enrich.merge(sys.modules[__name__], out, res, res.patterns).items():
             counts[k] += v
         stops += res.stops
@@ -2210,7 +2219,7 @@ def cmd_enrich(args) -> int:
                                 reveals_per_domain=args.api_reveals_per_domain, reveals_per_month=month_cap,
                                 refresh_days=args.enrich_refresh_days, spend_credits=not args.no_credits,
                                 budget_s=left)
-        clients = [freeapis.CLIENTS[n](keys[freeapis.KEYS[n]]) for n in api_names]
+        clients = [freeapis.CLIENTS[n](k) for n in api_names for k in keys[freeapis.KEYS[n]]]
         res2 = collect.run(sys.modules[__name__], out, domains, copts, clients, state, log=log)
         for k, v in enrich.merge(sys.modules[__name__], out, res2, res2.patterns).items():
             counts[k] += v
@@ -2220,8 +2229,8 @@ def cmd_enrich(args) -> int:
         log(s)
     u = state.usage()
     parts = []
-    if hunter:
-        parts.append(f"Hunter {u['hunter_credits']:g}/{opts.hunter_credits} credits")
+    if hunters:
+        parts.append(f"Hunter {u['hunter_credits']:g}/{opts.hunter_credits * len(hunters)} credits")
     for n in api_names:
         parts.append(f"{collect.LABEL.get(n, n)} {api_counts.get(n + '_searches', 0)} search(es) and "
                      f"{api_counts.get(n + '_reveals', 0)} reveal(s) this run")
@@ -2237,18 +2246,18 @@ def cmd_enrich(args) -> int:
 def cmd_quota(args) -> int:
     """One QUOTA_JSON line for the PC agent / dashboard. Keys are read like --enrich and never printed."""
     import quota
-    keys = {}
-    for name in ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", companyinfo.KEY,
-                 *apiverify.KEYS.values()):
-        k = enrich.load_key(name)
-        if k:
+    names = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", companyinfo.KEY,
+             *apiverify.KEYS.values())
+    keys = enrich.load_all_keys(names, log=None)
+    for vals in keys.values():
+        for k in vals:
             _add_redaction(k)
-        keys[name] = k
     rep = quota.report(Path(args.out), keys)
     line = "QUOTA_JSON " + json.dumps(rep, separators=(",", ":"))
-    for k in keys.values():
-        if k and k in line:                       # belt and braces: never print a key
-            line = line.replace(k, "[redacted]")
+    for vals in keys.values():
+        for k in vals:
+            if k and k in line:                       # belt and braces: never print a key
+                line = line.replace(k, "[redacted]")
     print(line, flush=True)
     return 0
 

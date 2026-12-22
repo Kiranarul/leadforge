@@ -24,6 +24,7 @@ const ICONS = {
   sliders: '<path d="M4 6h10M18 6h2M4 18h4M12 18h8M4 12h2M10 12h10"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="18" r="2"/><circle cx="8" cy="12" r="2"/>',
   target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', save: '<path d="M5 3h11l3 3v15H5z"/><path d="M8 3v5h7M8 21v-7h8v7"/>',
+  key: '<circle cx="8" cy="14" r="4"/><path d="M11 11l9-9M17 5l3 3M14 8l2 2"/>',
   download: '<path d="M12 4v12M7 11l5 5 5-5M5 20h14"/>', git: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11 5"/>',
 };
 function icon(name) {
@@ -229,9 +230,13 @@ function renderQuota() {
     if (t.searches_month_cap != null) used += ` · searches ${num(t.searches_month)} / ${num(t.searches_month_cap)}`;
     if (t.searches_day_cap != null) used += ` · today ${num(t.searches_today)} / ${num(t.searches_day_cap)}`;
     const back = t.status === "paused" ? " Back tomorrow." : t.status === "exhausted" && t.resets ? ` Back on ${t.resets}.` : "";
-    rows.push(el("tr", {}, el("td", { text: t.label || t.name }), el("td", {}, el("span", { class: "chip " + cls, text: label })),
+    const keyTag = t.keys_count > 1 ? ` (${t.keys_ready ?? 0}/${t.keys_count} keys ready)` : "";
+    const acctNote = Array.isArray(t.accounts) && t.accounts.length > 1
+      ? " · " + t.accounts.map((a) => `${a.label || ""} ${(Q_STATUS[a.status] || ["", a.status])[1].toLowerCase()}`.trim()).join(", ")
+      : "";
+    rows.push(el("tr", {}, el("td", { text: (t.label || t.name) + keyTag }), el("td", {}, el("span", { class: "chip " + cls, text: label })),
       el("td", { text: used }), el("td", { text: t.left != null ? num(t.left) : "—" }), ...leadCells(t.name),
-      el("td", { class: "muted small", text: (t.note || "") + back })));
+      el("td", { class: "muted small", text: (t.note || "") + acctNote + back })));
   }
   fill($("#quotaTable"), el("thead", {}, head), el("tbody", {}, ...rows));
 }
@@ -857,7 +862,102 @@ async function loadSettings() {
     schedPresets = r.presets || schedPresets;
     renderSettings();
   } catch (e) { toast(e.message, true); }
+  loadApiKeys();
 }
+
+const KEY_PROV_LABEL = {
+  hunter: "Hunter",
+  getprospect: "GetProspect",
+  lusha: "Lusha",
+  apollo: "Apollo (company details)",
+  quickemailverification: "QuickEmailVerification",
+};
+let savedApiKeys = [];
+
+async function loadApiKeys() {
+  try {
+    const r = await call("/api/keys");
+    savedApiKeys = Array.isArray(r.keys) ? r.keys : [];
+    renderApiKeys();
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderApiKeys() {
+  const box = $("#savedKeysList");
+  if (!box) return;
+  if (!savedApiKeys.length) {
+    fill(box, el("div", { class: "muted small", text: "No extra keys saved in the dashboard yet. GitHub Secrets and local PC key files keep working too." }));
+    return;
+  }
+  const byProv = new Map();
+  for (const k of savedApiKeys) {
+    if (!byProv.has(k.provider)) byProv.set(k.provider, []);
+    byProv.get(k.provider).push(k);
+  }
+  const groups = [];
+  for (const [prov, items] of byProv.entries()) {
+    const ready = items.filter((x) => x.enabled).length;
+    const rows = items.map((item, idx) => {
+      const toggle = el("input", { type: "checkbox" });
+      toggle.checked = !!item.enabled;
+      toggle.addEventListener("change", async () => {
+        toggle.disabled = true;
+        try {
+          const r = await call(`/api/keys/${encodeURIComponent(item.id)}`, { method: "PATCH", body: { enabled: toggle.checked } });
+          savedApiKeys = r.keys || [];
+          renderApiKeys();
+          toast(`${KEY_PROV_LABEL[prov] || prov} key #${idx + 1} ${toggle.checked ? "enabled" : "disabled"}.`);
+        } catch (e) { toggle.checked = !toggle.checked; toast(e.message, true); }
+        finally { toggle.disabled = false; }
+      });
+      const delBtn = el("button", { type: "button", class: "btn danger sm", text: "Remove" });
+      delBtn.addEventListener("click", async () => {
+        if (!confirm(`Remove ${KEY_PROV_LABEL[prov] || prov} key ${item.hint}?`)) return;
+        delBtn.disabled = true;
+        try {
+          const r = await call(`/api/keys/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+          savedApiKeys = r.keys || [];
+          renderApiKeys();
+          toast("API key removed.");
+        } catch (e) { toast(e.message, true); delBtn.disabled = false; }
+      });
+      return el("div", { class: "key-row" + (item.enabled ? "" : " off") },
+        el("div", { class: "key-main" },
+          el("span", { class: "chip" + (item.enabled ? " ok" : ""), text: `#${idx + 1}` }),
+          el("code", { class: "key-hint", text: item.hint || "••••" }),
+          el("span", { text: item.label || "No label" }),
+          item.added_at ? el("span", { class: "muted small", text: `Added ${when(item.added_at)}` }) : null),
+        el("div", { class: "row gap wrap" },
+          el("label", { class: "chk small" }, toggle, item.enabled ? "Active" : "Paused"),
+          delBtn));
+    });
+    groups.push(el("div", { class: "sched-box" },
+      el("div", { class: "subh", text: `${KEY_PROV_LABEL[prov] || prov} · ${ready}/${items.length} active` }),
+      ...rows));
+  }
+  fill(box, ...groups);
+}
+
+$("#apiKeysForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const raw = $("#keyValue").value.trim();
+  if (!raw) return toast("Paste at least one API key.", true);
+  const btn = $("#addKeysBtn");
+  btn.disabled = true;
+  try {
+    const r = await call("/api/keys", {
+      method: "POST",
+      body: { provider: $("#keyProvider").value, label: $("#keyLabel").value.trim(), keys: raw },
+    });
+    $("#keyValue").value = "";
+    $("#keyLabel").value = "";
+    savedApiKeys = r.keys || [];
+    renderApiKeys();
+    const msg = `Saved ${r.added} key(s)${r.skipped ? `, ${r.skipped} duplicate(s) skipped` : ""}. They are used automatically on the next run.`;
+    toast(msg);
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+});
 
 function readDefaultsForm() {
   return {

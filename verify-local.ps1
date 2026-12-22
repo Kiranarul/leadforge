@@ -64,17 +64,56 @@ try {
 } catch { Write-Host 'Note: could not update Python libraries; continuing with what is installed.' }
 finally { $ErrorActionPreference = $prev }
 
-# Key file paths: environment first, then agent.config.json "key_files".
+# Key file paths: environment first, then agent.config.json "key_files" (single path or list of paths).
 $cfgPath = Join-Path $PSScriptRoot 'agent.config.json'
 $cfgObj = $null
 $keyFiles = $null
 if (Test-Path $cfgPath) { try { $cfgObj = Get-Content $cfgPath -Raw | ConvertFrom-Json; $keyFiles = $cfgObj.key_files } catch { } }
+if (-not $env:LEADFORGE_DASHBOARD_URL -and $cfgObj -and $cfgObj.url) {
+  $env:LEADFORGE_DASHBOARD_URL = ([string]$cfgObj.url).TrimEnd('/')
+}
+if (-not $env:LEADFORGE_AGENT_TOKEN_FILE -and $cfgObj -and $cfgObj.token_file -and (Test-Path ([string]$cfgObj.token_file))) {
+  $env:LEADFORGE_AGENT_TOKEN_FILE = [string]$cfgObj.token_file
+}
+function Set-KeyFilePaths([string]$name, $raw, [bool]$plural = $false) {
+  if (-not $raw) { return }
+  $items = if ($raw -is [System.Array]) { $raw } else { @($raw) }
+  foreach ($item in $items) {
+    $p = ([string]$item).Trim()
+    if (-not $p -or -not (Test-Path $p)) { continue }
+    if ($plural -and -not [Environment]::GetEnvironmentVariable("$($name)S_FILE")) {
+      [Environment]::SetEnvironmentVariable("$($name)S_FILE", $p, 'Process')
+      continue
+    }
+    $baseVar = "$($name)_FILE"
+    if (-not [Environment]::GetEnvironmentVariable($baseVar)) {
+      [Environment]::SetEnvironmentVariable($baseVar, $p, 'Process')
+      continue
+    }
+    $slot = 2
+    while ([Environment]::GetEnvironmentVariable("$($name)_$($slot)_FILE") -or [Environment]::GetEnvironmentVariable("$($name)_$($slot)")) {
+      $slot++
+    }
+    [Environment]::SetEnvironmentVariable("$($name)_$($slot)_FILE", $p, 'Process')
+  }
+}
+function Test-AnyKeyEnv([string[]]$names) {
+  $allVars = [Environment]::GetEnvironmentVariables('Process')
+  foreach ($name in $names) {
+    $pat = "^$([regex]::Escape($name))(S|_\d+)?(_FILE)?$"
+    foreach ($ek in $allVars.Keys) {
+      if (([string]$ek -match $pat) -and [string]$allVars[$ek]) { return $true }
+    }
+  }
+  return $false
+}
 $keyNames = 'HUNTER_API_KEY', 'GETPROSPECT_API_KEY', 'LUSHA_API_KEY', 'APOLLO_API_KEY'
 $checkKey = 'QUICKEMAILVERIFICATION_API_KEY'
 foreach ($k in ($keyNames + $checkKey + 'LEADFORGE_IMPORT_TOKEN')) {
-  $var = "$($k)_FILE"
-  if (-not [Environment]::GetEnvironmentVariable($var) -and $keyFiles -and $keyFiles.$k) {
-    [Environment]::SetEnvironmentVariable($var, [string]$keyFiles.$k, 'Process')
+  if ($keyFiles) {
+    if ($keyFiles.PSObject.Properties.Name -contains $k) { Set-KeyFilePaths $k $keyFiles.$k $false }
+    $plural = "$($k)S"
+    if ($keyFiles.PSObject.Properties.Name -contains $plural) { Set-KeyFilePaths $k $keyFiles.$plural $true }
   }
 }
 if (-not $env:LEADFORGE_IMPORT_TOKEN -and $env:LEADFORGE_IMPORT_TOKEN_FILE -and (Test-Path $env:LEADFORGE_IMPORT_TOKEN_FILE)) {
@@ -83,11 +122,11 @@ if (-not $env:LEADFORGE_IMPORT_TOKEN -and $env:LEADFORGE_IMPORT_TOKEN_FILE -and 
 if (-not $env:POSTROOM_URL -and $cfgObj -and $cfgObj.postroom_url) {
   $env:POSTROOM_URL = [string]$cfgObj.postroom_url
 }
-$apiCheck = (-not $NoApiCheck) -and ([Environment]::GetEnvironmentVariable($checkKey) -or [Environment]::GetEnvironmentVariable("$($checkKey)_FILE"))
+$hasDashKeys = [bool]($env:LEADFORGE_DASHBOARD_URL -and ($env:FINDER_AUTOMATION_TOKEN -or $env:LEADFORGE_AGENT_TOKEN -or ($env:LEADFORGE_AGENT_TOKEN_FILE -and (Test-Path $env:LEADFORGE_AGENT_TOKEN_FILE))))
+$apiCheck = (-not $NoApiCheck) -and ($hasDashKeys -or (Test-AnyKeyEnv @($checkKey)))
 
 if (-not $NoEnrich) {
-  $anyKey = $false
-  foreach ($k in $keyNames) { if ([Environment]::GetEnvironmentVariable($k) -or [Environment]::GetEnvironmentVariable("$($k)_FILE")) { $anyKey = $true } }
+  $anyKey = $hasDashKeys -or (Test-AnyKeyEnv $keyNames)
   if ($anyKey) {
     Write-Step 'Finding more people and company details with free API quotas (Hunter / GetProspect / Lusha / Apollo)'
     & $Python $tool --enrich --out $outDir --budget-minutes $EnrichMinutes

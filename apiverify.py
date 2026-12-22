@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from enrich import ProviderStop, today
+from enrich import ProviderStop, key_id, today
 
 STATE_FILE = "verify-state.json"
 QEV_URL = "https://api.quickemailverification.com/v1/verify"
@@ -160,22 +160,59 @@ class State:
         if not isinstance(data, dict):
             data = {}
         self.data = {"version": 1}
-        for k in ("usage", "left", "tried", "accept_all"):
+        for k in ("usage", "left", "tried", "accept_all", "by_key"):
             self.data[k] = data.get(k) if isinstance(data.get(k), dict) else {}
 
-    def used(self, provider: str, day: str | None = None) -> int:
+    def _key_bucket(self, provider: str, kid: str | None, single_legacy: bool = False) -> dict | None:
+        if not kid:
+            return None
+        pmap = self.data.setdefault("by_key", {}).setdefault(provider, {})
+        if not isinstance(pmap, dict):
+            pmap = {}
+            self.data["by_key"][provider] = pmap
+        if kid not in pmap or not isinstance(pmap.get(kid), dict):
+            if single_legacy and not pmap:
+                pmap[kid] = {
+                    "usage": {d: u.get(provider, 0) for d, u in self.data["usage"].items()
+                              if isinstance(u, dict) and isinstance(u.get(provider), int)},
+                    "left": dict(self.data["left"].get(provider)) if isinstance(self.data["left"].get(provider), dict) else {},
+                }
+            else:
+                pmap[kid] = {"usage": {}, "left": {}}
+        return pmap[kid]
+
+    def used(self, provider: str, day: str | None = None, kid: str | None = None, single_legacy: bool = False) -> int:
+        if kid:
+            b = self._key_bucket(provider, kid, single_legacy=single_legacy)
+            v = (b["usage"] if b else {}).get(day or today(), 0)
+            return v if isinstance(v, int) else 0
         u = self.data["usage"].get(day or today())
         v = u.get(provider) if isinstance(u, dict) else 0
         return v if isinstance(v, int) else 0
 
-    def add(self, provider: str) -> None:
-        u = self.data["usage"].setdefault(today(), {})
-        u[provider] = self.used(provider) + 1
+    def add(self, provider: str, kid: str | None = None, single_legacy: bool = False) -> None:
+        d = today()
+        u = self.data["usage"].setdefault(d, {})
+        u[provider] = self.used(provider, d) + 1
+        if kid:
+            b = self._key_bucket(provider, kid, single_legacy=single_legacy)
+            if b is not None:
+                b["usage"][d] = int(b["usage"].get(d) or 0) + 1
 
-    def set_left(self, provider: str, left: int) -> None:
+    def set_left(self, provider: str, left: int, kid: str | None = None, single_legacy: bool = False) -> None:
         self.data["left"][provider] = {"date": today(), "left": left}
+        if kid:
+            b = self._key_bucket(provider, kid, single_legacy=single_legacy)
+            if b is not None:
+                b["left"] = {"date": today(), "left": left}
 
-    def left(self, provider: str) -> int | None:
+    def left(self, provider: str, kid: str | None = None, single_legacy: bool = False) -> int | None:
+        if kid:
+            b = self._key_bucket(provider, kid, single_legacy=single_legacy)
+            v = b["left"] if b else None
+            if isinstance(v, dict) and v.get("date") == today() and isinstance(v.get("left"), int):
+                return v["left"]
+            return None
         v = self.data["left"].get(provider)
         if isinstance(v, dict) and v.get("date") == today() and isinstance(v.get("left"), int):
             return v["left"]
@@ -202,6 +239,11 @@ class State:
     def save(self) -> None:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=USAGE_KEEP_DAYS)).strftime("%Y-%m-%d")
         self.data["usage"] = {d: u for d, u in self.data["usage"].items() if str(d) >= cutoff}
+        for pmap in self.data.get("by_key", {}).values():
+            if isinstance(pmap, dict):
+                for b in pmap.values():
+                    if isinstance(b, dict) and isinstance(b.get("usage"), dict):
+                        b["usage"] = {d: v for d, v in b["usage"].items() if str(d) >= cutoff}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(self.data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -265,14 +307,25 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
     groups = plan(lf, people, catchall, state, opts)
     counts: Counter = Counter()
     start = time.monotonic()
+    per_name: dict[str, int] = {}
+    for c in clients:
+        per_name[c.name] = per_name.get(c.name, 0) + 1
     live = list(clients)
+    seen_idx: dict[str, int] = {}
+    client_meta: dict[int, tuple[str, str | None, bool]] = {}
+    for c in clients:
+        seen_idx[c.name] = seen_idx.get(c.name, 0) + 1
+        lbl = f"{c.label} #{seen_idx[c.name]}" if per_name[c.name] > 1 else c.label
+        raw_k = getattr(c, "key", "") or ""
+        kid = key_id(raw_k) if raw_k else None
+        client_meta[id(c)] = (lbl, kid, per_name[c.name] == 1)
     stops: list[str] = []
     checks = 0
     touched: list[dict] = []
     log(f"API check: {sum(len(i) for _, i in groups)} row(s) pending across {len(groups)} compan(ies).")
 
     def ask(email: str) -> Answer | None:
-        """One check with the first service that still has allowance. None = nothing left to ask with."""
+        """One check with the first service/key that still has allowance. None = nothing left to ask with."""
         nonlocal checks
         if opts.max_checks is not None and checks >= opts.max_checks:
             return None
@@ -280,21 +333,22 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
             return None
         while live:
             c = live[0]
+            lbl, kid, single_leg = client_meta[id(c)]
             cap = opts.per_day.get(c.name, c.per_day)
-            if state.used(c.name) >= cap or c.credits == 0:
-                stops.append(f"{c.label}: today's allowance of {cap} check(s) is used; the rest waits for tomorrow.")
+            if state.used(c.name, kid=kid, single_legacy=single_leg) >= cap or c.credits == 0:
+                stops.append(f"{lbl}: today's allowance of {cap} check(s) is used; the rest waits for tomorrow.")
                 live.pop(0)
                 continue
             try:
                 a = c.verify(email)
             except ProviderStop as e:
-                stops.append(f"{c.label}: {e}")
+                stops.append(f"{lbl}: {e}")
                 live.pop(0)
                 continue
             checks += 1
-            state.add(c.name)
+            state.add(c.name, kid=kid, single_legacy=single_leg)
             if c.credits is not None:
-                state.set_left(c.name, c.credits)
+                state.set_left(c.name, c.credits, kid=kid, single_legacy=single_leg)
             return a
         return None
 
