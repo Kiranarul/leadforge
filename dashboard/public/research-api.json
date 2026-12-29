@@ -2,8 +2,8 @@
  "openapi": "3.1.0",
  "info": {
   "title": "LeadForge research work list",
-  "version": "1.0.0",
-  "description": "Two actions only: take the next work items and submit results. The key cannot read, change or delete leads, and cannot send anything."
+  "version": "2.0.0",
+  "description": "See the open work, take items, submit results, start your own company searches and check which websites are already known. The key cannot read, change or delete leads, and cannot send anything. Send a User-Agent of your own, such as LeadForgeConnector/1.0; some default ones are refused."
  },
  "servers": [
   {
@@ -16,11 +16,177 @@
   }
  ],
  "paths": {
+  "/api/research/work": {
+   "get": {
+    "operationId": "getWorkList",
+    "summary": "See all waiting work",
+    "description": "Shows everything without reserving anything: how much waits per job type, what is in progress, what is done today, and the items themselves.",
+    "parameters": [
+     {
+      "name": "type",
+      "in": "query",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "check_person",
+        "find_person",
+        "find_email_style",
+        "find_website",
+        "register_contact",
+        "find_companies"
+       ]
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "schema": {
+       "type": "integer",
+       "maximum": 300,
+       "default": 100
+      }
+     },
+     {
+      "name": "offset",
+      "in": "query",
+      "schema": {
+       "type": "integer",
+       "default": 0
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "left_today": {
+           "type": "integer"
+          },
+          "extra_left": {
+           "type": "integer"
+          },
+          "given_today": {
+           "type": "integer"
+          },
+          "when_done": {
+           "type": "string",
+           "enum": [
+            "ask_then_continue",
+            "stop"
+           ]
+          },
+          "waiting": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "integer"
+           }
+          },
+          "waiting_total": {
+           "type": "integer"
+          },
+          "comes_back_later": {
+           "type": "integer"
+          },
+          "done_today": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "integer"
+           }
+          },
+          "in_progress": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "item_id": {
+              "type": "integer"
+             },
+             "type": {
+              "type": "string",
+              "enum": [
+               "check_person",
+               "find_person",
+               "find_email_style",
+               "find_website",
+               "register_contact",
+               "find_companies"
+              ]
+             },
+             "organisation": {
+              "type": "string"
+             },
+             "website": {
+              "type": "string"
+             },
+             "person": {
+              "type": "string"
+             },
+             "minutes_left": {
+              "type": "integer"
+             }
+            }
+           }
+          },
+          "items": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "item_id": {
+              "type": "integer"
+             },
+             "type": {
+              "type": "string",
+              "enum": [
+               "check_person",
+               "find_person",
+               "find_email_style",
+               "find_website",
+               "register_contact",
+               "find_companies"
+              ]
+             },
+             "organisation": {
+              "type": "string"
+             },
+             "website": {
+              "type": "string"
+             },
+             "person": {
+              "type": "string"
+             },
+             "minutes_left": {
+              "type": "integer"
+             }
+            }
+           }
+          },
+          "next_offset": {
+           "type": [
+            "integer",
+            "null"
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Wrong or replaced key"
+     }
+    }
+   }
+  },
   "/api/research/next": {
    "get": {
     "operationId": "getNextWorkItems",
     "summary": "Get the next work items",
-    "description": "Each item is reserved for you for 3 hours. An empty list means: stop for today.",
+    "description": "Each item is reserved for you for 3 hours. Several helpers can call this at the same time; no item is given out twice.",
     "parameters": [
      {
       "name": "limit",
@@ -28,8 +194,32 @@
       "schema": {
        "type": "integer",
        "minimum": 1,
-       "maximum": 25,
+       "maximum": 100,
        "default": 10
+      }
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "description": "Only these job types, separated by commas",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "ids",
+      "in": "query",
+      "description": "Only these item_ids, separated by commas",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "extra",
+      "in": "query",
+      "description": "true = go beyond today's amount, up to extra_left. Only when the owner agreed or did not answer.",
+      "schema": {
+       "type": "boolean"
       }
      }
     ],
@@ -95,6 +285,9 @@
              }
             }
            }
+          },
+          "extra_left": {
+           "type": "integer"
           }
          }
         }
@@ -253,6 +446,139 @@
      },
      "423": {
       "description": "Paused by the owner"
+     }
+    }
+   }
+  },
+  "/api/research/searches": {
+   "post": {
+    "operationId": "startSearches",
+    "summary": "Start your own company searches",
+    "description": "Up to 10 at once. Each started search gets an item_id: submit the companies you find for it with submitResults. A search done before is refused.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "searches"
+        ],
+        "properties": {
+         "searches": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+           "type": "string",
+           "description": "For example: private hospitals with 50 to 500 staff in Coimbatore, India"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "left_today": {
+           "type": "integer"
+          },
+          "extra_left": {
+           "type": "integer"
+          },
+          "searches": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "search": {
+              "type": "string"
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "started",
+               "already_searched",
+               "no_amount_left"
+              ]
+             },
+             "item_id": {
+              "type": "integer"
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Wrong or replaced key"
+     }
+    }
+   }
+  },
+  "/api/research/known": {
+   "post": {
+    "operationId": "checkKnown",
+    "summary": "Check which companies LeadForge already has",
+    "description": "Up to 200 websites at once. Research only the new ones.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "websites"
+        ],
+        "properties": {
+         "websites": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "known": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "new": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Wrong or replaced key"
      }
     }
    }

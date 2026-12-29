@@ -70,5 +70,6 @@ CREATE TABLE IF NOT EXISTS research_results (
   handled INTEGER NOT NULL DEFAULT 0,       -- 0 = waiting for the workflow, else when it was merged
   verdict TEXT, note TEXT
 );
+CREATE TABLE IF NOT EXISTS research_known (domain TEXT PRIMARY KEY);   -- every company already in LeadForge
 CREATE INDEX IF NOT EXISTS research_results_handled ON research_results (handled, id);
 CREATE INDEX IF NOT EXISTS research_results_item ON research_results (item_id);

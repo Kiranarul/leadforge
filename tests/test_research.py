@@ -207,3 +207,14 @@ def test_backlog_fills_the_day_from_earlier_searches():
         return {"added": len(body["domains"])}
     assert automation.add_backlog(session, 3, {"min_fit": 3, "sizes": ["11-50", "51-200", "201-1000"]}) == 3
     assert [b for op, b in calls if op == "add"] == [{"id": 1, "domains": ["a.com", "d.com"]}, {"id": 2, "domains": ["b.com"]}]
+
+
+def test_known_companies_come_from_every_list(tmp_path):
+    setup_rows(tmp_path, [dict(email="", first="A", last="B", domain="acme.com", status="name_only")])
+    (tmp_path / "done.txt").write_text("done.org\n", encoding="utf-8")
+    f = tmp_path / "domains.txt"
+    f.write_text("# list\nhttps://www.queued.net/\nacme.com\n", encoding="utf-8")
+    sent = []
+    dash = type("D", (), {"call": lambda _s, name, body: sent.append((name, body["domains"]))})()
+    research.push_known(dash, tmp_path, str(f))
+    assert sent == [("known", ["acme.com", "done.org", "infinitesol.com", "infinitesol.io", "queued.net"])]

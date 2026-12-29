@@ -305,10 +305,15 @@
         </div>
         <div class="controls">
           <label>Items a day <input id="resDaily" type="number" min="5" max="500" value="100"></label>
+          <label>When the day's work is done
+            <select id="resAfter"><option value="ask">Ask me, then go on and find new leads</option><option value="stop">Stop until the next day</option></select>
+          </label>
+          <label>Extra items a day <input id="resExtra" type="number" min="0" max="1000" value="300"></label>
           <button id="resSave" type="button" class="btn"><i data-icon="save"></i>Save</button>
           <button id="resJob" type="button" class="btn">Copy job message</button>
           <button id="resRun" type="button" class="btn ghost">Merge results now</button>
         </div>
+        <div id="resWaiting" class="muted small"></div>
         <div id="resCounts" class="kpis"></div>
         <ul id="resList" class="list tall"></ul>
       </div>

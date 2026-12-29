@@ -442,6 +442,18 @@ def push_queue(dash: Dashboard, items: list[dict]) -> int:
     return dash.call("queue", {"items": [], "finish_started": first["now"]})["removed"] if items else 0
 
 
+def push_known(dash: Dashboard, out: Path, domains_file: str | None) -> int:
+    """Every company LeadForge already has, so the assistant's own searches skip them."""
+    names = {r["domain"].strip().lower() for f in ("people.csv", "catchall.csv", "review.csv") for r in lf.read_csv_rows(out / f)} | set(OWN)
+    for p in (out / lf.DONE_FILE, Path(domains_file) if domains_file else None):
+        if p is not None and p.exists():
+            names |= {lf.normalize_domain(x) or "" for x in p.read_text(encoding="utf-8").splitlines()}
+    names = sorted(n for n in names if n)
+    for i in range(0, len(names), 1500):
+        dash.call("known", {"domains": names[i:i + 1500]})
+    return len(names)
+
+
 def ignored() -> tuple[set, set]:
     """Opt-outs and blocked companies from Postroom: they are never researched."""
     url, token = os.environ.get("POSTROOM_URL", "").rstrip("/"), os.environ.get("LEADFORGE_IMPORT_TOKEN", "")
@@ -481,7 +493,8 @@ def main(argv=None) -> int:
     if a.queue:
         items = build_queue(out, dash.call("companies")["companies"], *ignored())
         removed = push_queue(dash, items)
-        print(f"Research: {len(items)} item(s) on the work list, {removed} no longer needed.")
+        known = push_known(dash, out, a.domains)
+        print(f"Research: {len(items)} item(s) on the work list, {removed} no longer needed, {known} known companies.")
     return 0
 
 

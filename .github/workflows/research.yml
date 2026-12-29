@@ -67,7 +67,7 @@ jobs:
       - name: Tell the dashboard what was merged
         run: python research.py --out data/out --confirm
       - name: Refill the work list
-        run: python research.py --out data/out --queue
+        run: python research.py --out data/out --domains data/domains.txt --queue
       - name: Sync leads to Postroom CRM
         if: ${{ vars.POSTROOM_URL != '' }}
         env:

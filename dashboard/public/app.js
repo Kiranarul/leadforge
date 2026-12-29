@@ -272,7 +272,8 @@ function renderResearch() {
   $("#resToggle").classList.toggle("hidden", !RS.has_key);
   $("#resKey span").textContent = RS.has_key ? "Replace key" : "Create key";
   $("#resNew").classList.toggle("hidden", !resKey);
-  if (document.activeElement !== $("#resDaily")) $("#resDaily").value = RS.daily;
+  for (const [id, v] of [["#resDaily", RS.daily], ["#resExtra", RS.extra], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
+  $("#resWaiting").textContent = left ? "Waiting: " + Object.entries(RS.waiting).map(([k, n]) => `${RES_TYPES[k] || k} ${num(n)}`).join(" · ") : "";
   const o = RS.outcomes, v = RS.verdicts;
   fill($("#resCounts"), kpi((o.found || 0) + (o.partial || 0), "found, last 7 days", "#34d399"), kpi(v.added || 0, "added after checking", "#22d3ee"),
     kpi(v.refused || 0, "refused", "#f87171"), kpi(v.look || 0, "need your look", "#f59e0b"), kpi(o.not_found || 0, "not public", "#64748b"), kpi(v.waiting || 0, "waiting to be merged", "#818cf8"));
@@ -283,7 +284,7 @@ function renderResearch() {
 }
 const copyText = async (t, msg) => { try { await navigator.clipboard.writeText(t); toast(msg); } catch { toast("The browser blocked copying.", true); } };
 const resSetup = () => [`Please create a custom connector named "LeadForge" for my own app.`, `Its description is an OpenAPI file: ${location.origin}/research-api.json`, `Its base address is ${location.origin}`,
-  "It has two actions: get the next work items, and submit results.", "Sign-in is an API key sent as \"Authorization: Bearer <key>\". Ask me for the key with your secure credential prompt. Never ask for it in this chat.",
+  "It has five actions: see the work list, get work items, submit results, start your own company searches, and check which websites are already known.", "Sign-in is an API key sent as \"Authorization: Bearer <key>\". Ask me for the key with your secure credential prompt. Never ask for it in this chat.",
   "When it is connected, test it by asking for 1 item, tell me what you see, and wait for my job message."].join("\n");
 $("#resKey").addEventListener("click", (e) => {
   if (RS && RS.has_key && !confirm("The current key stops working at once. Create a new one?")) return;
@@ -296,7 +297,7 @@ $("#resJob").addEventListener("click", async () => {
   try { const r = await fetch("/research-job.txt"); if (!r.ok) throw new Error(); await copyText(await r.text(), "Copied. Paste it into the assistant's chat once it is connected."); } catch { toast("Could not load the job message.", true); }
 });
 $("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
-$("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value) } }); renderResearch(); }, "Saved."));
+$("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), extra: Number($("#resExtra").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
 $("#resRun").addEventListener("click", (e) => act(e.currentTarget, async () => { await call("/api/research/run", { method: "POST" }); }, "Started. It takes a few minutes."));
 
 // ------------------------------------------------------------------ loading

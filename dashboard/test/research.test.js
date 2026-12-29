@@ -32,24 +32,24 @@ test("only the exact key works, and a new key replaces the old one", async () =>
 });
 test("two runs never get the same item, and an expired item comes back", async () => {
   const { env, s } = await ready(5);
-  const a = await R.nextItems(env, s, 3, T); const b = await R.nextItems(env, s, 10, T);
+  const a = await R.nextItems(env, s, { limit: 3 }, T); const b = await R.nextItems(env, s, { limit: 10 }, T);
   assert.deepEqual([a.items.length, b.items.length], [3, 2]);
   assert.equal(new Set([...a.items, ...b.items].map((x) => x.item_id)).size, 5);
   assert.equal(a.items[0].organisation, "Org 1");
-  assert.equal((await R.nextItems(env, s, 10, T + 60)).items.length, 0);
-  assert.equal((await R.nextItems(env, s, 10, T + R.LEASE_S + 1)).items.length, 5);
+  assert.equal((await R.nextItems(env, s, { limit: 10 }, T + 60)).items.length, 0);
+  assert.equal((await R.nextItems(env, s, { limit: 10 }, T + R.LEASE_S + 1)).items.length, 5);
 });
 test("the daily amount and the off switch hold", async () => {
-  const { env } = await ready(40, 30); const s = await R.settings(env);
-  assert.equal((await R.nextItems(env, s, 500, T)).items.length, R.MAX_NEXT);
-  const b = await R.nextItems(env, s, 25, T); assert.deepEqual([b.items.length, b.left_today], [5, 0]);
-  assert.equal((await R.nextItems(env, s, 25, T)).items.length, 0);
-  assert.equal((await R.nextItems(env, s, 25, T + 86400)).items.length, 25);
+  const { env } = await ready(60, 30); await R.update(env, { after: "stop" }, T); const s = await R.settings(env);
+  assert.equal((await R.nextItems(env, s, { limit: 25 }, T)).items.length, 25);
+  const b = await R.nextItems(env, s, { limit: 25, extra: true }, T); assert.deepEqual([b.items.length, b.left_today, b.extra_left], [5, 0, 0]);
+  assert.equal((await R.nextItems(env, s, { limit: 25 }, T)).items.length, 0);
+  assert.equal((await R.nextItems(env, s, { limit: 25 }, T + 86400)).items.length, 25);
   await R.update(env, { enabled: false }, T);
-  assert.match((await R.nextItems(env, await R.settings(env), 5, T + 2 * 86400)).message, /Paused/);
+  assert.match((await R.nextItems(env, await R.settings(env), { limit: 5 }, T + 2 * 86400)).message, /Paused/);
 });
 test("a result needs proof, a retry does not count twice, and unknown items are refused", async () => {
-  const { env, s } = await ready(3); const [i] = (await R.nextItems(env, s, 1, T)).items;
+  const { env, s } = await ready(3); const [i] = (await R.nextItems(env, s, { limit: 1 }, T)).items;
   const send = async (x) => (await R.submit(env, { item_id: i.item_id, outcome: "found", people: [person()], ...x }, T)).results[0];
   assert.match((await send({ people: [person({ email_exact_text: "Contact Jane" })] })).errors[0], /exactly as published/);
   assert.match((await send({ people: [person({ page_link: "org1.com" })] })).errors[0], /page_link/);
@@ -63,12 +63,12 @@ test("a result needs proof, a retry does not count twice, and unknown items are 
   assert.equal((await R.unhandled(env)).results.length, 0);
 });
 test("could-not-check comes back the same day, not-found waits 90 days", async () => {
-  const { env, s } = await ready(2); const it = (await R.nextItems(env, s, 2, T)).items;
+  const { env, s } = await ready(2); const it = (await R.nextItems(env, s, { limit: 2 }, T)).items;
   const r = await R.submit(env, { results: [{ item_id: it[0].item_id, outcome: "deferred" }, { item_id: it[1].item_id, outcome: "not_found" }] }, T);
   assert.deepEqual(r.results.map((x) => x.status), ["will_retry_later", "accepted"]);
-  assert.deepEqual((await R.nextItems(env, s, 5, T + 7 * 3600)).items.map((x) => x.item_id), [it[0].item_id]);
-  await R.queue(env, { items: [item(2)] }, T + 80 * 86400); assert.equal((await R.nextItems(env, s, 5, T + 80 * 86400)).items.some((x) => x.item_id === it[1].item_id), false);
-  await R.queue(env, { items: [item(2)] }, T + 91 * 86400); assert.ok((await R.nextItems(env, s, 5, T + 91 * 86400)).items.some((x) => x.item_id === it[1].item_id));
+  assert.deepEqual((await R.nextItems(env, s, { limit: 5 }, T + 7 * 3600)).items.map((x) => x.item_id), [it[0].item_id]);
+  await R.queue(env, { items: [item(2)] }, T + 80 * 86400); assert.equal((await R.nextItems(env, s, { limit: 5 }, T + 80 * 86400)).items.some((x) => x.item_id === it[1].item_id), false);
+  await R.queue(env, { items: [item(2)] }, T + 91 * 86400); assert.ok((await R.nextItems(env, s, { limit: 5 }, T + 91 * 86400)).items.some((x) => x.item_id === it[1].item_id));
 });
 test("refilling the list drops open work that is no longer needed and keeps the rest", async () => {
   const { env } = await ready(4);
@@ -80,6 +80,41 @@ test("the workflow starts for waiting results, for a short list, and once a day"
   const { env, s } = await ready(3, 5);
   assert.equal(await R.dueForRun(env, T), true); await R.markDispatched(env, T); assert.equal(await R.dueForRun(env, T + 1800), false);
   assert.equal(await R.dueForRun(env, T + 4000), false); assert.equal(await R.dueForRun(env, T + 7 * 3600), true, "fewer open items than a day needs");
-  const [i] = (await R.nextItems(env, s, 1, T)).items; await R.submit(env, { item_id: i.item_id, outcome: "found", people: [person()] }, T + 3700);
+  const [i] = (await R.nextItems(env, s, { limit: 1 }, T)).items; await R.submit(env, { item_id: i.item_id, outcome: "found", people: [person()] }, T + 3700);
   assert.equal(await R.dueForRun(env, T + 3800), false, "the assistant may still be sending"); assert.equal(await R.dueForRun(env, T + 4700), true);
+});
+
+test("the whole list is visible without taking anything, and work can be chosen", async () => {
+  const { env, s } = await ready(3); await R.queue(env, { items: [item(7, { type: "check_person", payload: { organisation: "Seven", website: "seven.com", person: { name: "Al Bo" } } })] }, T);
+  const w = await R.workList(env, s, {}, T);
+  assert.deepEqual([w.waiting, w.waiting_total, w.left_today, w.extra_left, w.given_today], [{ find_person: 3, check_person: 1 }, 4, 100, 300, 0]);
+  assert.deepEqual(w.items.at(-1), { item_id: 4, type: "check_person", organisation: "Seven", website: "seven.com", person: "Al Bo" });
+  const p = await R.workList(env, s, { type: "find_person", limit: "2" }, T); assert.deepEqual([p.items.length, p.next_offset], [2, 2]);
+  assert.equal((await R.workList(env, s, { type: "find_person", limit: "2", offset: "2" }, T)).next_offset, null);
+  assert.deepEqual((await R.nextItems(env, s, { type: "check_person", limit: 50 }, T)).items.map((x) => x.item_id), [4]);
+  assert.deepEqual((await R.nextItems(env, s, { ids: "3,99" , limit: 50 }, T)).items.map((x) => x.item_id), [3]);
+  assert.equal((await R.nextItems(env, s, { type: "nonsense", limit: 50 }, T)).items.length, 0);
+  assert.deepEqual((await R.workList(env, s, {}, T + 60)).in_progress.map((x) => [x.item_id, x.minutes_left]), [[3, 179], [4, 179]]);
+});
+test("ten helpers can share a hundred items, and spare capacity needs an explicit extra", async () => {
+  const { env, s } = await ready(130); const a = await R.nextItems(env, s, { limit: 100 }, T);
+  assert.deepEqual([a.items.length, a.left_today, a.extra_left], [100, 0, 300]);
+  const b = await R.nextItems(env, s, { limit: 10 }, T); assert.equal(b.items.length, 0); assert.match(b.message, /extra=true/);
+  assert.equal((await R.nextItems(env, s, { limit: 10, extra: "true" }, T)).items.length, 10);
+});
+test("the assistant can start its own searches within the amount, never the same one twice", async () => {
+  const { env } = await ready(1, 5); await R.update(env, { extra: 1 }, T); const s = await R.settings(env);
+  const texts = ["Hospitals in Salem, India", "hospitals in salem, india", "Labs in Erode, India", "x"];
+  const a = await R.startSearches(env, s, { searches: texts }, T); assert.deepEqual(a.searches.map((x) => x.status), ["started", "started"]);
+  assert.equal((await R.startSearches(env, s, { searches: texts }, T)).searches[0].status, "already_searched");
+  const c = await R.startSearches(env, s, { searches: Array.from({ length: 10 }, (_, i) => `Manufacturers in city number ${i}`) }, T);
+  assert.deepEqual(c.searches.map((x) => x.status).filter((x) => x === "started").length, 4);
+  const id = a.searches[0].item_id;
+  assert.equal((await R.submit(env, { item_id: id, outcome: "found", people: [person({ website: "new.org", organisation: "New" })] }, T)).results[0].status, "accepted");
+  await R.queue(env, { items: [item(1)], finish_started: T + 9 }, T + 9); assert.equal((await R.workList(env, s, {}, T + 9)).in_progress.length, 5, "a refill never drops its running searches");
+  await R.update(env, { enabled: false }, T); assert.match((await R.startSearches(env, await R.settings(env), { searches: texts }, T)).message, /Paused/);
+});
+test("a known website is recognised in any spelling", async () => {
+  const { env } = await ready(1); await R.saveKnown(env, { domains: ["acme.com", "bad domain", "b.org"] });
+  assert.deepEqual(await R.known(env, { websites: ["https://www.Acme.com/about", "new.in", "nonsense", "http://b.org"] }), { known: ["acme.com", "b.org"], new: ["new.in"] });
 });

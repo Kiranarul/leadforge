@@ -69,7 +69,7 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
-      if (url.pathname === "/api/research/next" || url.pathname === "/api/research/results") return await researchApi(req, env, url);
+      if (/^\/api\/research\/(work|next|results|searches|known)$/.test(url.pathname)) return await researchApi(req, env, url);
       if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/") ||
           url.pathname.startsWith("/api/automation/research/")) {
         if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
@@ -86,7 +86,7 @@ export default {
         }
         const operation = url.pathname.split("/").pop();
         if (url.pathname.startsWith("/api/automation/research/")) {
-          const get = { results: research.unhandled, companies: research.companies }; const post = { queue: research.queue, handled: research.markHandled };
+          const get = { results: research.unhandled, companies: research.companies }; const post = { queue: research.queue, handled: research.markHandled, known: research.saveKnown };
           if (req.method === "GET" && Object.hasOwn(get, operation)) return json(await get[operation](env));
           if (req.method === "POST" && Object.hasOwn(post, operation)) return json(await post[operation](env, await req.json().catch(() => ({})), now()));
           throw new HttpError(404, "Not found");
@@ -116,20 +116,23 @@ export default {
 };
 
 // ---------------------------------------------------------------- research assistant
-// Its key opens these two addresses and nothing else.
+// Its key opens these five addresses and nothing else.
 async function researchApi(req, env, url) {
   const s = await research.authorized(env, req.headers.get("authorization"));
   if (!s) throw new HttpError(401, "Wrong or replaced key");
-  if (url.pathname === "/api/research/next") {
+  const what = url.pathname.split("/").pop();
+  if (what === "next" || what === "work") {
     if (req.method !== "GET" && req.method !== "POST") throw new HttpError(405, "Use GET");
-    const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
-    return json(await research.nextItems(env, s, url.searchParams.get("limit") || body.limit, now()));
+    const want = { ...Object.fromEntries(url.searchParams), ...(req.method === "POST" ? await req.json().catch(() => ({})) : {}) };
+    return json(await (what === "next" ? research.nextItems : research.workList)(env, s, want, now()));
   }
   if (req.method !== "POST") throw new HttpError(405, "Use POST");
   if (!s.enabled) throw new HttpError(423, "Paused by the owner");
   if (Number(req.headers.get("content-length") || 0) > 400_000) throw new HttpError(413, "Send fewer results at once");
   const body = await req.json().catch(() => null);
   if (!body) throw new HttpError(400, "Send JSON");
+  if (what === "searches") return json(await research.startSearches(env, s, body, now()));
+  if (what === "known") return json(await research.known(env, body));
   return json(await research.submit(env, body, now()));
 }
 async function startResearchRun(env, force) {

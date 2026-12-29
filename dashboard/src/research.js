@@ -1,13 +1,15 @@
 // Work list for an outside research assistant.
 //
-// The assistant holds one limited key. With it, it can only take the next work items and hand in
-// results. It cannot read leads, change them, send anything or see any other part of the dashboard.
+// The assistant holds one limited key. With it, it can see the open work, take items, hand in
+// results, start its own company searches and ask whether a website is already known. It cannot read
+// leads, change them, send anything or see any other part of the dashboard.
 // Results wait here until the "research" workflow has opened the links and merged what holds up.
 const KEY = "research";
 export const TYPES = ["check_person", "find_person", "find_email_style", "find_website", "register_contact", "find_companies"];
 export const OUTCOMES = ["found", "partial", "not_found", "deferred", "needs_decision"];
 export const LEASE_S = 3 * 3600;
-export const MAX_NEXT = 25;
+export const MAX_NEXT = 100;            // enough for ten helpers with ten items each
+const MAX_RESULTS = 25;
 const RETRY_DEFERRED_S = 6 * 3600;
 const MAX_ATTEMPTS = 5;
 const AGAIN_S = { not_found: 90 * 86400, found: 180 * 86400, partial: 120 * 86400, needs_decision: 180 * 86400, deferred: 30 * 86400 };
@@ -18,11 +20,12 @@ const sha = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256"
 // The working day is counted in India time, like the schedule.
 export const dayOf = (t) => new Date((t + 19800) * 1000).toISOString().slice(0, 10);
 const text = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
 const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
 
 export async function settings(env) {
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
-  return { enabled: false, daily: 100, hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, ...(row ? JSON.parse(row.v) : {}) };
+  return { enabled: false, daily: 100, extra: 300, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, ...(row ? JSON.parse(row.v) : {}) };
 }
 async function save(env, s, t) {
   await env.DB.prepare("INSERT INTO kv (k, v, updated) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated")
@@ -54,23 +57,90 @@ export async function authorized(env, header) {
 async function issuedToday(env, t) {
   return (await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE day = ?").bind(dayOf(t)).first()).n;
 }
-export async function nextItems(env, s, limit, t) {
-  if (t - (s.last_seen || 0) > 300) await patch(env, "last_seen", t);
-  if (!s.enabled) return { items: [], left_today: 0, message: "Paused by the owner. Stop for today." };
-  const left = Math.max(0, s.daily - await issuedToday(env, t));
-  const n = Math.min(int(limit, 1, MAX_NEXT, 10), left);
-  if (!n) return { items: [], left_today: 0, message: "Today's amount is done. Stop for today." };
+// The daily amount, and on top of it the extra amount for spare capacity (0 when the owner chose "stop").
+function room(s, issued) {
+  const extra = s.after === "stop" ? 0 : s.extra;
+  return { left_today: Math.max(0, s.daily - issued), extra_left: Math.max(0, s.daily + extra - Math.max(issued, s.daily)) };
+}
+const READY = "((status = 'open' AND not_before <= ?) OR (status = 'leased' AND lease_until < ?))";
+const seen = (env, s, t) => (t - (s.last_seen || 0) > 300 ? patch(env, "last_seen", t) : null);
+
+export async function nextItems(env, s, want, t) {
+  await seen(env, s, t);
+  if (!s.enabled) return { items: [], left_today: 0, extra_left: 0, message: "Paused by the owner. Stop for today." };
+  const before = room(s, await issuedToday(env, t));
+  const extra = want.extra === true || want.extra === "1" || want.extra === "true";
+  const n = Math.min(int(want.limit, 1, MAX_NEXT, 10), before.left_today + (extra ? before.extra_left : 0));
+  if (!n) return { items: [], ...before, message: before.extra_left ? "Today's amount is done. For more, ask with extra=true." : "Today's amount is done. Stop for today." };
+  const split = (v) => (Array.isArray(v) ? v : String(v || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
+  const types = split(want.type).filter((x) => TYPES.includes(x)); const ids = split(want.ids).map(Number).filter(Number.isInteger).slice(0, MAX_NEXT);
+  const args = [t + LEASE_S, dayOf(t), t, t, t]; let where = READY;
+  if (split(want.type).length) { where += " AND type IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify(types)); }
+  if (split(want.ids).length) { where += " AND id IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify(ids)); }
   const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?
-    WHERE id IN (SELECT id FROM research_items WHERE (status = 'open' AND not_before <= ?) OR (status = 'leased' AND lease_until < ?)
-      ORDER BY priority, id LIMIT ?) RETURNING id, type, payload`).bind(t + LEASE_S, dayOf(t), t, t, t, n).all();
+    WHERE id IN (SELECT id FROM research_items WHERE ${where} ORDER BY priority, id LIMIT ?) RETURNING id, type, payload`).bind(...args, n).all();
   const items = r.results.sort((a, b) => a.id - b.id).map((x) => ({ item_id: x.id, type: x.type, ...JSON.parse(x.payload) }));
-  return { items, left_today: Math.max(0, left - items.length), message: items.length ? "" : "No work is waiting. Stop for today." };
+  return { items, ...room(s, await issuedToday(env, t)), message: items.length ? "" : "No such work is waiting." };
+}
+
+// Everything that waits, so the assistant can show it and the owner can choose.
+export async function workList(env, s, want, t) {
+  await seen(env, s, t);
+  const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then((r) => r.results);
+  const type = TYPES.includes(want.type) ? want.type : ""; const limit = int(want.limit, 1, 300, 100); const offset = int(want.offset, 0, 1e6, 0);
+  const [issued, counts, later, active, done, list] = await Promise.all([
+    issuedToday(env, t), q(`SELECT type, COUNT(*) AS n FROM research_items WHERE ${READY} GROUP BY type`, t, t),
+    q("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND not_before > ?", t),
+    q("SELECT id, type, payload, lease_until FROM research_items WHERE status = 'leased' AND lease_until >= ? ORDER BY id LIMIT 200", t),
+    q("SELECT r.outcome, COUNT(*) AS n FROM research_results r JOIN research_items i ON i.id = r.item_id WHERE i.day = ? GROUP BY r.outcome", dayOf(t)),
+    q(`SELECT id, type, payload FROM research_items WHERE ${READY} AND (? = '' OR type = ?) ORDER BY priority, id LIMIT ? OFFSET ?`, t, t, type, type, limit, offset),
+  ]);
+  const waiting = Object.fromEntries(counts.map((x) => [x.type, x.n]));
+  const total = type ? waiting[type] || 0 : counts.reduce((a, x) => a + x.n, 0);
+  const slim = (x) => { const p = JSON.parse(x.payload); return { item_id: x.id, type: x.type, organisation: p.organisation || p.search || "", website: p.website || "", ...(p.person ? { person: p.person.name } : {}) }; };
+  return {
+    enabled: s.enabled, daily_amount: s.daily, given_today: issued, ...room(s, issued), when_done: s.after === "stop" ? "stop" : "ask_then_continue",
+    waiting, waiting_total: counts.reduce((a, x) => a + x.n, 0), comes_back_later: later[0].n, done_today: Object.fromEntries(done.map((x) => [x.outcome, x.n])),
+    in_progress: active.map((x) => ({ ...slim(x), minutes_left: Math.round((x.lease_until - t) / 60) })),
+    items: list.map(slim), next_offset: offset + list.length < total ? offset + list.length : null,
+  };
+}
+
+// The assistant's own ideas for new companies. Each search becomes a normal item, so its results take the same checks.
+export async function startSearches(env, s, body, t) {
+  await seen(env, s, t);
+  if (!s.enabled) return { searches: [], message: "Paused by the owner. Stop for today." };
+  const left = room(s, await issuedToday(env, t)); let free = left.left_today + left.extra_left;
+  const wanted = [...new Map(list(body && body.searches, 10).map((x) => text(typeof x === "string" ? x : x && x.search, 240)).filter((x) => x.length >= 10).map((x) => [x.toLowerCase(), x])).values()];
+  if (!wanted.length) return { searches: [], message: "Send searches: up to 10 texts such as 'private hospitals with 50 to 500 staff in Coimbatore, India'." };
+  const out = [];
+  for (const search of wanted) {
+    if (free <= 0) { out.push({ search, status: "no_amount_left" }); continue; }
+    const r = await env.DB.prepare(`INSERT INTO research_items (key, type, priority, payload, status, lease_until, day, attempts, not_before, created, updated)
+      VALUES (?, 'find_companies', 900000, ?, 'leased', ?, ?, 1, 0, ?, ?) ON CONFLICT(key) DO NOTHING RETURNING id`)
+      .bind(`own:${(await sha(search.toLowerCase())).slice(0, 32)}`, JSON.stringify({ search, want: "new organisations only", own: true }), t + LEASE_S, dayOf(t), t, t).first();
+    if (r) free--;
+    out.push(r ? { search, status: "started", item_id: r.id } : { search, status: "already_searched" });
+  }
+  return { searches: out, ...room(s, await issuedToday(env, t)) };
+}
+
+const domainOf = (v) => { const d = String(v || "").trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split(/[/?#:]/)[0].replace(/^www\./, "").replace(/\.+$/, ""); return /^(?:[a-z0-9-]+\.)+[a-z]{2,24}$/.test(d) ? d : ""; };
+export async function known(env, body) {
+  const asked = [...new Set(list(body && body.websites, 200).map(domainOf).filter(Boolean))];
+  const r = await env.DB.prepare(`SELECT value AS d FROM json_each(?) WHERE value IN (SELECT domain FROM research_known) OR value IN (SELECT domain FROM prospects)`).bind(JSON.stringify(asked)).all();
+  const have = new Set(r.results.map((x) => x.d));
+  return { known: asked.filter((d) => have.has(d)), new: asked.filter((d) => !have.has(d)) };
+}
+export async function saveKnown(env, body) {
+  const domains = [...new Set(list(body.domains, 2000).map(domainOf).filter(Boolean))];
+  await env.DB.prepare("INSERT OR IGNORE INTO research_known (domain) SELECT value FROM json_each(?)").bind(JSON.stringify(domains)).run();
+  return { saved: domains.length };
 }
 
 // ---------------------------------------------------------------- taking results
 const EMAIL_RE = /^[a-z0-9][a-z0-9._%+'-]{0,63}@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
 const LINK_RE = /^https?:\/\/[^\s/$.?#][^\s]{3,1500}$/i;
-const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
 
 function cleanPerson(p, errors, where) {
   const o = {
@@ -104,7 +174,7 @@ export function cleanResult(raw) {
   return { result: r, errors };
 }
 export async function submit(env, body, t) {
-  const raws = Array.isArray(body && body.results) ? body.results.slice(0, MAX_NEXT) : [body || {}];
+  const raws = Array.isArray(body && body.results) ? body.results.slice(0, MAX_RESULTS) : [body || {}];
   const ids = raws.map((x) => parseInt(x && x.item_id, 10)).filter(Number.isFinite);
   const known = new Map((await env.DB.prepare("SELECT id, status, attempts FROM research_items WHERE id IN (SELECT value FROM json_each(?))")
     .bind(JSON.stringify(ids)).all()).results.map((x) => [x.id, x]));
@@ -176,7 +246,7 @@ export async function overview(env, t) {
   ]);
   const map = (rows, k) => Object.fromEntries(rows.map((x) => [x[k], x.n]));
   return {
-    enabled: s.enabled, daily: s.daily, has_key: !!s.hash, key_created: s.key_created, last_seen: s.last_seen, now: t,
+    enabled: s.enabled, daily: s.daily, extra: s.extra, after: s.after, has_key: !!s.hash, key_created: s.key_created, last_seen: s.last_seen, now: t,
     waiting: map(waiting, "type"), given_today: today, outcomes: map(outcomes, "outcome"), verdicts: map(verdicts, "v"),
     recent: last.map((x) => { const d = JSON.parse(x.data); const p = JSON.parse(x.payload);
       return { id: x.id, type: x.type, outcome: x.outcome, created: x.created, verdict: x.handled ? x.verdict : "waiting", note: x.note || d.conflicts || d.notes || "",
@@ -187,6 +257,8 @@ export async function update(env, body, t) {
   const s = await settings(env);
   if (typeof body.enabled === "boolean") s.enabled = body.enabled;
   if (body.daily != null) s.daily = int(body.daily, 5, 500, s.daily);
+  if (body.extra != null) s.extra = int(body.extra, 0, 1000, s.extra);
+  if (["ask", "stop"].includes(body.after)) s.after = body.after;
   await save(env, s, t);
   return overview(env, t);
 }
