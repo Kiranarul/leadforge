@@ -170,7 +170,9 @@ PATTERNS = {
     "last": lambda f, l: l,
 }
 ORDER_IN = ("first.last", "first", "firstlast", "flast", "f.last", "first_last")
-ORDER_DEFAULT = ("f.last", "first.last", "flast", "first", "firstlast", "first_last")
+# Most common proven formats first: of 98 companies with a proven address, 43 use first.last,
+# 31 flast and 15 first; f.last was the main format at none.
+ORDER_DEFAULT = ("first.last", "flast", "first", "f.last", "firstlast", "first_last")
 
 RELATION_WEIGHT = {"same_line": 0.30, "next_line": 0.30, "prev_line": 0.15, "jsonld": 0.35}
 

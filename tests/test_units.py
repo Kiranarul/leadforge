@@ -102,14 +102,14 @@ def test_pattern_order_co_in_domain():
 
 def test_pattern_order_other_domains():
     got = lf.permutations("Jane", "Doe", "acme.com")
-    assert got[0] == "j.doe@acme.com"
-    assert got[1] == "jane.doe@acme.com"
+    assert got[:3] == ["jane.doe@acme.com", "jdoe@acme.com", "jane@acme.com"]
+    assert "j.doe@acme.com" in got
     assert len(got) <= 6
 
 
 def test_patterns_fold_accents_and_cap():
     got = lf.permutations("José", "Núñez-Pérez", "acme.de", limit=10)
-    assert got[0] == "j.nunezperez@acme.de"
+    assert got[0] == "jose.nunezperez@acme.de"
     assert len(got) == 6
     assert len(set(got)) == len(got)
 

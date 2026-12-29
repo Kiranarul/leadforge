@@ -350,7 +350,7 @@ removes the link and the shortcut.
    which is never SMTP-probed.
 4. **Patterns**: at most 6 per person. `.in` domains (including `.co.in`) try
    `first.last`, `first`, `firstlast`, `flast`, `f.last`, `first_last`. Others try
-   `f.last`, `first.last`, `flast`, `first`, `firstlast`, `first_last`. If the site
+   `first.last`, `flast`, `first`, `f.last`, `firstlast`, `first_last`. If the site
    publishes a personal address that matches a known name, that pattern is learned and
    moved to the front for that domain. A published address in a person's card is used as is.
 5. **Verification** (proxy or `--force-smtp` only): MX lookup, DMARC policy (a soft
