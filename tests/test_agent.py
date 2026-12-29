@@ -88,3 +88,24 @@ def test_start_link_must_point_at_this_copy(monkeypatch):
     for path, ok in ((agent.HERE / "agent.py", True), (Path("C:/other/agent.py"), False)):
         monkeypatch.setattr(winreg, "QueryValueEx", lambda k, n, p=path: (f'"pythonw.exe" "{p}" --background', 1))
         assert agent.has_start_link() is ok
+
+
+def test_a_job_runs_on_the_newest_code(monkeypatch, tmp_path):
+    did = []
+    class Port:
+        def bind(self, _addr): pass
+    def stop(*_a):
+        did.append("restart")
+        raise SystemExit
+    monkeypatch.setattr(agent, "HERE", tmp_path)
+    monkeypatch.setattr(agent.sys, "argv", ["agent.py"])
+    monkeypatch.setattr(agent.socket, "socket", Port)
+    monkeypatch.setattr(agent, "load_config", lambda: ("https://dash.example", "t"))
+    monkeypatch.setattr(agent, "self_update", lambda cfg=None: did.append("update") or did.count("update") == 2)
+    monkeypatch.setattr(agent.Client, "post", lambda self, path, body: {"job": {"id": 1, "kind": "verify"}})
+    monkeypatch.setattr(agent, "refresh_quota", lambda client: None)
+    monkeypatch.setattr(agent, "run_job", lambda client, job: did.append("job"))
+    monkeypatch.setattr(agent, "restart", stop)
+    with pytest.raises(SystemExit):
+        agent.main()
+    assert did == ["update", "update", "job", "restart"]

@@ -321,9 +321,12 @@ def main() -> None:
                 say("dashboard reachable again")
             errors = 0
             if job := resp.get("job"):
+                updated = self_update()     # the job starts its own process, so it already runs the newest code
                 run_job(client, job)
                 last_quota = time.monotonic()
                 refresh_quota(client)       # credits changed during the run
+                if updated:
+                    restart(guard, background)
                 continue
             if resp.get("quota_refresh"):
                 last_quota = time.monotonic()
