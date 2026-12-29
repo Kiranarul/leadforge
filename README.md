@@ -1015,9 +1015,10 @@ Ideas in rough priority order. None are built yet.
 
 ## Research assistant and US register
 
-- **Research assistant** (`dashboard/src/research.js`, `research.py`): your own AI assistant takes work
-  items and hands in results with one limited key (Settings, Research assistant). The key cannot read,
-  change or delete leads. `research.py --apply` opens every link; an address counts as published only
+- **Research assistant** (`dashboard/src/research.js`, `research.py`): your own AI assistant sees
+  the open work, takes items, hands in results and starts its own company searches with one limited key
+  (Settings, Research assistant). The key cannot read, change or delete leads. A daily amount and an extra
+  amount for spare capacity limit it. `research.py --apply` opens every link; an address counts as published only
   when it stands on the page, and it still goes through the email check. Two staff addresses that agree
   teach the company's format. Verified rows are never changed. `--queue` refills the work list and
   leaves out Postroom opt-outs.
