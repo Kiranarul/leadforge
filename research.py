@@ -21,6 +21,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ import requests
 
 import enrich
 import leadforge as lf
+from enrich import STALE_RE, is_it
 import register
 from sources import documents
 
@@ -38,6 +40,12 @@ NOTES_FILE = "research-notes.csv"
 UA = "Mozilla/5.0 (compatible; LeadForge/1.0)"
 MAX_PAGE, MAX_PDF = 3_000_000, 20_000_000
 MARK = "via=research"
+RECHECK_DAYS = 120                  # a person the assistant found is not asked about again before this
+NPI_LINK = re.compile(r"^https?://npiregistry\.cms\.hhs\.gov/\S*?(\d{10})\b", re.I)      # these pages are empty without a browser
+# A page that tests its visitor instead of showing its content.
+WALL = re.compile(r"pardon our interruption|checking your browser|just a moment|attention required|access denied|captcha|unusual traffic|request unsuccessful|"
+                  r"(?:are you|verify(?:ing)? (?:that )?you are|you're) (?:a |not a )?(?:human|robot)|(?:enable|requires?|turn on) javascript", re.I)
+CLOSED = re.compile(r"\b(closed|ceased|defunct|dissolved)\b", re.I)
 FREE_MAIL = re.compile(r"@(gmail|googlemail|yahoo|ymail|hotmail|outlook|live|msn|aol|icloud|rediffmail|proton(mail)?|gmx)\.")
 TITLES = re.compile(r"^(?:(?:dr|mr|mrs|ms|prof|col|capt|shri|smt|er|ca)\b\.?\s+)+", re.I)
 CREDENTIAL = re.compile(r",.*$|\((?:[^)]*)\)|[\"“”].*?[\"“”]")
@@ -75,6 +83,41 @@ def page_text(body: bytes) -> str:
     return t + " " + re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t))
 
 
+def is_thin(body: bytes, text: str) -> bool:
+    if body.lstrip()[:5].startswith(b"%PDF"):
+        return len(text) < 1500
+    html = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1\s*>", " ", body.decode("utf-8", "replace"))
+    title = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
+    seen = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+    return bool(title and WALL.search(title[1])) or len(seen) < 300 or (len(seen) < 2000 and bool(WALL.search(body.decode("utf-8", "replace"))))
+
+
+def _letters(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def _plain(s: str) -> str:
+    return lf.ascii_fold((s or "").replace("\u2019", "'").replace("\u2018", "'")).lower()
+
+
+def name_on(state: str, text: str, last: str) -> bool | None:
+    """Is this surname on the page? None = the page could not be read, so it proves nothing either way."""
+    if state in ("gone", "blocked"):
+        return False if state == "gone" else None
+    name, page = _plain(last), _plain(text)
+    hit = name in page or (len(_letters(name)) >= 5 and _letters(name) in _letters(page))
+    return True if hit else None if state == "thin" else False
+
+
+def email_on(state: str, text: str, email: str) -> bool | None:
+    if state in ("gone", "blocked"):
+        return False if state == "gone" else None
+    page = text.lower()
+    if email not in page:                                # jane.doe [at] acme [dot] com, or split over two lines
+        page = re.sub(r"\s+", "", re.sub(r"\s*[\[({]\s*dot\s*[\])}]\s*", ".", re.sub(r"\s*[\[({]\s*at\s*[\])}]\s*", "@", page)))
+    return True if email in page else None if state == "thin" else False
+
+
 def _public(url: str) -> bool:
     host = urlsplit(url).hostname or ""
     try:
@@ -84,8 +127,17 @@ def _public(url: str) -> bool:
 
 
 def fetch(url: str, session=None) -> tuple[str, str]:
-    """(state, text): ok | gone (404/410) | blocked (refused, slow or broken)."""
+    """(state, text): ok | thin (opened, but hardly any content: a visitor test, a page built by scripts, a scan)
+    | gone (404/410) | blocked (refused, slow or broken)."""
     s = session or requests.Session()
+    npi = NPI_LINK.match(url)
+    if npi:
+        try:
+            r = s.get(register.URL, params={"version": "2.1", "number": npi[1]}, timeout=(8, 25))
+            found = r.json().get("results") if r.status_code == 200 else None
+            return ("ok", json.dumps(found)) if found else ("blocked", "")
+        except (requests.RequestException, ValueError, AttributeError):
+            return "blocked", ""
     try:
         for _hop in range(6):
             if not re.match(r"https?://", url) or not _public(url):
@@ -102,7 +154,9 @@ def fetch(url: str, session=None) -> tuple[str, str]:
                 limit = MAX_PDF if "pdf" in r.headers.get("Content-Type", "").lower() or urlsplit(url).path.lower().endswith(".pdf") else MAX_PAGE
                 body = lf._read_limited(r, limit, 40)
                 text = page_text(body)
-                return ("ok", text) if len(text.strip()) > 200 else ("blocked", "")
+                if len(text.strip()) <= 200:
+                    return "blocked", ""
+                return "thin" if is_thin(body, text) else "ok", text
     except (requests.RequestException, UnicodeError, ValueError):
         pass
     return "blocked", ""
@@ -126,8 +180,12 @@ def same_company(site: str, mail: str) -> bool:
 
 
 def recent(year: str, now_year: int) -> bool:
-    y = re.search(r"\b(20\d\d)\b", year or "")
-    return y is None or int(y[1]) >= now_year - 2         # an undated page that is live today counts
+    y = page_year(year)
+    return y is None or y >= now_year - 2                 # an undated page that is live today counts
+
+
+def page_year(year: str) -> int | None:
+    return max(map(int, re.findall(r"\b(20\d\d)\b", year or "")), default=None)
 
 
 def format_of(first: str, last: str, local: str) -> str | None:
@@ -209,7 +267,7 @@ class Leads:
 
 def write_published(out: Path) -> int:
     """Accept-all companies: named people whose own address is on a public page."""
-    rows = [r for r in lf.read_csv_rows(out / "catchall.csv") if r["first"] and r["last"] and "email=published" in r["source"] and not lf.is_role(r["email"])]
+    rows = [r for r in lf.read_csv_rows(out / "catchall.csv") if r["first"] and r["last"] and "email=published" in r["source"] and "; stale=closed" not in r["source"] and not lf.is_role(r["email"])]
     lf.write_csv_atomic(out / PUBLISHED, sorted(rows, key=lf.sort_key))
     return len(rows)
 
@@ -245,23 +303,24 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
             if x["type"] == "find_companies":
                 domains.append((d, p.get("organisation") or ""))
             page_state, text = pages.get(p["page_link"], ("blocked", ""))
-            surname = lf.ascii_fold(last).lower()
-            if page_state == "gone" or (page_state == "ok" and surname not in lf.ascii_fold(text).lower()):
+            if name_on(page_state, text, last) is False:
                 done["not_on_page"] += 1
                 continue
             email, how = (p.get("email") or "").lower(), ""
             if email and (lf.is_role(email) or FREE_MAIL.search(email)):
                 email = ""
             if email:
-                mail_state, mail_text = pages.get(p.get("email_page_link") or p["page_link"], ("blocked", ""))
-                if mail_state == "ok" and email in mail_text.lower():
+                there = email_on(*pages.get(p.get("email_page_link") or p["page_link"], ("blocked", "")), email)
+                if there:
                     how = "published" if recent(p.get("email_page_year", ""), year) else "published-old"
                     samples[d].append((first, last, email))
-                elif mail_state == "blocked":
+                elif there is None:
                     how = "reported"                    # the page refuses our visit: the email check decides
                 else:
                     email = ""
                     done["email_not_on_page"] += 1
+            # Evidence from years ago: kept, marked, and checked last.
+            stale = "" if recent(p.get("page_year", ""), year) or (email and p.get("email_page_year") and recent(p["email_page_year"], year)) else f"; stale={page_year(p['page_year'])}"
             old = leads.find(first, last, d, email) if first else leads.by_email.get(email)
             if old is not None and old["status"] == "valid":
                 done["already_verified"] += 1
@@ -276,15 +335,20 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
                 company = p.get("organisation") if x["type"] == "find_companies" else leads.company.get(d) or item.get("organisation")
                 row = lf.make_row(email=email, first=first, last=last, title=p.get("title") or "", company=(company or lf.default_company(d))[:150], domain=d,
                                   status="unverified" if email else "name_only", confidence=0.95 if how == "published" else 0.7,
-                                  source=proof or f"{p['page_link']}; {MARK}", source_url="", found_at=stamp)
+                                  source=(proof or f"{p['page_link']}; {MARK}") + stale, source_url="", found_at=stamp)
                 leads.add(row)
                 done["added"] += 1
             else:
-                if p.get("title") and p["title"] != old["title"]:
+                if stale and p["page_link"] in old["source"] and not STALE_RE.search(old["source"]):
+                    old["source"] += stale
+                    done["marked"] += 1
+                elif not stale and "; stale=2" in old["source"]:
+                    old["source"] = re.sub(r"; stale=20\d\d", "", old["source"])
+                if p.get("title") and p["title"] != old["title"] and not (stale and old["title"]):
                     old["title"] = p["title"][:200]
                     done["updated"] += 1
                 if email and (email != old["email"].lower() or "email=published" not in old["source"]):
-                    old.update(email=email, status="unverified", verified_at="", source=proof)
+                    old.update(email=email, status="unverified", verified_at="", source=proof + stale)
                     leads.by_email[email] = old
                     done["email"] += 1
             if email:
@@ -299,14 +363,20 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
             elif row is not None:
                 row.update(status="invalid", email="", verified_at=stamp, source=(row["source"] + "; left the company")[:600])
                 done["left"] += 1
+        # A closed organisation: nothing is deleted, its leads are marked, checked last and not sent on.
+        if site and CLOSED.search(res.get("organisation_status") or ""):
+            for r in (r for rows in leads.files.values() for r in rows if r["domain"].lower() == site and "; stale=closed" not in r["source"]):
+                r["source"] = STALE_RE.sub("", r["source"]) + "; stale=closed"
+                done["marked"] += 1
+                done["look"] += r["status"] == "valid"
         if x["result"]["outcome"] == "needs_decision":
             done["look"] += 1
         extra = " ".join(filter(None, [res.get("conflicts"), res.get("notes"), res.get("organisation_status")]))
         if done["look"] or extra:
             notes.append({"date": stamp[:10], "company": item.get("organisation") or "", "website": site, "type": x["type"], "note": extra[:600], "look": "yes" if done["look"] else ""})
-        verdict = ("look" if done["look"] else "added" if done["added"] or done["email"] or done["website"] else "updated" if done["updated"] or done["left"]
+        verdict = ("look" if done["look"] else "added" if done["added"] or done["email"] or done["website"] else "updated" if done["updated"] or done["left"] or done["marked"]
                    else "nothing" if x["result"]["outcome"] in ("not_found", "deferred") else "known" if done["already_verified"] else "refused" if done["not_on_page"] or done["email_not_on_page"] else "nothing")
-        parts = [f"{done[k]} {t}" for k, t in (("added", "new contact(s)"), ("emails", "email(s) accepted for checking"), ("left", "left the company"), ("website", "new website"),
+        parts = [f"{done[k]} {t}" for k, t in (("added", "new contact(s)"), ("emails", "email(s) accepted for checking"), ("left", "left the company"), ("marked", "marked as old or closed"), ("website", "new website"),
                  ("not_on_page", "not found on the page"), ("email_not_on_page", "email(s) not on the page"), ("already_verified", "already verified")) if done[k]]
         handled.append({"id": x["id"], "verdict": verdict, "note": ", ".join(parts)})
         counts.update(done)
@@ -320,12 +390,19 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
     if notes:
         path = out / NOTES_FILE
         fresh = not path.exists()
+        have = set() if fresh else {(r["company"], r["type"], r["note"]) for r in lf_notes(path)}      # merged a second time: noted once
+        notes = [n for n in notes if tuple(lf.sanitize_cell(k, n[k]) for k in ("company", "type", "note")) not in have]
         with open(path, "a", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, ["date", "company", "website", "type", "note", "look"], lineterminator="\n")
             if fresh:
                 w.writeheader()
             w.writerows([{k: lf.sanitize_cell(k, v) for k, v in n.items()} for n in notes])
     return handled, domains, counts
+
+
+def lf_notes(path: Path) -> list[dict]:
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        return list(csv.DictReader(fh))
 
 
 def teach(leads: Leads, state, samples: dict[str, list]) -> int:
@@ -376,10 +453,6 @@ def add_domains(path: Path, pairs: list[tuple[str, str]], done: set[str]) -> int
 
 
 # ------------------------------------------------------------------ the work list
-IT_RE = re.compile(r"\b(cio|ciso|cto)\b|chief (information|technology|digital|security|privacy)|information (technology|security|systems)|cyber|data protection|"
-                   r"(head|director|manager|vp|vice president|lead)\b[^|]{0,20}\btechnology", re.I)
-IT_WORD = re.compile(r"\bI\.?T\b\.?")
-NOT_IT = re.compile(r"marketing|digital health|medical director|professor|faculty|culture|innovation|business school|psychiatry|academy|ventures", re.I)
 SIZE_ORDER = {"201-1000": 0, "51-200": 1, "1001+": 2, "11-50": 3, "": 4}
 INDIA = ["Chennai", "Bengaluru", "Hyderabad", "Mumbai", "Pune", "Delhi NCR", "Ahmedabad", "Kolkata", "Coimbatore", "Kochi", "Jaipur", "Lucknow", "Indore", "Visakhapatnam", "Nagpur", "Vadodara"]
 KINDS = ["private hospitals and hospital groups", "diagnostic laboratories and health technology companies", "manufacturers", "pharmaceutical and medical device companies", "banks, insurers and financial technology companies"]
@@ -387,19 +460,18 @@ OWN = ("infinitesol.com", "infinitesol.io")       # the seller itself is never a
 SHARE = {"check_person": 25, "find_person": 30, "find_email_style": 20, "register_contact": 15, "find_companies": 10}
 
 
-def is_it(title: str) -> bool:
-    t = title or ""
-    return bool((IT_RE.search(t) or IT_WORD.search(t)) and not NOT_IT.search(t))
-
-
-def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domains=(), done_file=None) -> list[dict]:
+def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domains=(), done_file=None, finished=frozenset()) -> list[dict]:
     out = Path(out_dir)
     people, catchall = lf.read_csv_rows(out / "people.csv"), lf.read_csv_rows(out / "catchall.csv")
     named = [r for r in people + catchall if r["first"] and r["last"] and "*" not in r["first"] + r["last"]]
     info = {(c.get("domain") or "").lower(): c for c in companies}
     state = enrich.State(out / "enrich-state.json").data["patterns"]
     mails, blocked = set(ignored_emails), (*ignored_domains, *OWN)
-    skip = lambda d: any(d == b or d.endswith("." + b) for b in blocked)
+    shut = {r["domain"].lower() for r in named if "; stale=closed" in r["source"]}
+    skip = lambda d: d in shut or any(d == b or d.endswith("." + b) for b in blocked)
+    # Someone the assistant found itself needs no second look for a while.
+    since = (datetime.now(timezone.utc) - timedelta(days=RECHECK_DAYS)).strftime("%Y-%m-%d")
+    just_found = lambda r: MARK in r["source"] and (r["found_at"] or since) >= since
     size = lambda d: (info.get(d) or {}).get("size") or ""
     valid = {r["domain"].lower() for r in people if r["status"] == "valid"}
     known = valid | set(state) | {r["domain"].lower() for r in named if "email=published" in r["source"]}
@@ -408,7 +480,7 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
     lists: dict[str, list] = {k: [] for k in SHARE}
 
     it = [r for r in named if is_it(r["title"])]
-    for r in sorted((r for r in it if r["status"] != "valid" and "left the company" not in r["source"] and "email=published" not in r["source"]), key=lambda r: rank(r["domain"].lower())):
+    for r in sorted((r for r in it if r["status"] != "valid" and "left the company" not in r["source"] and "email=published" not in r["source"] and not just_found(r)), key=lambda r: rank(r["domain"].lower())):
         d = r["domain"].lower()
         if not skip(d) and r["email"].lower() not in mails:
             lists["check_person"].append((f"person:{d}:{lf.name_key(r['first'] + r['last'])}", {"organisation": org(d), "website": d, "person": {"name": f"{r['first']} {r['last']}", "title": r["title"][:120]}}))
@@ -429,7 +501,7 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
             lists["find_companies"].append((f"companies:{city}:{kind}".lower(), {"search": f"{kind} with 50 or more staff in and around {city}, India", "want": "up to 8 organisations"}))
     items = []
     for kind, got in lists.items():                      # a fixed mix: each day holds some of every job type
-        for i, (key, payload) in enumerate(got[:600]):
+        for i, (key, payload) in enumerate([x for x in got if x[0][:200] not in finished][:600]):
             items.append({"key": key, "type": kind, "priority": int(1000 * (i + 0.5) / SHARE[kind]), "payload": payload})
     return sorted(items, key=lambda x: x["priority"])
 
@@ -491,7 +563,7 @@ def main(argv=None) -> int:
             dash.call("handled", {"handled": handled})
         pending.unlink()
     if a.queue:
-        items = build_queue(out, dash.call("companies")["companies"], *ignored())
+        items = build_queue(out, dash.call("companies")["companies"], *ignored(), finished=set(dash.call("finished")["keys"]))
         removed = push_queue(dash, items)
         known = push_known(dash, out, a.domains)
         print(f"Research: {len(items)} item(s) on the work list, {removed} no longer needed, {known} known companies.")

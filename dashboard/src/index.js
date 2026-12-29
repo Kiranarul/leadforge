@@ -86,8 +86,8 @@ export default {
         }
         const operation = url.pathname.split("/").pop();
         if (url.pathname.startsWith("/api/automation/research/")) {
-          const get = { results: research.unhandled, companies: research.companies }; const post = { queue: research.queue, handled: research.markHandled, known: research.saveKnown };
-          if (req.method === "GET" && Object.hasOwn(get, operation)) return json(await get[operation](env));
+          const get = { results: research.unhandled, companies: research.companies, finished: research.finished }; const post = { queue: research.queue, handled: research.markHandled, known: research.saveKnown };
+          if (req.method === "GET" && Object.hasOwn(get, operation)) return json(await get[operation](env, now()));
           if (req.method === "POST" && Object.hasOwn(post, operation)) return json(await post[operation](env, await req.json().catch(() => ({})), now()));
           throw new HttpError(404, "Not found");
         }

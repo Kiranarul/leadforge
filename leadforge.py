@@ -132,6 +132,17 @@ SMTP_BLOCK_RE = re.compile(
     r"access denied|client host",
     re.I,
 )
+# "No such mailbox", said in so many words. Any other refusal can be about us, not about the address.
+NO_MAILBOX_RE = re.compile(
+    r"\b5\.1\.(?:0|1|2|10)\b|no such|unknown|n[o']t exist|invalid|not (?:a )?valid|not found|not (?:our|a) |"
+    r"(?:mailbox|recipient|user|account|address)\b.{0,40}\b(?:unavailable|disabled|inactive|rejected|not)|no mailbox",
+    re.I | re.S,
+)
+# The reply names a blocklist or our reputation: this internet address is the problem.
+LISTED_RE = re.compile(r"spamhaus|barracudacentral|spamcop|sorbs|block ?list|black ?list|\b(?:rbl|dnsbl|xbl|sbl|pbl)\b|(?:poor|bad|low) reputation", re.I)
+LISTED_LIMIT = 3                    # such replies in one run before only TRUSTED_MX is asked
+# Mail systems that answer truthfully to an address on a blocklist (tested 2026-12-29 with known addresses).
+TRUSTED_MX = (".google.com", ".googlemail.com", ".pphosted.com", ".ppe-hosted.com")
 SEED_PATHS = ("/", "/contact", "/about", "/team", "/leadership", "/security")
 DISALLOW_ALL = ("/",)
 BLOCK_TAGS = [
@@ -1295,9 +1306,16 @@ def classify_rcpt(code: int, message: str) -> str:
         return "valid"
     if 400 <= code < 500:
         return "retry"
-    if code >= 500 and not SMTP_BLOCK_RE.search(message or ""):
+    if code >= 500 and not SMTP_BLOCK_RE.search(message or "") and NO_MAILBOX_RE.search(message or ""):
         return "invalid"
     return "blocked"
+
+
+def mark_invalid(row: dict) -> None:
+    """The address does not exist. It leaves the email column but stays readable in `source`."""
+    if row.get("email"):
+        row["source"] = f"{row.get('source') or ''}; tried={row['email']}".lstrip("; ")
+    row.update(status="invalid", email="")
 
 
 @dataclass
@@ -1322,6 +1340,21 @@ class Verifier:
         self._err_lock = threading.Lock()
         self._errors = 0
         self.disabled = False
+        self._listed = 0
+        self.accepting: set[str] = set()   # companies whose server accepted a made-up address in this run
+        self.narrow = False             # True: this internet address is on a blocklist, ask TRUSTED_MX only
+
+    def _heard(self, code: int, msg) -> str:
+        """The server's words; counts the replies that say this internet address is listed."""
+        text = msg.decode("utf-8", "replace") if isinstance(msg, bytes) else str(msg)
+        if code >= 400 and LISTED_RE.search(text):
+            with self._err_lock:
+                self._listed += 1
+                if self._listed >= LISTED_LIMIT and not self.narrow:
+                    self.narrow = True
+                    log("This internet address is on a spam blocklist. From here only Google and Proofpoint "
+                        "mailboxes are checked now; the checking service takes the rest.")
+        return text
 
     def _mx_sem(self, mx: str) -> threading.BoundedSemaphore:
         with self._mx_lock:
@@ -1356,17 +1389,19 @@ class Verifier:
                     smtp = _ProxySMTP(self.proxy, local_hostname=self.helo, timeout=SMTP_TIMEOUT_S)
                 else:
                     smtp = smtplib.SMTP(local_hostname=self.helo, timeout=SMTP_TIMEOUT_S)
-                code, _ = smtp.connect(mx, 25)
+                code, msg = smtp.connect(mx, 25)
                 if code != 220:
+                    self._heard(code, msg)
                     return [(a, "retry" if 400 <= code < 500 else "blocked") for a in addrs]
                 smtp.ehlo_or_helo_if_needed()
                 code, msg = smtp.mail(self.mail_from)
                 if code != 250:
+                    self._heard(code, msg)
                     return [(a, "retry" if 400 <= code < 500 else "blocked") for a in addrs]
                 out = []
                 for a in addrs:
                     code, msg = smtp.rcpt(a)
-                    o = classify_rcpt(code, msg.decode("utf-8", "replace") if isinstance(msg, bytes) else str(msg))
+                    o = classify_rcpt(code, self._heard(code, msg))
                     out.append((a, o))
                     if o in ("valid", "blocked"):
                         break
@@ -1422,7 +1457,7 @@ class Verifier:
         return {"valid": "catchall", "invalid": "reject"}.get(outcome, outcome)
 
     def verify_domain(self, domain: str, mx: list[str] | None, leads: list[Lead], pool, deadline: float) -> str:
-        """Verify leads in place. Returns skipped | catchall | greylist | error | probed."""
+        """Verify leads in place. Returns skipped | for_service | catchall | greylist | error | probed."""
         if not leads:
             return "skipped"
         stamp = utc_now()
@@ -1434,11 +1469,11 @@ class Verifier:
 
         if not mx or self.disabled:
             return "skipped"                         # no MX known or SMTP off: stays unverified
-        if is_m365(mx):
-            set_all("catchall")                      # M365 RCPT answers are unreliable: treat as catch-all
-            return "catchall"
+        if is_m365(mx) or self.narrow and not mx[0].lower().rstrip(".").endswith(TRUSTED_MX):
+            return "for_service"                     # no reliable answer from here: stays unverified for the checking service
         verdict = self.catchall.get(domain, lambda d: self.probe_catchall(d, mx, deadline))
         if verdict == "catchall":
+            self.accepting.add(domain)
             set_all("catchall")
             return "catchall"
         if verdict == "greylist":
@@ -1459,7 +1494,7 @@ class Verifier:
             if outcome == "valid":
                 lead.row.update(status="valid", email=addr)
             elif outcome == "invalid":
-                lead.row.update(status="invalid", email="")
+                mark_invalid(lead.row)
             else:
                 lead.row["status"] = "greylist"
         return "probed"
@@ -1882,7 +1917,7 @@ def verify_pending(out_dir: str | Path, verifier: Verifier, pool, dns_fn=dns_loo
             for l in leads:                           # server answered but would not confirm: mark as tried
                 if l.row["status"] == "unverified":
                     l.row["verified_at"] = stamp
-        return ""
+        return outcome if outcome == "for_service" else ""
 
     # Several domains at once: each has its own mail servers, so a greylist wait (60 s) or a
     # slow server on one no longer holds up the rest. Per-MX limits and global connect pacing
@@ -2148,7 +2183,13 @@ def cmd_verify(args) -> int:
                                 args.retry_unverified)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
-    log("Verify-only finished: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing pending"))
+    if verifier.accepting:                           # the checking service need not spend a check on these
+        state = apiverify.State(Path(args.out) / apiverify.STATE_FILE)
+        for d in verifier.accepting:
+            state.mark_accept_all(d)
+        state.save()
+    log("Verify-only finished: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing pending")
+        + ("; only Google and Proofpoint mailboxes were checked, because this internet address is on a spam blocklist" if verifier.narrow else ""))
     if verifier.disabled:
         log("SMTP stopped after repeated connection failures; untouched rows stay pending.")
     return 0

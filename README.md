@@ -114,7 +114,10 @@ repository secret (`host:port` or `user:pass@host:port`, optional `socks5://` pr
 
 The proxy's exit IP needs port 25 open, a PTR record, and a clean reputation. Residential
 and many cloud IPs are blocklisted by large mail providers. When an RCPT is refused for
-policy or blocklist reasons, LeadForge marks the row `unverified`, never `invalid`.
+policy or blocklist reasons, LeadForge marks the row `unverified`, never `invalid`; only a plain
+"no such mailbox" makes a row `invalid`, and the address then stays readable in `source` (`tried=`).
+After three replies that name a blocklist, the run asks only Google and Proofpoint mailboxes, which
+answer truthfully all the same, and leaves the rest to the checking service.
 
 ### Option A (recommended): verify on your own PC
 
@@ -135,7 +138,7 @@ outbound port 25 (many office and home lines do; check with `--selftest`).
 
 Do not run it while a workflow run is still publishing; the script rebases before pushing,
 but two writers to the same CSV can still conflict. Without a PTR record some providers
-(often Microsoft 365, which LeadForge treats as catch-all anyway) refuse probes; those rows
+(Microsoft 365 is never asked from here: those rows are left to the checking service) refuse probes; those rows
 stay `unverified` with `verified_at` set, meaning "tried, inconclusive".
 
 ### Option B: a SOCKS5 proxy on a small VPS
@@ -158,10 +161,13 @@ opening several to multiply the allowance breaks the service's terms.
 What is asked about, in this order, each address once (`out/verify-state.json` remembers by
 hash; the file holds no addresses):
 
-1. `people.csv` rows still `unverified`,
-2. `people.csv` rows the SMTP check left as `greylist`,
-3. `catchall.csv` rows. The SMTP check files every Microsoft 365 company there without probing,
-   and the service can often tell those addresses apart.
+1. companies known to accept every address: settled without a check, even when none is left today,
+2. addresses that stand on a public page,
+3. IT and security people,
+4. everyone else, found addresses before guesses,
+5. leads marked `stale=` (the company closed, or the evidence is older than two years).
+
+Within each turn `unverified` rows come before `greylist` and `catchall.csv` rows.
 
 How an answer changes a row:
 
@@ -1020,8 +1026,10 @@ Ideas in rough priority order. None are built yet.
   (Settings, Research assistant). The key cannot read, change or delete leads. It chooses its own batch size
   and can resume a batch that broke off; a cap of 2,000 items a day only stops a runaway loop. `research.py --apply` opens every link; an address counts as published only
   when it stands on the page, and it still goes through the email check. Two staff addresses that agree
-  teach the company's format. Verified rows are never changed. `--queue` refills the work list and
-  leaves out Postroom opt-outs.
+  teach the company's format. Verified rows are never changed. A page that only tests its visitor
+  (CAPTCHA) or is built by scripts proves nothing, so its claim is kept as `email=reported`. Leads of a closed
+  organisation and people from old pages are marked in `source` (`stale=closed`, `stale=2019`), never deleted.
+  `--queue` refills the work list; it leaves out Postroom opt-outs, finished work and people the assistant found itself.
 - **published.csv**: accept-all companies where the person's own address is on a public page. Postroom
   tags these contacts `published`, apart from the checked ones.
 - **US register** (`register.py`): decision-makers from the free NPPES NPI Registry, 500 new ones a day

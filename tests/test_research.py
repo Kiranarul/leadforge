@@ -111,7 +111,7 @@ def test_staff_mail_on_another_domain_is_checked_there(tmp_path):
     merge(tmp_path, result([person(email="jane.doe@group.org", page="https://acme.com/mail"), person("Raj Kumar", "raj.kumar@group.org", "https://acme.com/mail")]))
     assert rows(tmp_path, "catchall.csv")["Poe"]["email"] == "amy.poe@group.org"
     plan = apiverify.plan(lf, lf.read_csv_rows(tmp_path / "people.csv"), lf.read_csv_rows(tmp_path / "catchall.csv"), apiverify.State(tmp_path / "v.json"), apiverify.Options())
-    assert [d for d, _ in plan] == ["group.org"] and all(c.endswith("@group.org") for _, items in plan for it in items for c in it.cands)
+    assert {d for d, _ in plan} == {"group.org"} and all(c.endswith("@group.org") for _, items in plan for it in items for c in it.cands)
 
 
 def test_someone_who_left_is_dropped_and_the_successor_added(tmp_path):
@@ -218,3 +218,119 @@ def test_known_companies_come_from_every_list(tmp_path):
     dash = type("D", (), {"call": lambda _s, name, body: sent.append((name, body["domains"]))})()
     research.push_known(dash, tmp_path, str(f))
     assert sent == [("known", ["acme.com", "done.org", "infinitesol.com", "infinitesol.io", "queued.net"])]
+
+
+# ------------------------------------------------------------------ pages that cannot be read, old evidence, closed companies
+class Page:
+    is_redirect = False
+
+    def __init__(self, body=b"", status=200, data=None, kind="text/html"):
+        self.body, self.status_code, self.data, self.headers = body, status, data, {"Content-Type": kind}
+
+    def json(self):
+        return self.data
+
+    def iter_content(self, n):
+        yield self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+
+class Web:
+    def __init__(self, page):
+        self.page, self.asked = page, []
+
+    def get(self, url, **kw):
+        self.asked.append((url, kw.get("params")))
+        return self.page
+
+
+TEXT = b"<p>" + b"Our hospital group runs twelve clinics and a teaching hospital in the city. " * 40 + b"</p>"
+
+
+@pytest.mark.parametrize("body, want", [
+    (b"<title>Team</title>" + TEXT, "ok"), (b"<title>Contact</title>" + TEXT + b"<small>This site is protected by reCAPTCHA</small>", "ok"),
+    (b"<title>Pardon Our Interruption</title>" + TEXT, "thin"), (b"<title>Just a moment...</title><p>" + b"x " * 150 + b"</p>", "thin"),
+    (b"<title>Checking your browser - reCAPTCHA</title><script>" + b"var a=1;" * 900 + b"</script>", "thin"),
+    (b"<title>Shop</title><div id=root></div><script>" + b"var a=1;" * 900 + b"</script>", "thin")])
+def test_a_page_that_tests_its_visitor_proves_nothing(monkeypatch, body, want):
+    monkeypatch.setattr(lf, "_read_limited", lambda r, limit, s: r.body)
+    assert research.fetch("https://acme.com/team", Web(Page(body)))[0] == want
+
+
+def test_register_links_are_read_from_the_register():
+    web = Web(Page(data={"results": [{"basic": {"authorized_official_last_name": "SALVO"}}]}))
+    state, text = research.fetch("https://npiregistry.cms.hhs.gov/provider-view/1881030120", web)
+    assert web.asked == [(register.URL, {"version": "2.1", "number": "1881030120"})]
+    assert research.name_on(state, text, "Salvo") is True and research.name_on(state, text, "Smith") is False
+    assert research.fetch("https://npiregistry.cms.hhs.gov/provider-view/1881030120", Web(Page(data={"results": []}))) == ("blocked", "")
+
+
+def test_names_and_addresses_are_found_as_people_write_them():
+    assert research.name_on("ok", "Nick O\u2019Connor, CIO", "O'Connor") and research.name_on("ok", "SMITH - JONES, CFO", "Smith-Jones")
+    assert research.name_on("ok", "The Li Clinic", "Lima") is False and research.name_on("ok", "belief", "Lief") is True
+    assert research.email_on("ok", "jane.doe [at] acme [dot] com", "jane.doe@acme.com") and research.email_on("ok", "jane.doe@acme.com", "john.doe@acme.com") is False
+    assert research.name_on("thin", "nothing", "Doe") is None and research.email_on("thin", "nothing", "a@b.com") is None
+
+
+def test_a_contact_is_kept_when_the_page_could_not_be_read(tmp_path):
+    setup_rows(tmp_path)
+    PAGES["https://acme.com/wall"] = ("thin", "Pardon our interruption")
+    handled, _, c = merge(tmp_path, result([person(page="https://acme.com/wall")]))
+    assert "email=reported" in rows(tmp_path)["Doe"]["source"] and c["not_on_page"] == 0 and handled[0]["verdict"] == "added"
+
+
+def test_old_evidence_is_marked_kept_and_cleared_by_newer_evidence(tmp_path):
+    setup_rows(tmp_path)
+    merge(tmp_path, result([person(page_year="2016", email_page_year="2016"), person("Raj Kumar", "raj.kumar@acme.com", page_year="2016", email_page_year="2026")]))
+    got = rows(tmp_path)
+    assert got["Doe"]["source"].endswith("; stale=2016") and got["Doe"]["email"] and "stale" not in got["Kumar"]["source"]
+    merge(tmp_path, result([person(page_year="2026")]))
+    assert "stale" not in rows(tmp_path)["Doe"]["source"]
+
+
+def test_a_second_merge_marks_what_the_first_one_missed(tmp_path):
+    setup_rows(tmp_path, [dict(email="jane.doe@acme.com", first="Jane", last="Doe", title="CISO", domain="acme.com", status="unverified", source="https://acme.com/team; email=published-old; via=research", verified_at="x")])
+    old = result([person(page_year="2016", email_page_year="2016", title="Clerk")], notes="old page")
+    merge(tmp_path, old)
+    merge(tmp_path, old)
+    r = rows(tmp_path)["Doe"]
+    assert r["source"].count("stale=2016") == 1 and r["title"] == "CISO"
+    assert len(research.lf_notes(tmp_path / research.NOTES_FILE)) == 1
+
+
+def test_leads_of_a_closed_organisation_are_marked_not_deleted(tmp_path):
+    ok = dict(email="jane.doe@acme.com", first="Jane", last="Doe", domain="acme.com", status="valid", source="hunter", verified_at="x")
+    pub = dict(email="raj.kumar@acme.com", first="Raj", last="Kumar", domain="acme.com", status="catchall", source="p; email=published; via=research; stale=2019")
+    setup_rows(tmp_path, [ok, dict(email="x.y@other.com", first="Xi", last="Yo", domain="other.com", status="unverified", source="s")], [pub])
+    handled, _, c = merge(tmp_path, result([], "find_person", outcome="not_found", organisation_status="closed"))
+    got = {**rows(tmp_path), **rows(tmp_path, "catchall.csv")}
+    assert got["Doe"]["email"] == ok["email"] and got["Doe"]["status"] == "valid" and got["Doe"]["source"] == "hunter; stale=closed"
+    assert got["Kumar"]["source"] == "p; email=published; via=research; stale=closed" and got["Yo"]["source"] == "s"
+    assert c["marked"] == 2 and handled[0]["verdict"] == "look"
+    assert research.write_published(tmp_path) == 0
+    lf.write_csv_atomic(tmp_path / "valid.csv", [r for r in lf.read_csv_rows(tmp_path / "people.csv") if r["status"] == "valid"])
+    assert list(postroom_sync.verified_contacts(tmp_path / "valid.csv")) == []
+    assert not [i for i in research.build_queue(tmp_path, []) if i["payload"].get("website") == "acme.com"]
+    merged = merge(tmp_path, result([], "find_person", outcome="partial", organisation_status="merged", site="other.com"))
+    assert "stale" not in rows(tmp_path)["Yo"]["source"] and merged[2]["marked"] == 0
+
+
+def test_people_the_assistant_found_are_not_sent_back_to_it(tmp_path):
+    row = lambda last, source, found: dict(email=f"a.{last}@acme.com".lower(), first="Ann", last=last, title="CIO", domain="acme.com", status="unverified", source=source, found_at=found)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+    setup_rows(tmp_path, [row("New", "p; via=research; email=guessed:f.last", today), row("Old", "p; via=research; email=guessed:f.last", "2025-01-01T00:00:00Z"), row("Site", "p; email=guessed:f.last", today)])
+    keys = {i["key"] for i in research.build_queue(tmp_path, []) if i["type"] == "check_person"}
+    assert keys == {"person:acme.com:annold", "person:acme.com:annsite"}
+
+
+def test_finished_work_takes_no_place_on_the_list(tmp_path, monkeypatch):
+    setup_rows(tmp_path)
+    (tmp_path / "done.txt").write_text("\n".join(f"c{i:04}.com" for i in range(700)), encoding="utf-8")
+    first = [i["key"] for i in research.build_queue(tmp_path, []) if i["type"] == "find_person"]
+    rest = [i["key"] for i in research.build_queue(tmp_path, [], finished=set(first)) if i["type"] == "find_person"]
+    assert len(first) == 600 and len(rest) == 100 and not set(first) & set(rest)

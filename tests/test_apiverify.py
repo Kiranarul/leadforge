@@ -340,3 +340,38 @@ def test_apiverify_rotates_across_multiple_keys(tmp_path):
     assert "qev-key-one-111" not in raw and "qev-key-two-222" not in raw
     assert state.used(f1.name, kid=enrich.key_id("qev-key-one-111")) == 1
     assert state.used(f2.name, kid=enrich.key_id("qev-key-two-222")) == 2
+
+
+# ------------------------------------------------------------------ the best leads first
+def lead(first, last, domain, source, title="", status="unverified"):
+    return lf.make_row(email=f"{first}.{last}@{domain}".lower(), first=first, last=last, title=title, domain=domain, status=status, source=source)
+
+
+def test_published_then_it_people_then_guesses_and_stale_leads_last(tmp_path):
+    out = setup(tmp_path, [
+        lead("Al", "Guess", "aaa.com", "s; via=research; email=guessed:first.last"), lead("Ed", "Hunter", "hhh.com", "hunter"),
+        lead("Ida", "Tee", "aab.com", "s; email=guessed:first.last", "Head of IT"), lead("Pat", "Page", "zzz.com", "s; email=published; via=research"),
+        lead("Rae", "Port", "yyy.com", "s; email=reported; via=research"), lead("Old", "News", "ccc.com", "s; email=published; via=research; stale=2016", "CIO"),
+        lead("Gus", "Page", "zzz.com", "s; email=guessed:first.last")])
+    c = Fake(default=("valid", "accepted_email", False))
+    go(out, c)
+    assert [e.split("@")[0] for e in c.asked] == ["pat.page", "rae.port", "ida.tee", "ed.hunter", "al.guess", "gus.page", "old.news"]
+
+
+def test_known_accept_all_companies_are_settled_even_without_checks_left(tmp_path):
+    out = setup(tmp_path, [lead("Jane", "Doe", "zall.com", "s; email=published"), lead("Al", "Bee", "aaa.com", "s; email=published")])
+    state = av.State(out / av.STATE_FILE)
+    state.mark_accept_all("zall.com")
+    state.save()
+    counts, _ = go(out, Fake(stop_after=0))
+    assert counts["catchall"] == 1 and counts["not_reached"] == 1 and counts["checks"] == 0
+    assert [r["email"] for r in rows(out, "catchall.csv")] == ["jane.doe@zall.com"] and [r["email"] for r in rows(out, "people.csv")] == ["al.bee@aaa.com"]
+
+
+def test_a_dead_company_is_asked_once_and_a_wrong_address_is_kept_in_source(tmp_path):
+    out = setup(tmp_path, [lead("Jane", "Doe", "dead.com", "s; email=published"), lead("Al", "Bee", "dead.com", "s; email=guessed:first.last"), lead("Cy", "Dee", "ok.com", "s; email=published")])
+    c = Fake({"jane.doe@dead.com": ("invalid", "invalid_domain", False)})
+    go(out, c)
+    assert c.asked == ["jane.doe@dead.com", "cy.dee@ok.com"]
+    r = next(r for r in rows(out, "people.csv") if r["last"] == "Dee")
+    assert (r["email"], r["status"]) == ("", "invalid") and r["source"].endswith("tried=cy.dee@ok.com")

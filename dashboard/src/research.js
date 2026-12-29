@@ -232,6 +232,10 @@ export async function markHandled(env, body, t) {
   for (let i = 0; i < rows.length; i += 50) await env.DB.batch(rows.slice(i, i + 50));
   return { handled: rows.length };
 }
+// Finished work that is not due again: the refill leaves it out, so it takes no place on the list.
+export async function finished(env, t) {
+  return { keys: (await env.DB.prepare("SELECT key FROM research_items WHERE status = 'done' AND not_before > ?").bind(t).all()).results.map((x) => x.key) };
+}
 export async function companies(env) {
   return { companies: (await env.DB.prepare("SELECT domain, name, size, region, industry FROM prospects").all()).results };
 }

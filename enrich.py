@@ -55,6 +55,19 @@ DASHBOARD_KEY_MAP = {
 }
 
 
+# ------------------------------------------------------------------ what a lead is worth
+IT_RE = re.compile(r"\b(cio|ciso|cto)\b|chief (information|technology|digital|security|privacy)|information (technology|security|systems)|cyber|data protection|"
+                   r"(head|director|manager|vp|vice president|lead)\b[^|]{0,20}\btechnology", re.I)
+IT_WORD = re.compile(r"\bI\.?T\b\.?")
+NOT_IT = re.compile(r"marketing|digital health|medical director|professor|faculty|culture|innovation|business school|psychiatry|academy|ventures", re.I)
+STALE_RE = re.compile(r"; stale=(closed|20\d\d)")        # the company may have closed, or the evidence is this old
+
+
+def is_it(title: str) -> bool:
+    t = title or ""
+    return bool((IT_RE.search(t) or IT_WORD.search(t)) and not NOT_IT.search(t))
+
+
 def key_id(key: str) -> str:
     """Stable non-reversible fingerprint for per-key quota state (never stores plaintext)."""
     return hashlib.sha256((key or "").strip().encode("utf-8")).hexdigest()[:12]

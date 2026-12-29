@@ -9,11 +9,15 @@ Service used: QuickEmailVerification (free plan: 100 checks a day, API included;
 texts are never logged. More services can be added to CLIENTS; they are used in order, each
 until its daily allowance is spent.
 
-What is checked, in this order, each address once (out/verify-state.json remembers):
+What is checked, each address once (out/verify-state.json remembers): people.csv rows still
+`unverified` or `greylist`, and catchall.csv rows (the SMTP check files every Microsoft 365 domain
+there unprobed). The best leads go first, because the daily allowance is small:
 
-1. people.csv rows still `unverified`
-2. people.csv rows left `greylist` by the SMTP check
-3. catchall.csv rows (the SMTP check files every Microsoft 365 domain there unprobed)
+1. companies already known to accept everything (settled without spending a check)
+2. addresses that stand on a public page
+3. IT and security people
+4. everyone else, found addresses before guesses
+5. leads whose company may have closed, or whose evidence is old
 
 Credits are spent carefully: one answer of "accepts everything" settles the whole company
 (and is remembered for 90 days), a confirmed email format is tried first for the next person
@@ -33,7 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from enrich import ProviderStop, key_id, today
+from enrich import STALE_RE, ProviderStop, is_it, key_id, today
 
 STATE_FILE = "verify-state.json"
 QEV_URL = "https://api.quickemailverification.com/v1/verify"
@@ -271,9 +275,23 @@ class Item:
     cands: list
 
 
+def worth(lf, r: dict) -> tuple[int, int]:
+    """(turn, order within the turn): the lower, the sooner a check is spent on this lead."""
+    src = r.get("source") or ""
+    if STALE_RE.search(src):
+        return 3, 0
+    if "email=published" in src and "email=published-old" not in src:
+        return 0, 0
+    if "email=reported" in src:
+        return 0, 1
+    if is_it(r.get("title") or ""):
+        return 1, 0
+    return 2, 1 if lf.GUESSED_RE.search(src) else 0
+
+
 def plan(lf, people: list[dict], catchall: list[dict], state: State, opts: Options) -> list[tuple[str, list[Item]]]:
-    """Rows to ask about, grouped by company; companies with unverified rows first."""
-    groups: dict[str, list[Item]] = {}
+    """Rows to ask about, grouped by company and turn; a company can come back in a later turn."""
+    groups: dict[tuple[str, int], list[Item]] = {}
     sources = [(people, ("unverified", "greylist"))]
     if opts.catchall:
         sources.append((catchall, ("catchall",)))
@@ -291,15 +309,15 @@ def plan(lf, people: list[dict], catchall: list[dict], state: State, opts: Optio
             cands = [email]
             if m and r.get("first") and r.get("last"):
                 cands += [c for c in lf.permutations(r["first"], r["last"], domain, m.group(1)) if c != email]
-            groups.setdefault(domain, []).append(Item(r, kind, email, cands[:max(1, opts.max_candidates)]))
-    out = []
-    for domain, items in groups.items():
-        items.sort(key=lambda it: KIND_RANK[it.kind])
-        out.append((domain, items[:MAX_PER_DOMAIN]))
-    # Researched people first: the daily allowance is small and they are the best leads.
-    out.sort(key=lambda g: (0 if any("via=research" in (it.row.get("source") or "") and it.kind == "unverified" for it in g[1]) else 1,
-                            min(KIND_RANK[it.kind] for it in g[1]), g[0]))
-    return out
+            turn = -1 if state.accepts_all(domain) else worth(lf, r)[0]
+            groups.setdefault((domain, turn), []).append(Item(r, kind, email, cands[:max(1, opts.max_candidates)]))
+    order = []
+    for (domain, turn), items in groups.items():
+        items.sort(key=lambda it: (KIND_RANK[it.kind], worth(lf, it.row)))
+        researched = any("via=research" in (it.row.get("source") or "") for it in items)
+        order.append((turn, KIND_RANK[items[0].kind], worth(lf, items[0].row), not researched, domain, items if turn < 0 else items[:MAX_PER_DOMAIN]))
+    order.sort(key=lambda g: g[:5])
+    return [(g[4], g[5]) for g in order]
 
 
 def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log=print) -> Counter:
@@ -325,7 +343,7 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
     stops: list[str] = []
     checks = 0
     touched: list[dict] = []
-    log(f"API check: {sum(len(i) for _, i in groups)} row(s) pending across {len(groups)} compan(ies).")
+    log(f"API check: {sum(len(i) for _, i in groups)} row(s) pending across {len({d for d, _ in groups})} compan(ies).")
 
     def ask(email: str) -> Answer | None:
         """One check with the first service/key that still has allowance. None = nothing left to ask with."""
@@ -355,17 +373,19 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
             return a
         return None
 
-    def settle(it: Item, status: str | None, email: str | None = None) -> None:
-        if status and (it.row.get("status") != status or email is not None):
+    def settle(it: Item, status: str | None) -> None:
+        if status == "invalid":
+            lf.mark_invalid(it.row)
+        elif status:
             it.row["status"] = status
-            if email is not None:
-                it.row["email"] = email
         it.row["verified_at"] = lf.utc_now()
         state.mark_tried(it.email)
         touched.append(it.row)
         counts[it.row.get("status") or "unverified"] += 1
 
     halted = False
+    confirmed: dict[str, int] = {}                      # company -> position of the guess that was confirmed
+    closed: set[str] = set()                            # no mail server, or it would not say: not asked again in this run
     try:
         for n, (domain, items) in enumerate(groups, 1):
             if halted:
@@ -376,7 +396,10 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
                 for it in items:
                     settle(it, "catchall")
                 items = []
-            hit = None                                  # position of the guess that was confirmed
+            elif domain in closed:
+                counts["not_reached"] += len(items)
+                items = []
+            hit = confirmed.get(domain)
             unknowns = 0
             for pos, it in enumerate(items):
                 cands = list(it.cands)
@@ -391,7 +414,7 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
                         outcome = "catchall" if a.accept_all else "valid"
                         if outcome == "valid":
                             it.row["email"] = cand
-                            hit = it.cands.index(cand)
+                            hit = confirmed[domain] = it.cands.index(cand)
                     elif a.result == "invalid":
                         if a.reason in DEAD_REASONS:
                             outcome = "dead"
@@ -413,11 +436,12 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
                     for rest in items[pos:]:
                         settle(rest, None)
                     counts["no_mail_server"] += 1
+                    closed.add(domain)
                     break
                 if outcome == "valid":
                     settle(it, "valid")
                 elif outcome == "invalid":
-                    settle(it, "invalid", "")
+                    settle(it, "invalid")
                 elif outcome == "greylist":
                     settle(it, "greylist")
                 else:
@@ -425,6 +449,7 @@ def run(lf, out_dir: str | Path, clients: list, state: State, opts: Options, log
                     unknowns += 1
                     if unknowns >= DOMAIN_UNKNOWN_STOP:
                         counts["not_reached"] += len(items) - pos - 1
+                        closed.add(domain)
                         break
             delta = counts - before
             log(f"[{lf.dlabel(domain)}] " + (", ".join(f"{k}={v}" for k, v in sorted(delta.items())) or "nothing"))

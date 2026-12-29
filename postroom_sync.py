@@ -78,6 +78,8 @@ def _contacts(path, profiles, wanted, evidence):
             proven = "email=published" in (row.get("source") or "") or "via=research" in (row.get("source") or "")
             if row.get("status") != wanted or not (first or last) or "*" in first or "*" in last or not local or not domain or (mail_domain != domain and not proven):
                 continue
+            if "; stale=closed" in (row.get("source") or ""):        # the organisation has closed
+                continue
             if evidence == "published" and "email=published" not in (row.get("source") or ""):
                 continue
             profile = profiles.get(domain, {})

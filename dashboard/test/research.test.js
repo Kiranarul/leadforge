@@ -70,6 +70,12 @@ test("could-not-check comes back the same day, not-found waits 90 days", async (
   await R.queue(env, { items: [item(2)] }, T + 80 * 86400); assert.equal((await R.nextItems(env, s, { limit: 5 }, T + 80 * 86400)).items.some((x) => x.item_id === it[1].item_id), false);
   await R.queue(env, { items: [item(2)] }, T + 91 * 86400); assert.ok((await R.nextItems(env, s, { limit: 5 }, T + 91 * 86400)).items.some((x) => x.item_id === it[1].item_id));
 });
+test("finished work is reported until it is due again", async () => {
+  const { env, s } = await ready(3); const it = (await R.nextItems(env, s, { limit: 2 }, T)).items;
+  await R.submit(env, { results: [{ item_id: it[0].item_id, outcome: "not_found" }] }, T);
+  const key = (await env.DB.prepare("SELECT key FROM research_items WHERE id = ?").bind(it[0].item_id).first()).key;
+  assert.deepEqual((await R.finished(env, T + 60)).keys, [key]); assert.deepEqual((await R.finished(env, T + 91 * 86400)).keys, []);
+});
 test("refilling the list drops open work that is no longer needed and keeps the rest", async () => {
   const { env } = await ready(4);
   const r = await R.queue(env, { items: [item(1), item(2), { key: "x", type: "delete_everything", payload: {} }], finish_started: T + 10 }, T + 10);

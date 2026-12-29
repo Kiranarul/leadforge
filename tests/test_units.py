@@ -569,18 +569,17 @@ def test_verify_pending_updates_files_and_is_idempotent(tmp_path):
     v = ScriptedVerifier([rcpt] * 10)
     with cf.ThreadPoolExecutor(1) as pool:
         counts = lf.verify_pending(out, v, pool, dns_fn=lambda d: (mx[d], "p=reject"))
-    assert counts == {"valid": 1, "catchall": 1}
+    assert counts == {"valid": 1, "for_service": 1}      # Microsoft 365 is never asked from here
     people = _read(out / "people.csv")
-    assert [(r["email"], r["status"]) for r in people] == [("info@acme.com", "role"),
-                                                           ("jane.doe@acme.com", "valid")]
-    assert people[1]["verified_at"]
+    assert {(r["email"], r["status"]) for r in people} == {("info@acme.com", "role"), ("jane.doe@acme.com", "valid"), ("a.b@zed.io", "unverified")}
+    assert {r["first"]: bool(r["verified_at"]) for r in people if r["first"]} == {"Jane": True, "Al": False}
     assert [r["email"] for r in _read(out / "valid.csv")] == ["jane.doe@acme.com"]
-    assert [(r["email"], r["status"]) for r in _read(out / "catchall.csv")] == [("a.b@zed.io", "catchall")]
+    assert _read(out / "catchall.csv") == []
     new = {r["first"]: r["status"] for r in _read(out / lf.NEW_FILE) if r["first"]}
-    assert new == {"Jane": "valid", "Al": "catchall"}
+    assert new == {"Jane": "valid", "Al": "unverified"}
     before = {n: (out / n).read_bytes() for n in ("people.csv", "valid.csv", "catchall.csv", lf.NEW_FILE)}
     with cf.ThreadPoolExecutor(1) as pool:
-        assert lf.verify_pending(out, ScriptedVerifier([]), pool, dns_fn=lambda d: (mx[d], "")) == {}
+        assert lf.verify_pending(out, ScriptedVerifier([]), pool, dns_fn=lambda d: (mx[d], "")) == {"for_service": 1}
     assert before == {n: (out / n).read_bytes() for n in before}       # nothing pending: no rewrite
 
 
@@ -641,3 +640,37 @@ def test_dead_dns_server_is_skipped(monkeypatch):
 def test_verify_pending_cli_requires_smtp_path(tmp_path, monkeypatch):
     monkeypatch.delenv("SOCKS5_PROXY", raising=False)
     assert lf.main(["--verify-pending", "--out", str(tmp_path / "out")]) == 2
+
+
+# ---------------------------------------------------------------- a listed internet address
+@pytest.mark.parametrize("code, text, want", [
+    (550, "5.1.1 The email account that you tried to reach does not exist", "invalid"), (550, "5.1.1 User Unknown", "invalid"),
+    (550, "No such user here", "invalid"), (550, "Requested action not taken: mailbox unavailable", "invalid"), (550, "Invalid Recipient", "invalid"),
+    (550, "5.7.1 Service unavailable, client host [1.2.3.4] blocked using zen.spamhaus.org", "blocked"),
+    (550, "5.7.1 Message could not be accepted", "blocked"), (554, "5.4.1 Recipient address rejected: Access denied", "blocked"), (554, "", "blocked")])
+def test_only_a_plain_no_such_mailbox_makes_an_address_invalid(code, text, want):
+    assert lf.classify_rcpt(code, text) == want
+
+
+def test_on_a_blocklist_only_trusted_mail_systems_are_asked(tmp_path, capsys):
+    v = ScriptedVerifier([lambda a: [(a[0], "valid")]])
+    for _ in range(lf.LISTED_LIMIT):
+        assert not v.narrow
+        v._heard(554, b"Client host blocked, see https://check.spamhaus.org")
+    v._heard(250, b"spamhaus says hi")
+    assert v.narrow and capsys.readouterr().err.count("blocklist") == 1
+    lead = lambda d: lf.Lead(lf.make_row(email=f"j.doe@{d}", domain=d, status="unverified"), "people", [f"j.doe@{d}"], True)
+    a, b, c = lead("own.com"), lead("goog.com"), lead("ms.com")
+    with cf.ThreadPoolExecutor(1) as pool:
+        out = [v.verify_domain(x.row["domain"], [mx], [x], pool, time.monotonic() + 60) for x, mx in
+               ((a, "mail.own.com"), (b, "aspmx.l.google.com"), (c, "ms-com.mail.protection.outlook.com"))]
+    assert out == ["for_service", "catchall", "for_service"] and v.accepting == {"goog.com"}
+    assert [x.row["status"] for x in (a, b, c)] == ["unverified", "catchall", "unverified"] and not a.row["verified_at"]
+
+
+def test_an_invalid_address_stays_readable():
+    r = lf.make_row(email="j.doe@acme.com", status="unverified", source="p; email=published")
+    lf.mark_invalid(r)
+    assert (r["email"], r["status"], r["source"]) == ("", "invalid", "p; email=published; tried=j.doe@acme.com")
+    lf.mark_invalid(r)
+    assert r["source"].count("tried=") == 1
