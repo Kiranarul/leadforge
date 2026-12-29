@@ -658,6 +658,13 @@ export async function finderApi(req, env, url, helpers, { automated = false } = 
     }
     return H.json({ ai: !!env.AI, profile: (await H.kvGet(env, "finder_profile")) || {}, searches, sizes: SIZE_BANDS.map((k) => ({ k, label: SIZE_TEXT[k] })) });
   }
+  // Companies found by earlier searches that were never added to the list, best first.
+  if (p === "/api/finder/backlog" && m === "GET") {
+    const minFit = Math.min(5, Math.max(1, parseInt(url.searchParams.get("min_fit"), 10) || 4));
+    const r = await env.DB.prepare(`SELECT search_id, domain, size, fit, mail, status, locations FROM candidates c WHERE status = 'new' AND mail IS NOT NULL AND fit >= ?
+      AND NOT EXISTS (SELECT 1 FROM prospects p WHERE p.domain = c.domain) ORDER BY fit DESC, locations DESC, domain LIMIT 1500`).bind(minFit).all();
+    return H.json({ candidates: r.results });
+  }
   if (p === "/api/finder/plan" && m === "POST") return H.json(await plan(env, body, automated));
   const id = Number(body.id || url.searchParams.get("id")) || 0;
   const s = await getSearch(env, id);

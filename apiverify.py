@@ -285,7 +285,8 @@ def plan(lf, people: list[dict], catchall: list[dict], state: State, opts: Optio
             email = r["email"].strip().lower()
             if state.tried(email) and not opts.retry:
                 continue
-            domain = r["domain"].strip().lower()
+            # Staff mail can live on another domain than the website: the check is about the mail domain.
+            domain = email.rpartition("@")[2]
             m = lf.GUESSED_RE.search(r.get("source") or "")
             cands = [email]
             if m and r.get("first") and r.get("last"):
@@ -295,7 +296,9 @@ def plan(lf, people: list[dict], catchall: list[dict], state: State, opts: Optio
     for domain, items in groups.items():
         items.sort(key=lambda it: KIND_RANK[it.kind])
         out.append((domain, items[:MAX_PER_DOMAIN]))
-    out.sort(key=lambda g: (min(KIND_RANK[it.kind] for it in g[1]), g[0]))
+    # Researched people first: the daily allowance is small and they are the best leads.
+    out.sort(key=lambda g: (0 if any("via=research" in (it.row.get("source") or "") and it.kind == "unverified" for it in g[1]) else 1,
+                            min(KIND_RANK[it.kind] for it in g[1]), g[0]))
     return out
 
 

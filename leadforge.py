@@ -1840,8 +1840,8 @@ def pending_leads(rows: list[dict], retry: bool = False) -> dict[str, list[Lead]
             continue
         if r.get("verified_at") and not retry:
             continue                                  # tried before, server would not say
-        domain = r["domain"].strip().lower()
         email = r["email"].strip().lower()
+        domain = email.rpartition("@")[2]             # the mail server that is asked, not the website
         m = GUESSED_RE.search(r.get("source") or "")
         if m and r.get("first") and r.get("last"):
             cands = permutations(r["first"], r["last"], domain, m.group(1))

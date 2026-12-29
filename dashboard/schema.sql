@@ -56,3 +56,19 @@ CREATE TABLE IF NOT EXISTS prospects (
   domain TEXT PRIMARY KEY, search_id INTEGER, name TEXT, industry TEXT, region TEXT, added INTEGER, size TEXT
 );
 CREATE INDEX IF NOT EXISTS prospects_search ON prospects (search_id);
+-- Work list for the outside research assistant (src/research.js).
+CREATE TABLE IF NOT EXISTS research_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, type TEXT NOT NULL, priority INTEGER NOT NULL, payload TEXT NOT NULL,
+  status TEXT NOT NULL,                     -- open | leased | done
+  lease_until INTEGER NOT NULL DEFAULT 0, day TEXT, attempts INTEGER NOT NULL DEFAULT 0, not_before INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL, updated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS research_items_next ON research_items (status, priority, id);
+CREATE INDEX IF NOT EXISTS research_items_day ON research_items (day);
+CREATE TABLE IF NOT EXISTS research_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, outcome TEXT NOT NULL, data TEXT NOT NULL, created INTEGER NOT NULL,
+  handled INTEGER NOT NULL DEFAULT 0,       -- 0 = waiting for the workflow, else when it was merged
+  verdict TEXT, note TEXT
+);
+CREATE INDEX IF NOT EXISTS research_results_handled ON research_results (handled, id);
+CREATE INDEX IF NOT EXISTS research_results_item ON research_results (item_id);

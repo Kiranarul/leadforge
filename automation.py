@@ -162,6 +162,25 @@ def discover(session, region, max_add=DAILY_COMPANIES, profile=None):
     return added
 
 
+def add_backlog(session, room, profile):
+    """Companies found by earlier searches that fit this run's filters, best first."""
+    min_fit = int(profile.get("min_fit") or 4)
+    rows = session("backlog", params={"min_fit": min_fit})["candidates"]
+    wanted = rank_domains(rows, min_fit=min_fit, sizes=profile.get("sizes") or [], size_unknown=profile.get("size_unknown", True) is not False)
+    wanted = list(dict.fromkeys(wanted))[:max(0, room)]
+    search_of = {}
+    for row in rows:
+        search_of.setdefault(row["domain"], row["search_id"])
+    groups = {}
+    for domain in wanted:
+        groups.setdefault(search_of[domain], []).append(domain)
+    added = 0
+    for search_id, domains in groups.items():
+        added += session("add", {"id": search_id, "domains": domains})["added"]
+    print(f"Backlog added {added} companies found by earlier searches.")
+    return added
+
+
 def fetch_profile(http, url, schedule_id=""):
     params = {"id": schedule_id} if schedule_id else None
     response = http.get(f"{url}/api/automation/schedule", params=params, timeout=30, allow_redirects=False)
@@ -212,7 +231,13 @@ def main():
             except (RuntimeError, requests.RequestException, ValueError, KeyError) as error:
                 errors += 1
                 print(f"Finder warning for {region}: {error}", file=sys.stderr)
-        if errors == len(regions):
+        # Not enough new companies today: take the best ones that earlier searches found but never added.
+        if added_total < limit:
+            try:
+                added_total += add_backlog(call, limit - added_total, profile)
+            except (RuntimeError, requests.RequestException, ValueError, KeyError) as error:
+                print(f"Finder backlog warning: {error}", file=sys.stderr)
+        if errors == len(regions) and not added_total:
             return 1
     return 0
 

@@ -1,0 +1,75 @@
+name: research
+
+# Merges what the outside research assistant handed in, checks the new addresses, adds today's
+# contacts from the US register of healthcare providers and refills the work list.
+# Started by the LeadForge dashboard. The log is public: every step prints counts only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Same group as the harvest: both write the data repo, so they never run at the same time.
+concurrency:
+  group: leadforge
+  cancel-in-progress: false
+
+env:
+  LEADFORGE_MASK_DOMAINS: "1"
+  LEADFORGE_DASHBOARD_URL: ${{ vars.LEADFORGE_DASHBOARD_URL }}
+  FINDER_AUTOMATION_TOKEN: ${{ secrets.FINDER_AUTOMATION_TOKEN }}
+  POSTROOM_URL: ${{ vars.POSTROOM_URL }}
+  LEADFORGE_IMPORT_TOKEN: ${{ secrets.LEADFORGE_IMPORT_TOKEN }}
+
+jobs:
+  research:
+    if: ${{ vars.DATA_REPO != '' && vars.LEADFORGE_DASHBOARD_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO }}
+          ssh-key: ${{ secrets.DATA_REPO_SSH_KEY }}
+          path: data
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Merge the research results
+        id: merge
+        run: python research.py --out data/out --domains data/domains.txt --apply
+      - name: Add contacts from the US healthcare register
+        continue-on-error: true
+        run: python register.py --out data/out --target 500
+      - name: Check the new email addresses
+        continue-on-error: true
+        env:
+          QUICKEMAILVERIFICATION_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY }}
+          QUICKEMAILVERIFICATION_API_KEYS: ${{ secrets.QUICKEMAILVERIFICATION_API_KEYS }}
+        run: python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 15
+      - name: Save the work
+        working-directory: data
+        run: |
+          python ../research.py --out out --published
+          git config user.name "leadforge-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add out/ domains.txt
+          git diff --cached --quiet && exit 0
+          git commit -q -m "leadforge: research results and register contacts [skip ci]"
+          git pull --rebase --autostash
+          git push
+      - name: Tell the dashboard what was merged
+        run: python research.py --out data/out --confirm
+      - name: Refill the work list
+        run: python research.py --out data/out --queue
+      - name: Sync leads to Postroom CRM
+        if: ${{ vars.POSTROOM_URL != '' }}
+        env:
+          LEADFORGE_MAX_AGE_DAYS: ${{ vars.LEADFORGE_MAX_AGE_DAYS }}
+        run: python postroom_sync.py data/out/valid.csv

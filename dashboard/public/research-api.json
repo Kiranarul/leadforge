@@ -1,0 +1,269 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "LeadForge research work list",
+  "version": "1.0.0",
+  "description": "Two actions only: take the next work items and submit results. The key cannot read, change or delete leads, and cannot send anything."
+ },
+ "servers": [
+  {
+   "url": "/"
+  }
+ ],
+ "security": [
+  {
+   "key": []
+  }
+ ],
+ "paths": {
+  "/api/research/next": {
+   "get": {
+    "operationId": "getNextWorkItems",
+    "summary": "Get the next work items",
+    "description": "Each item is reserved for you for 3 hours. An empty list means: stop for today.",
+    "parameters": [
+     {
+      "name": "limit",
+      "in": "query",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 25,
+       "default": 10
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Work items",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "left_today": {
+           "type": "integer"
+          },
+          "message": {
+           "type": "string"
+          },
+          "items": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "item_id": {
+              "type": "integer"
+             },
+             "type": {
+              "type": "string",
+              "enum": [
+               "check_person",
+               "find_person",
+               "find_email_style",
+               "find_website",
+               "register_contact",
+               "find_companies"
+              ]
+             },
+             "organisation": {
+              "type": "string"
+             },
+             "website": {
+              "type": "string"
+             },
+             "place": {
+              "type": "string"
+             },
+             "person": {
+              "type": "object",
+              "properties": {
+               "name": {
+                "type": "string"
+               },
+               "title": {
+                "type": "string"
+               }
+              }
+             },
+             "search": {
+              "type": "string",
+              "description": "Only for find_companies: what to look for"
+             },
+             "want": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Wrong or replaced key"
+     }
+    }
+   }
+  },
+  "/api/research/results": {
+   "post": {
+    "operationId": "submitResults",
+    "summary": "Submit results",
+    "description": "Send up to 25 results at once. Each is accepted or rejected on its own; a rejected one says why, so correct it and send it again. Sending the same result twice is safe.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "results"
+        ],
+        "properties": {
+         "results": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+           "type": "object",
+           "required": [
+            "item_id",
+            "outcome"
+           ],
+           "properties": {
+            "item_id": {
+             "type": "integer"
+            },
+            "outcome": {
+             "type": "string",
+             "enum": [
+              "found",
+              "partial",
+              "not_found",
+              "deferred",
+              "needs_decision"
+             ],
+             "description": "deferred = could not check (rate limit, block, timeout, no time). It comes back later. Never use not_found for that."
+            },
+            "still_there": {
+             "type": "string",
+             "enum": [
+              "yes",
+              "no",
+              "unclear"
+             ],
+             "description": "Only for check_person"
+            },
+            "people": {
+             "type": "array",
+             "maxItems": 25,
+             "items": {
+              "type": "object",
+              "required": [
+               "name",
+               "page_link",
+               "exact_text"
+              ],
+              "properties": {
+               "name": {
+                "type": "string",
+                "description": "Full name as written on the page"
+               },
+               "title": {
+                "type": "string",
+                "description": "Job title exactly as written"
+               },
+               "page_link": {
+                "type": "string",
+                "description": "Full web address of the page that shows the name and job title"
+               },
+               "exact_text": {
+                "type": "string",
+                "description": "Text copied from that page"
+               },
+               "page_year": {
+                "type": "string",
+                "description": "Year of the page, or 'undated live page'"
+               },
+               "email": {
+                "type": "string",
+                "description": "Own work email exactly as published. Leave out if not published."
+               },
+               "email_page_link": {
+                "type": "string",
+                "description": "Page that shows the email. Leave out if it is the same as page_link."
+               },
+               "email_exact_text": {
+                "type": "string",
+                "description": "Text copied from that page. It must contain the email."
+               },
+               "email_page_year": {
+                "type": "string"
+               },
+               "organisation": {
+                "type": "string",
+                "description": "Only for find_companies: the organisation's name"
+               },
+               "website": {
+                "type": "string",
+                "description": "Only for find_companies: the organisation's website"
+               }
+              }
+             }
+            },
+            "website": {
+             "type": "string",
+             "description": "The organisation's current official website, when it is new or was not known"
+            },
+            "website_link": {
+             "type": "string",
+             "description": "Page that proves it"
+            },
+            "email_domain": {
+             "type": "string",
+             "description": "Staff email domain, when it differs from the website"
+            },
+            "organisation_status": {
+             "type": "string",
+             "description": "For example closed, merged with X, renamed"
+            },
+            "conflicts": {
+             "type": "string",
+             "description": "For needs_decision: what the sources disagree about, with links"
+            },
+            "notes": {
+             "type": "string",
+             "description": "For not_found: where you looked"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Per item: accepted, already_received, will_retry_later or rejected with errors"
+     },
+     "401": {
+      "description": "Wrong or replaced key"
+     },
+     "423": {
+      "description": "Paused by the owner"
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "key": {
+    "type": "http",
+    "scheme": "bearer"
+   }
+  }
+ }
+}

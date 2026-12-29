@@ -574,13 +574,15 @@ def run(lf, out_dir: str | Path, domains: list[str], opts: Options, hunter: Hunt
 # --------------------------------------------------------------------------
 # Merge into the CSVs
 # --------------------------------------------------------------------------
-def regress_pattern(lf, row: dict, pattern: str) -> bool:
-    """Re-guess a guessed row's email with a newly learned format. True when it changed."""
+def regress_pattern(lf, row: dict, pattern: str, mail_domain: str = "") -> bool:
+    """Re-guess a guessed row's email with a newly learned format. True when it changed.
+    `mail_domain`: staff addresses use another domain than the website."""
+    mail = mail_domain or row["domain"]
     src = row.get("source") or ""
     m = lf.GUESSED_RE.search(src)
-    if not m or m.group(1) == pattern or not row.get("first") or not row.get("last") or "*" in row["last"]:
+    if not m or (m.group(1) == pattern and (row.get("email") or "").endswith("@" + mail)) or not row.get("first") or not row.get("last") or "*" in row["last"]:
         return False
-    cands = lf.permutations(row["first"], row["last"], row["domain"], pattern)
+    cands = lf.permutations(row["first"], row["last"], mail, pattern)
     if not cands:
         return False
     row["source"] = src[:m.start()] + f"email=guessed:{pattern}" + src[m.end():]

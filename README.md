@@ -1012,3 +1012,17 @@ Ideas in rough priority order. None are built yet.
 5. **Better extraction**: per-site fixes for common CMS team-page layouts, measured against
    a small labelled sample.
 6. **Data retention**: delete rows older than a set age, to match a retention policy.
+
+## Research assistant and US register
+
+- **Research assistant** (`dashboard/src/research.js`, `research.py`): your own AI assistant takes work
+  items and hands in results with one limited key (Settings, Research assistant). The key cannot read,
+  change or delete leads. `research.py --apply` opens every link; an address counts as published only
+  when it stands on the page, and it still goes through the email check. Two staff addresses that agree
+  teach the company's format. Verified rows are never changed. `--queue` refills the work list and
+  leaves out Postroom opt-outs.
+- **published.csv**: accept-all companies where the person's own address is on a public page. Postroom
+  tags these contacts `published`, apart from the checked ones.
+- **US register** (`register.py`): decision-makers from the free NPPES NPI Registry, 500 new ones a day
+  in `register.csv`. Names, job titles and phone numbers, no email addresses.
+- The dashboard starts `.github/workflows/research.yml` when results wait, when the list runs low, and once a day.

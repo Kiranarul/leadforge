@@ -5,10 +5,12 @@
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 import { createInstall, redeemInstall } from "./agent-install.js";
 import { defaultSettings, normalizeSettings, nextAction, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
+import * as research from "./research.js";
 import { KEY_PROVIDERS, listKeysMasked, addKeys, updateKey, deleteKey, exportEnabledKeys } from "./keys.js";
 
 const GH = "https://api.github.com";
-const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv", "company-info.csv"];
+const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv", "company-info.csv",
+  "published.csv", "register.csv"];
 const DEFAULTS = { harvest_spd: 7, verify_spd: 15, job_test: 90, job_prepare: 60, job_publish: 90, job_setup: 75 };
 const AGENT_ONLINE_S = 60;
 const AGENT_LOST_S = 300;
@@ -60,13 +62,16 @@ export default {
       }
     }
     if (changed) await kvPut(env, "schedule", settings);
+    try { await startResearchRun(env, false); } catch (e) { console.error("research run", e.message); }
   },
 
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     try {
       if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
-      if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/")) {
+      if (url.pathname === "/api/research/next" || url.pathname === "/api/research/results") return await researchApi(req, env, url);
+      if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/") ||
+          url.pathname.startsWith("/api/automation/research/")) {
         if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
           throw new HttpError(401, "Automation token required");
         }
@@ -80,7 +85,13 @@ export default {
           return json({ keys: await exportEnabledKeys(env, kvGet, HttpError) });
         }
         const operation = url.pathname.split("/").pop();
-        const allowed = req.method === "GET" ? ["search"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
+        if (url.pathname.startsWith("/api/automation/research/")) {
+          const get = { results: research.unhandled, companies: research.companies }; const post = { queue: research.queue, handled: research.markHandled };
+          if (req.method === "GET" && Object.hasOwn(get, operation)) return json(await get[operation](env));
+          if (req.method === "POST" && Object.hasOwn(post, operation)) return json(await post[operation](env, await req.json().catch(() => ({})), now()));
+          throw new HttpError(404, "Not found");
+        }
+        const allowed = req.method === "GET" ? ["search", "backlog"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
         if (!allowed.includes(operation)) throw new HttpError(404, "Not found");
         url.pathname = `/api/finder/${operation}`;
         return await finderApi(req, env, url, helpers, { automated: true });
@@ -103,6 +114,37 @@ export default {
     }
   },
 };
+
+// ---------------------------------------------------------------- research assistant
+// Its key opens these two addresses and nothing else.
+async function researchApi(req, env, url) {
+  const s = await research.authorized(env, req.headers.get("authorization"));
+  if (!s) throw new HttpError(401, "Wrong or replaced key");
+  if (url.pathname === "/api/research/next") {
+    if (req.method !== "GET" && req.method !== "POST") throw new HttpError(405, "Use GET");
+    const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+    return json(await research.nextItems(env, s, url.searchParams.get("limit") || body.limit, now()));
+  }
+  if (req.method !== "POST") throw new HttpError(405, "Use POST");
+  if (!s.enabled) throw new HttpError(423, "Paused by the owner");
+  if (Number(req.headers.get("content-length") || 0) > 400_000) throw new HttpError(413, "Send fewer results at once");
+  const body = await req.json().catch(() => null);
+  if (!body) throw new HttpError(400, "Send JSON");
+  return json(await research.submit(env, body, now()));
+}
+async function startResearchRun(env, force) {
+  if (!env.GH_RUN_TOKEN || !(force || await research.dueForRun(env, now()))) return false;
+  if ((await listRuns(env, 5)).some((r) => r.status !== "completed")) { if (force) throw new HttpError(409, "Another cloud run is busy. Try again when it is done."); return false; }
+  const job = await activeJob(env);
+  if (job && job.kind === "verify") { if (force) throw new HttpError(409, "An email check is running on the PC. Try again when it is done."); return false; }
+  await research.markDispatched(env, now());
+  await syncRunner(env);
+  await gh(env.GH_RUN_TOKEN, `/repos/${env.RUN_REPO}/actions/workflows/research.yml/dispatches`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ref: env.RUN_BRANCH }),
+  });
+  await addEvent(env, "Research run started: merge results, find register contacts, refill the work list");
+  return true;
+}
 
 // ---------------------------------------------------------------- auth
 async function sha256(s) { return new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(s))); }
@@ -248,11 +290,11 @@ async function dataStats(env, force = false) {
   const cached = await kvGet(env, "stats");
   let sha = headMemo.sha;
   if (force || !sha || Date.now() - headMemo.at > 8000) { sha = await dataHead(env); headMemo = { sha, at: Date.now() }; }
-  if (!force && cached && cached.sha === sha && cached.v === 4) return cached;
+  if (!force && cached && cached.sha === sha && cached.v === 5) return cached;
 
   const names = ["domains.txt", "out/done.txt", "out/people.csv", "out/valid.csv", "out/catchall.csv", "out/review.csv", "out/new-leads.csv",
-    "out/company.csv", "out/unbound.csv", "out/company-info.csv"];
-  const [domainsTxt, doneTxt, people, valid, catchall, review, newLeads, company, unbound, companyInfo] = await Promise.all(names.map((p) => dataRaw(env, p, sha)));
+    "out/company.csv", "out/unbound.csv", "out/company-info.csv", "out/published.csv", "out/register.csv"];
+  const [domainsTxt, doneTxt, people, valid, catchall, review, newLeads, company, unbound, companyInfo, published, register] = await Promise.all(names.map((p) => dataRaw(env, p, sha)));
   const { set: domains, invalid } = parseDomains(domainsTxt);
   const done = new Set((doneTxt || "").split("\n").map((s) => s.trim().toLowerCase()).filter(Boolean));
   let pending = 0;
@@ -282,11 +324,12 @@ async function dataStats(env, force = false) {
   const commits = (await cr.json()).map((c) => ({ sha: c.sha.slice(0, 7), msg: c.commit.message.split("\n")[0].slice(0, 90), ts: iso(c.commit.committer.date) }));
 
   const stats = {
-    v: 4, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
+    v: 5, sha, at: now(), domains: domains.size, invalid_lines: invalid, done: done.size, pending_domains: pending,
     people_status: byStatus, to_verify_rows: toVerify, to_verify_domains: vdom.size, tried_inconclusive: tried,
     files: { "people.csv": Math.max(0, rows.length - 1), "valid.csv": countRows(valid), "catchall.csv": countRows(catchall),
       "review.csv": countRows(review), "new-leads.csv": countRows(newLeads),
-      "company.csv": countRows(company), "unbound.csv": countRows(unbound), "company-info.csv": countRows(companyInfo) },
+      "company.csv": countRows(company), "unbound.csv": countRows(unbound), "company-info.csv": countRows(companyInfo),
+      "published.csv": countRows(published), "register.csv": countRows(register) },
     phone_tiers: tiers, company_phone_rows: companyPhones,
     sources, useful,
     commits,
@@ -853,6 +896,14 @@ async function api(req, env, url) {
   if (p === "/api/flow" && m === "POST") return json(await startFlow(env, body));
   if (p === "/api/flow/cancel" && m === "POST") return json(await cancelFlow(env));
   if (p === "/api/leads" && m === "GET") return json(await leads(env, url));
+  if (p === "/api/research" && m === "GET") return json(await research.overview(env, now()));
+  if (p === "/api/research" && m === "PUT") return json(await research.update(env, body, now()));
+  if (p === "/api/research/key" && m === "POST") {
+    const k = await research.createKey(env, now());
+    await addEvent(env, "New research assistant key created; the old one stopped working");
+    return json(k);
+  }
+  if (p === "/api/research/run" && m === "POST") return json({ started: await startResearchRun(env, true) });
   if (p === "/api/quota/refresh" && m === "POST") return json(await requestQuota(env));
   if (p === "/api/download" && m === "GET") return download(env, url);
   throw new HttpError(404, "Not found");

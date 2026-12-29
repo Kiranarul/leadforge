@@ -55,6 +55,15 @@ def verified_contacts(path):
     if company_file.exists():
         with company_file.open(encoding="utf-8-sig", newline="") as source:
             profiles = {r["domain"].strip().lower(): r for r in csv.DictReader(source) if r.get("domain")}
+    # published.csv: companies whose server accepts every address, so no check can confirm one, but
+    # the person's own address stands on a public page. Postroom keeps these in a separate group.
+    extra = path.with_name("published.csv")
+    yield from _contacts(path, profiles, "valid", "checked")
+    if extra != path and extra.exists():
+        yield from _contacts(extra, profiles, "catchall", "published")
+
+
+def _contacts(path, profiles, wanted, evidence):
     with path.open(encoding="utf-8-sig", newline="") as source:
         records = csv.DictReader(source)
         if not {"email", "domain", "status", "first", "last"}.issubset(records.fieldnames or []):
@@ -65,12 +74,16 @@ def verified_contacts(path):
             first = (row.get("first") or "").strip()
             last = (row.get("last") or "").strip()
             local, _, mail_domain = address.partition("@")
-            if row.get("status") != "valid" or not (first or last) or "*" in first or "*" in last or not local or not domain or mail_domain != domain:
+            # Staff mail on another domain than the website counts only when research proved it.
+            proven = "email=published" in (row.get("source") or "") or "via=research" in (row.get("source") or "")
+            if row.get("status") != wanted or not (first or last) or "*" in first or "*" in last or not local or not domain or (mail_domain != domain and not proven):
+                continue
+            if evidence == "published" and "email=published" not in (row.get("source") or ""):
                 continue
             profile = profiles.get(domain, {})
             source_date = (row.get("found_at") or row.get("verified_at") or profile.get("checked_at") or "").strip()[:30]
             company_source_date = (profile.get("checked_at") or source_date).strip()[:30]
-            yield {"source_domain": domain, "website": profile.get("website") or domain,
+            yield {"evidence": evidence, "source_domain": domain, "website": profile.get("website") or domain,
                    **{field: (profile.get(field) or "")[:300] for field in ("city", "state", "country", "address")},
                    "email": address, "first_name": first[:100], "last_name": last[:100],
                    "company": (row.get("company") or domain)[:150], "title": (row.get("title") or "")[:200],
@@ -86,7 +99,7 @@ def sync(path, origin, token, max_age_days=None, now=None):
         raise ValueError("Postroom requires an HTTPS origin and an import credential.")
     if max_age_days is not None and max_age_days <= 0:
         raise ValueError("max_age_days must be greater than zero.")
-    contacts = list({row["email"]: row for row in verified_contacts(path)}.values())
+    contacts = list({row["email"]: row for row in sorted(verified_contacts(path), key=lambda r: r["evidence"] == "checked")}.values())
     totals = dict(added=0, skipped=0, ignored=0, outdated=0, invalid=0, companies_created=0)
     cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=max_age_days)) if max_age_days else None
     with requests.Session() as client:

@@ -4,8 +4,9 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const FILES = [["valid.csv", "Valid"], ["new-leads.csv", "New this run"], ["catchall.csv", "Catch-all"], ["people.csv", "Everyone"], ["review.csv", "Review"],
-  ["company.csv", "Company lines"], ["unbound.csv", "Unbound numbers"], ["company-info.csv", "Company details"]];
+  ["published.csv", "Published"], ["register.csv", "US register"], ["company.csv", "Company lines"], ["unbound.csv", "Unbound numbers"], ["company-info.csv", "Company details"]];
 const INFO_COLS = ["domain", "name", "industry", "employees", "founded", "revenue", "city", "country", "phone", "linkedin", "website"];
+const REG_COLS = ["found_at", "first", "last", "title", "company", "phone", "type", "city", "state", "sites", "source_url"];
 const SHOW_COLS = ["email", "first", "last", "title", "company", "domain", "status", "confidence", "phone", "company_phone", "tier", "line_type", "whatsapp", "linkedin"];
 const MAX_PARALLEL = 10;
 const VIEWS = { overview: ["Overview", "Run and watch the whole pipeline"], find: ["Find companies", "Describe who you sell to; get real company domains, without duplicates"],
@@ -101,7 +102,7 @@ function setView() {
   if (name === "find") loadFinder();
   if (name === "domains") loadDomains();
   if (name === "leads") loadLeads(true);
-  if (name === "settings") loadSettings();
+  if (name === "settings") { loadSettings(); loadResearch(); }
 }
 window.addEventListener("hashchange", setView);
 
@@ -254,6 +255,49 @@ $("#pcaCopy").addEventListener("click", async () => {
   try { await navigator.clipboard.writeText(install.command); toast("Copied. Paste it into the Start menu's Run box, Terminal or PowerShell on the PC."); }
   catch { toast("The browser blocked copying. Use the setup file instead.", true); }
 });
+
+// ------------------------------------------------------------------ research assistant
+let RS = null, resKey = "";
+const RES_TYPES = { check_person: "Check a contact", find_person: "Find the IT head", find_email_style: "Find staff emails", find_website: "Find the website", register_contact: "Register contact", find_companies: "New companies" };
+const RES_VERDICT = { waiting: "waiting to be merged", added: "added", updated: "updated", known: "already verified", refused: "refused: not on the page", nothing: "nothing found", look: "needs your look" };
+async function loadResearch() {
+  try { RS = await call("/api/research"); renderResearch(); } catch (e) { $("#resState").textContent = e.message; }
+}
+function renderResearch() {
+  if (!RS) return;
+  const left = Object.values(RS.waiting).reduce((a, b) => a + b, 0);
+  $("#resState").textContent = !RS.has_key ? "Not connected yet. Create a key to start." :
+    `${RS.enabled ? "On" : "Paused"} · ${RS.last_seen ? "last seen " + when(RS.last_seen) : "has not connected yet"} · ${num(RS.given_today)} of ${num(RS.daily)} items handed out today · ${num(left)} waiting`;
+  $("#resToggle").textContent = RS.enabled ? "Pause" : "Turn on";
+  $("#resToggle").classList.toggle("hidden", !RS.has_key);
+  $("#resKey span").textContent = RS.has_key ? "Replace key" : "Create key";
+  $("#resNew").classList.toggle("hidden", !resKey);
+  if (document.activeElement !== $("#resDaily")) $("#resDaily").value = RS.daily;
+  const o = RS.outcomes, v = RS.verdicts;
+  fill($("#resCounts"), kpi((o.found || 0) + (o.partial || 0), "found, last 7 days", "#34d399"), kpi(v.added || 0, "added after checking", "#22d3ee"),
+    kpi(v.refused || 0, "refused", "#f87171"), kpi(v.look || 0, "need your look", "#f59e0b"), kpi(o.not_found || 0, "not public", "#64748b"), kpi(v.waiting || 0, "waiting to be merged", "#818cf8"));
+  fill($("#resList"), ...RS.recent.map((x) => el("li", {},
+    el("span", { text: `${x.organisation || "?"}: ${x.people.length ? x.people.map((p) => [p.name, p.title, p.email].filter(Boolean).join(", ")).join(" · ") : x.note || "nothing found"}` }),
+    el("span", { class: "muted small", text: `${RES_TYPES[x.type] || x.type} · ${RES_VERDICT[x.verdict] || x.verdict} · ${when(x.created)}` }))));
+  if (!RS.recent.length) fill($("#resList"), el("li", { class: "muted", text: "No results yet." }));
+}
+const copyText = async (t, msg) => { try { await navigator.clipboard.writeText(t); toast(msg); } catch { toast("The browser blocked copying.", true); } };
+const resSetup = () => [`Please create a custom connector named "LeadForge" for my own app.`, `Its description is an OpenAPI file: ${location.origin}/research-api.json`, `Its base address is ${location.origin}`,
+  "It has two actions: get the next work items, and submit results.", "Sign-in is an API key sent as \"Authorization: Bearer <key>\". Ask me for the key with your secure credential prompt. Never ask for it in this chat.",
+  "When it is connected, test it by asking for 1 item, tell me what you see, and wait for my job message."].join("\n");
+$("#resKey").addEventListener("click", (e) => {
+  if (RS && RS.has_key && !confirm("The current key stops working at once. Create a new one?")) return;
+  act(e.currentTarget, async () => { resKey = (await call("/api/research/key", { method: "POST" })).key; await loadResearch(); });
+});
+$("#resHide").addEventListener("click", () => { resKey = ""; renderResearch(); });
+$("#resCopyKey").addEventListener("click", () => copyText(resKey, "Key copied. Paste it into the assistant's secure prompt."));
+$("#resCopySetup").addEventListener("click", () => copyText(resSetup(), "Copied. Paste it into the assistant's chat."));
+$("#resJob").addEventListener("click", async () => {
+  try { const r = await fetch("/research-job.txt"); if (!r.ok) throw new Error(); await copyText(await r.text(), "Copied. Paste it into the assistant's chat once it is connected."); } catch { toast("Could not load the job message.", true); }
+});
+$("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
+$("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value) } }); renderResearch(); }, "Saved."));
+$("#resRun").addEventListener("click", (e) => act(e.currentTarget, async () => { await call("/api/research/run", { method: "POST" }); }, "Started. It takes a few minutes."));
 
 // ------------------------------------------------------------------ loading
 async function load() {
@@ -515,7 +559,7 @@ async function loadLeads(force = false) {
   } catch (e) { $("#leadsMeta").textContent = e.message; }
 }
 function renderLeads(r) {
-  const idx = (r.file === "company-info.csv" ? INFO_COLS : SHOW_COLS).map((c) => r.header.indexOf(c)).filter((i) => i >= 0);
+  const idx = (r.file === "company-info.csv" ? INFO_COLS : r.file === "register.csv" ? REG_COLS : SHOW_COLS).map((c) => r.header.indexOf(c)).filter((i) => i >= 0);
   const cols = idx.length ? idx : r.header.map((_, i) => i);
   const si = r.header.indexOf("status"), di = r.header.indexOf("domain"), ti = r.header.indexOf("title");
   const thead = el("thead", {}, el("tr", {}, ...cols.map((i) => el("th", { text: r.header[i] })), el("th", { text: "segment" })));

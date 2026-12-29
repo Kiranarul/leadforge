@@ -286,6 +286,36 @@
       <div class="card">
         <div class="card-h wrap">
           <div>
+            <h2><i data-icon="target"></i>Research assistant</h2>
+            <div id="resState" class="muted small"></div>
+          </div>
+          <div class="row gap wrap">
+            <button id="resToggle" type="button" class="btn"></button>
+            <button id="resKey" type="button" class="btn primary"><i data-icon="key"></i><span>Create key</span></button>
+          </div>
+        </div>
+        <p class="muted small pca-what">Your own AI assistant (such as Muse) collects work here, researches it on public web pages and hands the results back. Its key can do only that: it cannot read, change or delete leads, or send anything. LeadForge opens every link and checks every address before it counts.</p>
+        <div id="resNew" class="pca-steps hidden">
+          <p class="small"><b>Copy this key now. It is shown only once.</b> Enter it in the assistant's secure key prompt, never in its chat.</p>
+          <div class="row gap wrap">
+            <button id="resCopyKey" type="button" class="btn primary">Copy key</button>
+            <button id="resCopySetup" type="button" class="btn">Copy connection message</button>
+            <button id="resHide" type="button" class="btn ghost">Done</button>
+          </div>
+        </div>
+        <div class="controls">
+          <label>Items a day <input id="resDaily" type="number" min="5" max="500" value="100"></label>
+          <button id="resSave" type="button" class="btn"><i data-icon="save"></i>Save</button>
+          <button id="resJob" type="button" class="btn">Copy job message</button>
+          <button id="resRun" type="button" class="btn ghost">Merge results now</button>
+        </div>
+        <div id="resCounts" class="kpis"></div>
+        <ul id="resList" class="list tall"></ul>
+      </div>
+
+      <div class="card">
+        <div class="card-h wrap">
+          <div>
             <h2><i data-icon="key"></i>API keys</h2>
             <div class="muted small">Add as many keys per provider as you have. Keys are encrypted at rest, never shown again in full, and LeadForge rotates automatically to the next key when one runs out.</div>
           </div>

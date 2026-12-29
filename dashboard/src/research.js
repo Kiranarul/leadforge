@@ -1,0 +1,207 @@
+// Work list for an outside research assistant.
+//
+// The assistant holds one limited key. With it, it can only take the next work items and hand in
+// results. It cannot read leads, change them, send anything or see any other part of the dashboard.
+// Results wait here until the "research" workflow has opened the links and merged what holds up.
+const KEY = "research";
+export const TYPES = ["check_person", "find_person", "find_email_style", "find_website", "register_contact", "find_companies"];
+export const OUTCOMES = ["found", "partial", "not_found", "deferred", "needs_decision"];
+export const LEASE_S = 3 * 3600;
+export const MAX_NEXT = 25;
+const RETRY_DEFERRED_S = 6 * 3600;
+const MAX_ATTEMPTS = 5;
+const AGAIN_S = { not_found: 90 * 86400, found: 180 * 86400, partial: 120 * 86400, needs_decision: 180 * 86400, deferred: 30 * 86400 };
+const DISPATCH_GAP_S = 3600;
+
+const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+const sha = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
+// The working day is counted in India time, like the schedule.
+export const dayOf = (t) => new Date((t + 19800) * 1000).toISOString().slice(0, 10);
+const text = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+
+export async function settings(env) {
+  const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
+  return { enabled: false, daily: 100, hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, ...(row ? JSON.parse(row.v) : {}) };
+}
+async function save(env, s, t) {
+  await env.DB.prepare("INSERT INTO kv (k, v, updated) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated")
+    .bind(KEY, JSON.stringify(s), t).run();
+}
+
+// One field only, so a request that read the settings earlier cannot undo a newer change.
+const patch = (env, field, value) => env.DB.prepare("UPDATE kv SET v = json_set(v, ?, ?) WHERE k = ?").bind(`$.${field}`, value, KEY).run();
+
+// ---------------------------------------------------------------- key
+export async function createKey(env, t) {
+  const key = "lfr_" + hex(crypto.getRandomValues(new Uint8Array(24)));
+  const s = await settings(env);
+  await save(env, { ...s, hash: await sha(key), key_created: t, enabled: true }, t);
+  return { key };                       // shown once; only its hash is stored
+}
+export async function authorized(env, header) {
+  const m = String(header || "").match(/^Bearer (lfr_[0-9a-f]{48})$/);
+  if (!m) return null;
+  const s = await settings(env);
+  if (!s.hash) return null;
+  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s.hash);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ (b[i] || 0);
+  return diff === 0 ? s : null;
+}
+
+// ---------------------------------------------------------------- handing out work
+async function issuedToday(env, t) {
+  return (await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE day = ?").bind(dayOf(t)).first()).n;
+}
+export async function nextItems(env, s, limit, t) {
+  if (t - (s.last_seen || 0) > 300) await patch(env, "last_seen", t);
+  if (!s.enabled) return { items: [], left_today: 0, message: "Paused by the owner. Stop for today." };
+  const left = Math.max(0, s.daily - await issuedToday(env, t));
+  const n = Math.min(int(limit, 1, MAX_NEXT, 10), left);
+  if (!n) return { items: [], left_today: 0, message: "Today's amount is done. Stop for today." };
+  const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?
+    WHERE id IN (SELECT id FROM research_items WHERE (status = 'open' AND not_before <= ?) OR (status = 'leased' AND lease_until < ?)
+      ORDER BY priority, id LIMIT ?) RETURNING id, type, payload`).bind(t + LEASE_S, dayOf(t), t, t, t, n).all();
+  const items = r.results.sort((a, b) => a.id - b.id).map((x) => ({ item_id: x.id, type: x.type, ...JSON.parse(x.payload) }));
+  return { items, left_today: Math.max(0, left - items.length), message: items.length ? "" : "No work is waiting. Stop for today." };
+}
+
+// ---------------------------------------------------------------- taking results
+const EMAIL_RE = /^[a-z0-9][a-z0-9._%+'-]{0,63}@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
+const LINK_RE = /^https?:\/\/[^\s/$.?#][^\s]{3,1500}$/i;
+const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
+
+function cleanPerson(p, errors, where) {
+  const o = {
+    name: text(p.name, 120), title: text(p.title, 200), organisation: text(p.organisation, 160), website: text(p.website, 200),
+    page_link: text(p.page_link, 1500), exact_text: text(p.exact_text, 600), page_year: text(p.page_year, 20),
+    email: text(p.email, 200).toLowerCase(), email_page_link: text(p.email_page_link, 1500) || text(p.page_link, 1500),
+    email_exact_text: text(p.email_exact_text, 600) || text(p.exact_text, 600), email_page_year: text(p.email_page_year, 20) || text(p.page_year, 20),
+  };
+  if (/^(not[ _]?found|none|n\/a|-|—)$/i.test(o.email)) o.email = "";
+  if (!o.name) errors.push(`${where}: name is missing`);
+  if (!LINK_RE.test(o.page_link)) errors.push(`${where}: page_link must be a full web address`);
+  if (o.email) {
+    if (!EMAIL_RE.test(o.email)) errors.push(`${where}: "${o.email}" is not an email address`);
+    else if (!LINK_RE.test(o.email_page_link)) errors.push(`${where}: email_page_link must be a full web address`);
+    else if (!o.email_exact_text.toLowerCase().includes(o.email)) errors.push(`${where}: email_exact_text must contain the email exactly as published`);
+  }
+  return o;
+}
+export function cleanResult(raw) {
+  const errors = [];
+  const outcome = text(raw && raw.outcome, 20).toLowerCase();
+  if (!OUTCOMES.includes(outcome)) errors.push(`outcome must be one of: ${OUTCOMES.join(", ")}`);
+  const r = {
+    outcome, still_there: ["yes", "no", "unclear"].includes(text(raw.still_there, 10).toLowerCase()) ? text(raw.still_there, 10).toLowerCase() : "",
+    website: text(raw.website, 200), website_link: text(raw.website_link, 1500), email_domain: text(raw.email_domain, 200).toLowerCase(),
+    organisation_status: text(raw.organisation_status, 200), conflicts: text(raw.conflicts, 1200), notes: text(raw.notes, 1200),
+    people: list(raw.people, 25).map((p, i) => cleanPerson(p || {}, errors, `people[${i}]`)),
+  };
+  if (["found", "partial"].includes(outcome) && !r.people.length && !r.website && !r.still_there) errors.push("found or partial needs people, a website or still_there");
+  if (outcome === "needs_decision" && !r.conflicts && !r.notes) errors.push("needs_decision needs conflicts or notes");
+  return { result: r, errors };
+}
+export async function submit(env, body, t) {
+  const raws = Array.isArray(body && body.results) ? body.results.slice(0, MAX_NEXT) : [body || {}];
+  const ids = raws.map((x) => parseInt(x && x.item_id, 10)).filter(Number.isFinite);
+  const known = new Map((await env.DB.prepare("SELECT id, status, attempts FROM research_items WHERE id IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify(ids)).all()).results.map((x) => [x.id, x]));
+  const out = []; const writes = [];
+  for (const raw of raws) {
+    const id = parseInt(raw && raw.item_id, 10);
+    const item = known.get(id);
+    if (!item) { out.push({ item_id: raw && raw.item_id, status: "rejected", errors: ["unknown item_id"] }); continue; }
+    // A network retry of something already handed in must not count twice.
+    if (item.status === "done") { out.push({ item_id: id, status: "already_received" }); continue; }
+    if (item.status !== "leased") { out.push({ item_id: id, status: "rejected", errors: ["this item was not handed out"] }); continue; }
+    const { result, errors } = cleanResult(raw);
+    if (errors.length) { out.push({ item_id: id, status: "rejected", errors: errors.slice(0, 8) }); continue; }
+    item.status = "done";
+    if (result.outcome === "deferred" && item.attempts < MAX_ATTEMPTS) {
+      writes.push(env.DB.prepare("UPDATE research_items SET status = 'open', not_before = ?, updated = ? WHERE id = ?").bind(t + RETRY_DEFERRED_S, t, id));
+      out.push({ item_id: id, status: "will_retry_later" });
+      continue;
+    }
+    writes.push(
+      env.DB.prepare("INSERT INTO research_results (item_id, outcome, data, created, handled) SELECT ?, ?, ?, ?, 0 FROM research_items WHERE id = ? AND status = 'leased'").bind(id, result.outcome, JSON.stringify(result), t, id),
+      env.DB.prepare("UPDATE research_items SET status = 'done', not_before = ?, updated = ? WHERE id = ?").bind(t + AGAIN_S[result.outcome], t, id));
+    out.push({ item_id: id, status: "accepted" });
+  }
+  if (writes.length) await env.DB.batch(writes);
+  return { results: out, accepted: out.filter((x) => x.status === "accepted").length, rejected: out.filter((x) => x.status === "rejected").length };
+}
+
+// ---------------------------------------------------------------- the workflow's side
+export async function queue(env, body, t) {
+  const items = list(body.items, 500).filter((x) => x && TYPES.includes(x.type) && typeof x.key === "string" && x.key && x.payload);
+  const st = env.DB.prepare(`INSERT INTO research_items (key, type, priority, payload, status, attempts, not_before, created, updated) VALUES (?, ?, ?, ?, 'open', 0, 0, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET type = excluded.type, priority = excluded.priority, payload = excluded.payload, updated = excluded.updated,
+      attempts = CASE WHEN status = 'done' AND not_before <= excluded.updated THEN 0 ELSE attempts END,
+      status = CASE WHEN status = 'done' AND not_before <= excluded.updated THEN 'open' ELSE status END`);
+  const rows = items.map((x) => st.bind(x.key.slice(0, 200), x.type, int(x.priority, 0, 1e9, 1e6), JSON.stringify(x.payload).slice(0, 4000), t, t));
+  for (let i = 0; i < rows.length; i += 50) await env.DB.batch(rows.slice(i, i + 50));
+  let removed = 0;
+  if (body.finish_started) {            // last page: drop open work that is no longer needed
+    removed = (await env.DB.prepare("DELETE FROM research_items WHERE status = 'open' AND updated < ? AND id NOT IN (SELECT item_id FROM research_results)")
+      .bind(int(body.finish_started, 0, 4e9, 0)).run()).meta.changes;
+  }
+  return { queued: items.length, removed, now: t };
+}
+export async function unhandled(env) {
+  const r = await env.DB.prepare(`SELECT r.id, r.outcome, r.data, r.created, i.type, i.payload FROM research_results r JOIN research_items i ON i.id = r.item_id
+    WHERE r.handled = 0 ORDER BY r.id LIMIT 300`).all();
+  return { results: r.results.map((x) => ({ id: x.id, type: x.type, created: x.created, item: JSON.parse(x.payload), result: JSON.parse(x.data) })) };
+}
+export async function markHandled(env, body, t) {
+  const st = env.DB.prepare("UPDATE research_results SET handled = ?, verdict = ?, note = ? WHERE id = ? AND handled = 0");
+  const rows = list(body.handled, 500).map((x) => st.bind(t, text(x.verdict, 20), text(x.note, 400), int(x.id, 0, 1e12, 0)));
+  for (let i = 0; i < rows.length; i += 50) await env.DB.batch(rows.slice(i, i + 50));
+  return { handled: rows.length };
+}
+export async function companies(env) {
+  return { companies: (await env.DB.prepare("SELECT domain, name, size, region, industry FROM prospects").all()).results };
+}
+
+// ---------------------------------------------------------------- the dashboard's side
+export async function overview(env, t) {
+  const s = await settings(env);
+  const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then((r) => r.results);
+  const [waiting, today, outcomes, verdicts, last] = await Promise.all([
+    q("SELECT type, COUNT(*) AS n FROM research_items WHERE status = 'open' GROUP BY type"), issuedToday(env, t),
+    q("SELECT outcome, COUNT(*) AS n FROM research_results WHERE created >= ? GROUP BY outcome", t - 7 * 86400),
+    q("SELECT CASE WHEN handled = 0 THEN 'waiting' ELSE verdict END AS v, COUNT(*) AS n FROM research_results WHERE created >= ? GROUP BY 1", t - 7 * 86400),
+    q(`SELECT r.id, r.outcome, r.data, r.created, r.handled, r.verdict, r.note, i.type, i.payload FROM research_results r JOIN research_items i ON i.id = r.item_id ORDER BY r.id DESC LIMIT 40`),
+  ]);
+  const map = (rows, k) => Object.fromEntries(rows.map((x) => [x[k], x.n]));
+  return {
+    enabled: s.enabled, daily: s.daily, has_key: !!s.hash, key_created: s.key_created, last_seen: s.last_seen, now: t,
+    waiting: map(waiting, "type"), given_today: today, outcomes: map(outcomes, "outcome"), verdicts: map(verdicts, "v"),
+    recent: last.map((x) => { const d = JSON.parse(x.data); const p = JSON.parse(x.payload);
+      return { id: x.id, type: x.type, outcome: x.outcome, created: x.created, verdict: x.handled ? x.verdict : "waiting", note: x.note || d.conflicts || d.notes || "",
+        organisation: p.organisation || p.search || "", people: d.people.slice(0, 5).map((y) => ({ name: y.name, title: y.title, email: y.email, link: y.email_page_link || y.page_link })) }; }),
+  };
+}
+export async function update(env, body, t) {
+  const s = await settings(env);
+  if (typeof body.enabled === "boolean") s.enabled = body.enabled;
+  if (body.daily != null) s.daily = int(body.daily, 5, 500, s.daily);
+  await save(env, s, t);
+  return overview(env, t);
+}
+
+// Start the workflow when results are waiting, when work runs low, or once a day.
+export async function dueForRun(env, t) {
+  const s = await settings(env);
+  if (t - (s.last_dispatch || 0) < DISPATCH_GAP_S) return false;
+  const w = await env.DB.prepare("SELECT COUNT(*) AS n, MAX(created) AS newest FROM research_results WHERE handled = 0").first();
+  if (w.n && (w.n >= 40 || t - w.newest > 900)) return true;
+  if (t - (s.last_dispatch || 0) > 20 * 3600) return true;
+  if (!s.enabled || t - (s.last_dispatch || 0) < 6 * 3600) return false;
+  return (await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND not_before <= ?").bind(t).first()).n < s.daily;
+}
+export async function markDispatched(env, t) {
+  await env.DB.prepare("INSERT OR IGNORE INTO kv (k, v, updated) VALUES (?, ?, ?)").bind(KEY, JSON.stringify(await settings(env)), t).run();
+  await patch(env, "last_dispatch", t);
+}
