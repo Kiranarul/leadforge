@@ -334,3 +334,14 @@ def test_finished_work_takes_no_place_on_the_list(tmp_path, monkeypatch):
     first = [i["key"] for i in research.build_queue(tmp_path, []) if i["type"] == "find_person"]
     rest = [i["key"] for i in research.build_queue(tmp_path, [], finished=set(first)) if i["type"] == "find_person"]
     assert len(first) == 600 and len(rest) == 100 and not set(first) & set(rest)
+
+
+def test_every_merged_result_is_confirmed_in_small_pages(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(research.Dashboard, "call", lambda self, name, body=None: sent.append((name, len(body["handled"]))) or {})
+    monkeypatch.setenv("LEADFORGE_DASHBOARD_URL", "https://dash.example")
+    monkeypatch.setenv("FINDER_AUTOMATION_TOKEN", "t")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    (tmp_path / research.PENDING_FILE).write_text("[" + ",".join(["{}"] * 900) + "]", encoding="utf-8")
+    assert research.main(["--out", str(tmp_path), "--confirm"]) == 0
+    assert sent == [("handled", 400), ("handled", 400), ("handled", 100)] and not (tmp_path / research.PENDING_FILE).exists()

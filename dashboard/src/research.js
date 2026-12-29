@@ -223,7 +223,7 @@ export async function queue(env, body, t) {
 }
 export async function unhandled(env) {
   const r = await env.DB.prepare(`SELECT r.id, r.outcome, r.data, r.created, i.type, i.payload FROM research_results r JOIN research_items i ON i.id = r.item_id
-    WHERE r.handled = 0 ORDER BY r.id LIMIT 300`).all();
+    WHERE r.handled = 0 ORDER BY r.id LIMIT 900`).all();
   return { results: r.results.map((x) => ({ id: x.id, type: x.type, created: x.created, item: JSON.parse(x.payload), result: JSON.parse(x.data) })) };
 }
 export async function markHandled(env, body, t) {

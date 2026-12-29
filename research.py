@@ -559,8 +559,8 @@ def main(argv=None) -> int:
               f"{c['not_on_page'] + c['email_not_on_page']} claim(s) refused, {added} new website(s).")
     if a.confirm and pending.exists():
         handled = json.loads(pending.read_text(encoding="utf-8"))
-        if handled:
-            dash.call("handled", {"handled": handled})
+        for i in range(0, len(handled), 400):            # the dashboard takes at most 500 at a time
+            dash.call("handled", {"handled": handled[i:i + 400]})
         pending.unlink()
     if a.queue:
         items = build_queue(out, dash.call("companies")["companies"], *ignored(), finished=set(dash.call("finished")["keys"]))
