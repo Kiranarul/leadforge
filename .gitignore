@@ -14,6 +14,8 @@ data/
 # Local PC agent config (dashboard URL + token file path) and Wrangler state.
 agent.config.json
 agent.log
+agent.log.1
+agent.pid
 dashboard/.wrangler/
 dashboard/node_modules/
 agent.err.log

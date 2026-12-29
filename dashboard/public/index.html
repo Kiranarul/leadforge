@@ -59,6 +59,15 @@
     <section id="view-overview" class="view">
       <div id="kpis" class="kpis"></div>
 
+      <div id="pcQueue" class="pcq hidden" role="status">
+        <div class="pcq-ic"><i data-icon="monitor"></i></div>
+        <div class="pcq-b"><b id="pcqTitle"></b><div id="pcqText" class="muted small"></div></div>
+        <div class="row gap wrap">
+          <button id="pcqBtn" type="button" class="btn primary"><i data-icon="play"></i><span></span></button>
+          <a id="pcqSetup" href="#settings" class="btn ghost">Set up PC agent</a>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-h">
           <div><h2>Pipeline</h2><div id="flowState" class="muted small"></div><div id="schedSummary" class="muted small"></div></div>
@@ -246,6 +255,32 @@
           </div>
         </div>
         <div id="schedRuns" class="sched-list"></div>
+      </div>
+
+      <div class="card" id="pcAgentCard">
+        <div class="card-h wrap">
+          <div>
+            <h2><i data-icon="monitor"></i>PC agent</h2>
+            <div id="pcaState" class="muted small"></div>
+          </div>
+          <div class="row gap wrap">
+            <button id="pcaStart" type="button" class="btn hidden"><i data-icon="play"></i>Start PC agent</button>
+            <button id="pcaInstall" type="button" class="btn primary"><i data-icon="download"></i>Install on this PC</button>
+          </div>
+        </div>
+        <p class="muted small pca-what">A small program that checks emails from your own Windows PC, with no daily limit. It starts when you sign in to Windows, updates itself, and only makes outgoing connections.</p>
+        <div id="pcaSteps" class="pca-steps hidden">
+          <ol>
+            <li>Download the setup file and open it on the PC. If Windows warns about it, choose <b>Run</b> (or <b>More info</b>, then <b>Run anyway</b>).</li>
+            <li>Sign in to GitHub if it asks. The lead data is private, so this PC needs access to it.</li>
+            <li>Leave the window open until it says <b>Done</b>. This page then shows the agent as online.</li>
+          </ol>
+          <div class="row gap wrap">
+            <button id="pcaDownload" type="button" class="btn primary"><i data-icon="download"></i>Download setup file</button>
+            <button id="pcaCopy" type="button" class="btn">Copy command instead</button>
+            <span id="pcaExpiry" class="muted small"></span>
+          </div>
+        </div>
       </div>
 
       <div class="card">

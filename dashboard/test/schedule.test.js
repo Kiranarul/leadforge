@@ -5,6 +5,7 @@ import {
   normalizeSettings,
   slotFor,
   isRunDue,
+  nextAction,
   automationProfile,
   dispatchRun,
 } from "../src/schedule.js";
@@ -113,4 +114,21 @@ test("dispatchRun routes all 4 run modes cleanly", async () => {
   const pcRes = await dispatchRun({ ...s, mode: "verify_pc_sync", retry: true, sync_postroom: false }, env, deps);
   assert.equal(pcRes, "Queued PC email check #42");
   assert.equal(dispatches[3].opts.sync_postroom, false);
+});
+
+test("a cloud run waits while the PC checks emails, then starts late instead of being skipped", () => {
+  const s = defaultSettings();
+  const due = Date.parse("2026-12-18T02:30:00Z");
+  const later = due + 30 * 60 * 1000;
+  assert.equal(nextAction(s.runs[0], due, false).action, "run");
+  assert.equal(nextAction(s.runs[0], due, true).action, "defer");
+  assert.equal(nextAction(s.runs[0], later, false).action, null);
+
+  s.runs[0].deferred = true;
+  const saved = normalizeSettings({ runs: [{ ...s.runs[0], deferred: false }] }, s).runs[0]; // saving Settings keeps it
+  assert.equal(saved.deferred, true);
+  assert.equal(nextAction(saved, later, true).action, "defer");
+  assert.equal(nextAction(saved, later, false).action, "run");
+  assert.equal(nextAction({ ...saved, enabled: false }, later, false).action, null);
+  assert.equal(nextAction({ ...s.runs[0], deferred: false, mode: "verify_pc_sync" }, due, true).action, "run");
 });

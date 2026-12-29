@@ -149,13 +149,111 @@ $("#saveDomainsBtn").addEventListener("click", (e) => act(e.currentTarget, async
   $("#domainsMsg").textContent = `Saved ${r.domains} domain(s)${r.invalid ? `, ${r.invalid} line(s) ignored (not a domain)` : ""}.`;
   await loadDomains(true);
 }, "Domain list saved."));
-["#maxDomains", "#batchSize", "#budget", "#retry"].forEach((s) => $(s).addEventListener("input", () => S && renderPipeline()));
+["#maxDomains", "#batchSize", "#budget", "#retry"].forEach((s) => $(s).addEventListener("input", () => { if (S) { renderPipeline(); renderPcQueue(); } }));
 $("#search").addEventListener("input", () => { clearTimeout($("#search").t); $("#search").t = setTimeout(() => loadLeads(true), 350); });
 $("#segSel").addEventListener("change", () => loadLeads(true));
 $("#dmOnly").addEventListener("change", () => loadLeads(true));
 $("#mobileOnly").addEventListener("change", () => loadLeads(true));
 $("#sizeSel").addEventListener("change", () => loadLeads(true));
 $("#downloadBtn").addEventListener("click", () => { window.location.href = `/api/download?file=${encodeURIComponent(leadsFile)}`; });
+
+// ------------------------------------------------------------------ PC agent: waiting work, start, install
+// This page runs in the cloud and cannot reach a PC that is offline. The start button opens the
+// leadforge-agent: link instead, which agent-setup.ps1 registered on the PC; Windows then starts the agent.
+const ON_WINDOWS = /Windows/.test(navigator.userAgent);
+const START_WAIT_S = 45;
+let startAsked = 0, install = null;
+function startAgent() {                       // call it directly in the click: browsers block it later
+  startAsked = nowS();
+  const a = el("a", { href: "leadforge-agent://start", class: "hidden" });
+  document.body.append(a); a.click(); a.remove();
+}
+const starting = () => !S.verify.agent.online && startAsked && nowS() - startAsked < START_WAIT_S;
+
+// What waits for the PC and what the button should do about it (null = nothing waits).
+function pcQueue() {
+  const v = S.verify, d = S.data, job = v.job, a = v.agent;
+  if (job && job.status === "running") return null;
+  const queued = !!job && job.status === "queued";
+  const emails = d ? d.to_verify_rows : 0;
+  if (!queued && !emails) return null;
+  const cloud = !!(S.harvest && S.harvest.active);
+  const what = queued && job.kind !== "verify" ? "A port 25 test is waiting" : emails ? `${num(emails)} email${emails === 1 ? " is" : "s are"} waiting to be checked` : "An email check is waiting";
+  const o = opts(), need = d ? 30 + d.to_verify_domains * S.learn.verify_spd : 0, cap = o.budget_minutes * 60 + 30;
+  const time = !d || !emails ? "" : need > cap ? `The first ${fmtDur(o.budget_minutes * 60)} now, the rest stays in the queue.` : `Takes about ${fmtDur(need)}.`;
+  const q = { title: what, text: "", btn: null, queueJob: !queued && !cloud, start: !a.online && ON_WINDOWS && !!a.launch, setup: !a.online };
+  if (a.online) {
+    if (cloud) q.text = queued ? "The PC starts when the GitHub run has finished." : "You can start the check when the GitHub run has finished.";
+    else if (queued) q.text = `${a.host || "The PC"} picks it up within a few seconds.`;
+    else { q.text = `${a.host || "The PC"} is ready. ${time}`; q.btn = "Check them now"; }
+    return q;
+  }
+  const seen = a.last_seen ? `The PC agent is offline (last seen ${when(a.last_seen)}).` : "No PC agent is connected yet.";
+  if (!a.launch) {                            // never installed, or an old copy without the start link
+    q.text = `${seen} Set it up once; after that this button can start it.`;
+    return q;
+  }
+  if (starting()) { q.text = "Starting the PC agent. If the browser asks, allow it to open."; q.busy = true; q.btn = "Starting…"; }
+  else if (!ON_WINDOWS) {
+    q.text = `${seen} Open this page on ${a.host || "your Windows PC"} to start it.`;
+    if (q.queueJob) q.btn = "Queue for when the PC is back";
+  } else {
+    q.text = startAsked && nowS() - startAsked < 600 ? `The agent did not come online. ${a.host ? `The button works only on ${a.host}. ` : ""}If this is that PC, set the agent up again.`
+      : `${seen} ${queued ? "" : time}`;
+    q.btn = queued || cloud ? "Start PC agent" : "Start PC agent & check now";
+  }
+  return q;
+}
+function renderPcQueue() {
+  const q = pcQueue();
+  $("#pcQueue").classList.toggle("hidden", !q);
+  if (!q) return;
+  $("#pcQueue").classList.toggle("off", !S.verify.agent.online);
+  $("#pcqTitle").textContent = q.title;
+  $("#pcqText").textContent = q.text;
+  $("#pcqBtn").classList.toggle("hidden", !q.btn);
+  $("#pcqBtn span").textContent = q.btn || "";
+  $("#pcqBtn").disabled = busy || !!q.busy;
+  $("#pcqSetup").classList.toggle("hidden", !q.setup);
+  $("#pcqSetup").classList.toggle("primary", !q.btn);
+  $("#pcqSetup").classList.toggle("ghost", !!q.btn);
+}
+$("#pcqBtn").addEventListener("click", (e) => {
+  const q = pcQueue();
+  if (!q || busy) return;
+  if (q.start) startAgent();
+  act(e.currentTarget, async () => { if (q.queueJob) await call("/api/verify", { method: "POST", body: opts() }); },
+    q.start ? "Starting the PC agent." : S.verify.agent.online ? "The PC starts checking within a few seconds." : "Queued. The check starts when the PC is back online.");
+});
+function renderPcAgent() {
+  const a = S.verify.agent;
+  $("#pcaState").textContent = a.online ? `Online${a.host ? " on " + a.host : ""} · version ${a.version || "?"}` : starting() ? "Starting…" :
+    a.last_seen ? `Offline${a.host ? " on " + a.host : ""} · last seen ${when(a.last_seen)}` : "Not installed yet.";
+  $("#pcaStart").classList.toggle("hidden", a.online || !a.launch || !ON_WINDOWS);
+  $("#pcaStart").disabled = !!starting();
+  $("#pcaInstall").lastChild.textContent = a.last_seen ? "Install or repair on this PC" : "Install on this PC";
+  if (install && nowS() >= install.expires) install = null;
+  $("#pcaSteps").classList.toggle("hidden", !install);
+  if (install) $("#pcaExpiry").textContent = `Works once, until ${clock(install.expires)}.`;
+}
+$("#pcaStart").addEventListener("click", () => { startAgent(); render(); load(); });
+$("#pcaInstall").addEventListener("click", (e) => {
+  if (!ON_WINDOWS) return toast("The PC agent runs on Windows. Open this page on the PC you want to use.", true);
+  act(e.currentTarget, async () => { install = await call("/api/agent-install", { method: "POST" }); });
+});
+$("#pcaDownload").addEventListener("click", () => {
+  if (!install) return;
+  const text = ["@echo off", "title LeadForge PC agent setup", install.command, "echo.", "pause", ""].join("\r\n");
+  const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
+  const a = el("a", { href: url, download: "LeadForge-Agent-Setup.cmd", class: "hidden" });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+});
+$("#pcaCopy").addEventListener("click", async () => {
+  if (!install) return;
+  try { await navigator.clipboard.writeText(install.command); toast("Copied. Paste it into the Start menu's Run box, Terminal or PowerShell on the PC."); }
+  catch { toast("The browser blocked copying. Use the setup file instead.", true); }
+});
 
 // ------------------------------------------------------------------ loading
 async function load() {
@@ -170,7 +268,7 @@ async function load() {
     if (!$("#app").classList.contains("hidden")) toast(e.message, true);
   }
   const active = S && ((S.harvest && S.harvest.active) || (S.verify.job && ["queued", "running"].includes(S.verify.job.status)) ||
-    (S.flow && ["harvesting", "verifying"].includes(S.flow.stage)) || quotaPending());
+    (S.flow && ["harvesting", "verifying"].includes(S.flow.stage)) || quotaPending() || starting());
   if (!$("#app").classList.contains("hidden")) timer = setTimeout(load, active ? 5000 : 20000);
 }
 async function loadDomains(force = false) {
@@ -196,6 +294,7 @@ function render() {
   $("#navLeads").textContent = d && d.files["valid.csv"] ? String(d.files["valid.csv"]) : "";
   applyDefaults();
   renderScheduleSummary();
+  renderPcQueue(); renderPcAgent();
   renderKpis(); renderPipeline(); renderQuota(); renderDomainStats(); renderHarvest(); renderVerify(); renderEvents(); renderCounts();
 }
 
@@ -364,7 +463,7 @@ function renderVerify() {
   $("#verifyBtn").disabled = !!active || !!(S.harvest && S.harvest.active);
   $("#selftestBtn").disabled = !!active;
   const parts = [];
-  if (!v.agent.online) parts.push(el("div", { class: "banner", text: "The PC agent is offline. On the PC, double-click start-agent.cmd in the leadforge folder and leave it running." }));
+  if (!v.agent.online) parts.push(el("div", { class: "banner", text: "The PC agent is offline. Start it with the button at the top of this page, or set it up in Settings." }));
   if (job) {
     const p = job.progress || {};
     parts.push(el("div", { class: "big-line", text: `${job.kind === "verify" ? "Email check" : "Port 25 test"} #${job.id}: ${job.status}${job.cancel && active ? " (cancelling)" : ""}` }));

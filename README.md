@@ -75,7 +75,7 @@ python -m pip install pytest && python -m pytest -q tests
 | `--apollo-max-lookups N` | With `--enrich`: Apollo company lookups per run, default and maximum 150 (LeadForge also stops at 500 a day). |
 | `--hunter-credits N`, `--hunter-max-searches N` | Hunter credits per calendar month (default 50, the free plan) and searches per run (default 50). |
 | `--api-reveals-per-domain N` | GetProspect / Lusha emails revealed per company, default 1, max 10. |
-| `--getprospect-reveals-per-month N`, `--lusha-reveals-per-month N` | Emails revealed per calendar month, default GetProspect 50 (its free plan), Lusha 20 (the other 20 of its 40 free credits pay for searches). Never above the live balance. |
+| `--getprospect-reveals-per-month N`, `--lusha-reveals-per-month N` | Emails revealed per calendar month, default GetProspect 50, Lusha 40 (their free plans). Never above the live balance. |
 | `--enrich-refresh-days N` | Search a company again after N days, default 90. |
 | `--quota` | Limits-only (added in 1.4.0, with the dashboard card): prints one `QUOTA_JSON {...}` line with each lead source's status (ready, used up, paused for today, no key, problem), what LeadForge used this month, what the tool says is left and the reset date. Uses free balance calls only (Hunter `/account`, GetProspect `/v2/credits`, Lusha `/v3/account/usage`), never searches or reveals, never saves state and never prints a key. The PC agent sends it to the dashboard. |
 
@@ -249,6 +249,15 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
   ETA, can cancel the run.
 * **Email check**: queues a job for the PC agent (`agent.py`), shows progress per domain,
   ETA and the live log, can cancel. A port-25 self-test button is included.
+* **Waiting for the PC**: whenever unchecked emails or a queued job wait for the PC agent, a bar at
+  the top of the overview says how many and offers one button. Agent online: **Check them now**.
+  Agent offline: **Start PC agent & check now**, which queues the check and opens
+  `leadforge-agent://start`; Windows then starts the agent. That works only in a browser on the PC
+  where the agent is set up; on another device the check is queued until the PC is back.
+* **Settings > PC agent**: **Install on this PC** gives a setup file (or a command) with a one-time
+  code. See [Set up the PC agent](#set-up-the-pc-agent).
+* A scheduled cloud run that comes up while the PC is checking emails waits and starts at the next
+  half hour, because both write the same files.
 * **Run full flow**: harvest, then the email check starts automatically when the run
   succeeds. The flow advances on every status poll (no cron).
 * **Lead sources & free limits** (overview page): one row per source (company websites,
@@ -276,7 +285,8 @@ Pieces:
 | Worker + static UI | `dashboard/src/index.js`, `dashboard/public/` | strict CSP, all lead data rendered as text |
 | Company finder | `dashboard/src/finder.js` | Workers AI binding `AI`, OSM, Wikidata, DoH MX checks |
 | State | Cloudflare D1 `leadforge-dashboard` (`dashboard/schema.sql`) | jobs, flows, events, learned timings, finder searches, candidates, prospects (domain → segment) |
-| PC agent | `agent.py` + `start-agent.cmd` | outbound HTTPS polling only; runs `verify-local.ps1`; one per PC |
+| PC agent | `agent.py`, `agent-setup.ps1`, `start-agent.cmd` | outbound HTTPS polling only; runs `verify-local.ps1`; one per PC |
+| Agent installer | `dashboard/public/install-agent.ps1`, `dashboard/src/agent-install.js` | public script without secrets + one-time install codes |
 
 Worker secrets (`wrangler secret put`): `DASH_PASSWORD`, `SESSION_SECRET`, `AGENT_TOKEN`,
 `GH_DATA_TOKEN` (Contents read/write on the data repo), `GH_RUN_TOKEN` (Actions read/write
@@ -288,6 +298,27 @@ lock login for 15 minutes. The agent reads its URL and token file path from
 Deploy: `cd dashboard && npx wrangler d1 create leadforge-dashboard` (put the id in
 `wrangler.jsonc`), `npx wrangler d1 execute leadforge-dashboard --remote --file schema.sql`,
 `npx wrangler deploy`, then set the secrets.
+
+### Set up the PC agent
+
+In the dashboard on the Windows PC: **Settings > PC agent > Install on this PC**, download the setup
+file and open it. It needs no administrator rights (Windows may ask when Git or Python 3.12 is
+missing and `winget` installs it). The installer:
+
+1. trades the one-time code for the agent token (`POST /api/agent-enroll`). A code is 192 random
+   bits, works once, ends after 15 minutes, and only its hash is stored;
+2. clones this repo and the private data repo into `%LOCALAPPDATA%\LeadForge` (GitHub asks for a
+   sign-in with access to the data repo), or updates the copy that is already registered;
+3. creates `.venv-leadforge` and `agent.config.json`, then runs `agent-setup.ps1`, which registers
+   the `leadforge-agent://start` link and a Startup shortcut for the current user and starts the agent.
+
+The start link passes nothing on to the agent, so all a web page can do with it is start the agent.
+The agent runs without a window (`agent.log` has its output), fast-forwards its own code at start and
+every 6 hours while idle (`"auto_update": false` in `agent.config.json` turns that off), and pulls the
+data repo before it reports limits. API keys saved in Settings are used automatically.
+
+`agent-setup.ps1` on its own registers an existing copy; `agent-setup.ps1 -Remove` stops the agent and
+removes the link and the shortcut.
 
 ## Pipeline
 
@@ -555,8 +586,10 @@ New rows have `source` values like `hunter:domain-search; email=hunter:92`,
 
 **Credit maths.** A free Hunter plan gives 50 company searches a month (up to 10 emails
 each). GetProspect's free plan gives 50 revealed emails a month and free searches
-(LeadForge does at most 10 a day and 250 a month, under its 300). Lusha's 40 credits cover about 20 companies a month (1
-search plus 1 reveal each); LeadForge does at most 5 Lusha searches a day and 20 a month.
+(LeadForge does at most 95 a day and 290 a month, under its 300). Lusha's 40 credits a month are
+followed by the live balance: a search that finds nobody is often free, so a fixed number of searches
+would leave credits unused. Safety caps: 40 Lusha searches a day, 100 a month, and 20 a month when the
+balance cannot be read.
 
 **Quota tracking.** Usage is counted per calendar month (UTC) in `out/enrich-state.json`
 in the private data repo, together with which companies were searched (searched again

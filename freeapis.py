@@ -203,8 +203,12 @@ class LushaApi(_Api):
     label = "Lusha"
     gap_s = LUSHA_GAP_S
     search_costs_credits = True
-    max_searches_per_day = 20           # daily limit is 100; monthly cap and live credits still bound usage
-    max_searches_per_month = 20         # 20 searches + 20 reveals = the 40 monthly credits
+    # The live credit balance is the real limit (run() stops at 0). A search that finds nobody is
+    # often free: in December 2026, 20 searches + 10 reveals used 11 credits, not 30, so a fixed cap
+    # of 20 searches left 29 credits to expire. These caps only bound a run that goes wrong.
+    max_searches_per_day = 40           # daily limit is 100 requests: a search plus its reveals
+    max_searches_per_month = 100
+    max_searches_without_balance = 20   # the balance could not be read: stay careful
 
     def __init__(self, *a, **kw) -> None:
         super().__init__(*a, **kw)
@@ -300,4 +304,4 @@ class LushaApi(_Api):
 
 
 CLIENTS = {"getprospect": GetProspectApi, "lusha": LushaApi}
-REVEALS_PER_MONTH = {"getprospect": 50, "lusha": 20}   # Lusha: the other 20 of 40 credits go to searches
+REVEALS_PER_MONTH = {"getprospect": 50, "lusha": 40}   # the free plans' credits; the live balance is checked too

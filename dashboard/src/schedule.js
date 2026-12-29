@@ -144,6 +144,7 @@ function normalizeRun(raw, idx, prevById) {
     max_age_days: clampInt(raw && raw.max_age_days, 0, 3650, 0),
     budget_minutes: clampInt(raw && raw.budget_minutes, 5, 600, base.budget_minutes),
     retry: !!(raw && raw.retry),
+    deferred: !!prev.deferred,
     last_slot: prev.last_slot || null,
     last_triggered: prev.last_triggered || null,
     last_status: prev.last_status || "",
@@ -205,6 +206,14 @@ export function isRunDue(run, ms) {
   const slot = slotFor(ms, run.timezone);
   const due = !!(run.enabled && Array.isArray(run.days) && run.days.includes(slot.day) && run.time === slot.time && run.last_slot !== slot.key);
   return { due, slot };
+}
+
+// What the 30-minute timer does with a run: "run", "defer" (the PC is writing the same files; try
+// again at the next tick) or null. A deferred run starts late instead of being skipped for the day.
+export function nextAction(run, ms, pcBusy) {
+  const { due, slot } = isRunDue(run, ms);
+  if (!due && !(run.enabled && run.deferred)) return { action: null, slot };
+  return { action: pcBusy && run.mode !== "verify_pc_sync" ? "defer" : "run", slot };
 }
 
 export function automationProfile(settings, scheduleId = "") {

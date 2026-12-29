@@ -5,3 +5,6 @@
   Referrer-Policy: no-referrer
   X-Robots-Tag: noindex, nofollow
   Cache-Control: no-cache
+
+/install-agent.ps1
+  Content-Type: text/plain; charset=utf-8

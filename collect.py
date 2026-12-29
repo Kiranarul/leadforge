@@ -246,6 +246,8 @@ def run(lf, out_dir, domains: list[str], opts: Options, tools: list, state, log=
                 continue
             kmonth_s = _count(ks["months"], month_key(), "searches")
             month_cap = getattr(t, "max_searches_per_month", None)
+            if t.credits is None:
+                month_cap = getattr(t, "max_searches_without_balance", month_cap)
             if month_cap is not None and kmonth_s["searches"] >= month_cap:
                 res.stops.append(f"{lbl}: monthly search cap ({month_cap}) reached; "
                                  "the rest waits for next month")

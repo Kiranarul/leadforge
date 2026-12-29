@@ -231,7 +231,7 @@ def lusha_person(pid, first, last, title, domain="acme.com", emails=True):
 def lusha_routes(people, remaining=39, daily_left=90, reveal=None):
     hdr = {"x-daily-requests-left": str(daily_left)}
     return {
-        L_USAGE: [R({"credits": {"total": 40, "used": 40 - remaining, "remaining": remaining},
+        L_USAGE: [R({"credits": {"total": 40, "used": 40 - (remaining or 0), "remaining": remaining},
                      "rateLimits": {"daily": {"remaining": daily_left}}}, headers=hdr)],
         L_SEARCH: [R({"results": people, "billing": {"creditsCharged": 1}}, headers=hdr)],
         L_ENRICH: [reveal or R({"results": [{"id": "l1", "firstName": "Jane", "lastName": "Doe", "emails": [
@@ -289,10 +289,21 @@ def test_lusha_monthly_search_cap(tmp_path):
     t, s = lusha(lusha_routes([lusha_person("l1", "Jane", "Doe", "CISO")]))
 
     def preset(state):
-        collect.tool_state(state, "lusha")["months"][enrich.month_key()] = {"searches": 20, "reveals": 3}
+        collect.tool_state(state, "lusha")["months"][enrich.month_key()] = {"searches": 100, "reveals": 3}
     _, _, res, *_ = run_pass(tmp_path, [t], state_setup=preset)
     assert L_SEARCH[1] not in s.paths()
-    assert any("monthly search cap (20)" in m for m in res.stops)
+    assert any("monthly search cap (100)" in m for m in res.stops)
+
+
+@pytest.mark.parametrize("remaining,searched", [(29, True), (None, False)])
+def test_lusha_live_balance_decides_after_20_searches(tmp_path, remaining, searched):
+    t, s = lusha(lusha_routes([lusha_person("l1", "Jane", "Doe", "CISO")], remaining=remaining))
+
+    def preset(state):
+        collect.tool_state(state, "lusha")["months"][enrich.month_key()] = {"searches": 20, "reveals": 10}
+    _, _, res, *_ = run_pass(tmp_path, [t], state_setup=preset)
+    assert (L_SEARCH[1] in s.paths()) is searched
+    assert any("monthly search cap (20)" in m for m in res.stops) is not searched
 
 
 def test_lusha_out_of_credits_status():

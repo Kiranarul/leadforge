@@ -3,7 +3,8 @@
 //   -> email check (local PC agent, port 25) -> results (private data repo).
 // Secrets: DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN.
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
-import { defaultSettings, normalizeSettings, isRunDue, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
+import { createInstall, redeemInstall } from "./agent-install.js";
+import { defaultSettings, normalizeSettings, nextAction, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
 import { KEY_PROVIDERS, listKeysMasked, addKeys, updateKey, deleteKey, exportEnabledKeys } from "./keys.js";
 
 const GH = "https://api.github.com";
@@ -35,10 +36,19 @@ export default {
     const settings = normalizeSettings(raw || defaultSettings(), raw);
     const ms = Number(controller && controller.scheduledTime) || Date.now();
     let changed = !raw;
+    const pcBusy = await pcChecking(env);
     for (const run of settings.runs) {
-      const { due, slot } = isRunDue(run, ms);
-      if (!due) continue;
+      const { action, slot } = nextAction(run, ms, pcBusy);
+      if (!action) continue;
       run.last_slot = slot.key;
+      if (action === "defer") {
+        if (!run.deferred) await addEvent(env, `Scheduled run "${run.name}" waits until the PC finishes its email check`);
+        run.deferred = true;
+        run.last_status = "Waiting for the PC email check to finish";
+        changed = true;
+        continue;
+      }
+      run.deferred = false;
       run.last_triggered = now();
       changed = true;
       try {
@@ -75,6 +85,7 @@ export default {
         url.pathname = `/api/finder/${operation}`;
         return await finderApi(req, env, url, helpers, { automated: true });
       }
+      if (url.pathname === "/api/agent-enroll") return json(await enrollAgent(req, env, url));
       if (url.pathname === "/api/login") return await login(req, env);
       if (url.pathname === "/api/logout") {
         return json({ ok: true }, 200, { "set-cookie": "lf_s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
@@ -429,6 +440,15 @@ async function activeJob(env) {
   return env.DB.prepare("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id LIMIT 1").first();
 }
 
+// True while a live PC agent is checking emails. It and a cloud run write the same files,
+// so a cloud run that starts meanwhile would make the PC's results impossible to save.
+async function pcChecking(env) {
+  const job = await env.DB.prepare("SELECT id FROM jobs WHERE status = 'running' AND kind = 'verify' LIMIT 1").first();
+  if (!job) return false;
+  const agent = await kvGet(env, "agent");
+  return !!agent && now() - agent.last_seen < AGENT_LOST_S;
+}
+
 // The runner repo is a fork of the code repo. Bring it up to date before each run so code
 // changes reach GitHub Actions without a manual "Sync fork". Best effort: a run still starts if this fails.
 async function syncRunner(env) {
@@ -778,6 +798,9 @@ async function runScheduleNow(env, body) {
   const id = String((body && body.id) || "");
   const run = settings.runs.find((r) => r.id === id);
   if (!run) throw new HttpError(404, "Scheduled run not found.");
+  if (run.mode !== "verify_pc_sync" && (await pcChecking(env))) {
+    throw new HttpError(409, "The PC is checking emails right now. Start this run when it has finished.");
+  }
   run.last_triggered = now();
   run.last_status = await dispatchRun(run, env, { gh, wfPath, syncRunner, enqueueJob, activeJob, addEvent });
   await kvPut(env, "schedule", settings);
@@ -820,6 +843,12 @@ async function api(req, env, url) {
   if (p === "/api/harvest/cancel" && m === "POST") return json(await cancelRun(env));
   if (p === "/api/verify" && m === "POST") return json(await startVerify(env, body));
   if (p === "/api/verify/cancel" && m === "POST") return json(await cancelJob(env));
+  if (p === "/api/agent-install" && m === "POST") {
+    if (!env.AGENT_TOKEN) throw new HttpError(503, "The PC agent token is not set up yet (AGENT_TOKEN).");
+    const res = await createInstall(env, url.origin, now());
+    await addEvent(env, "PC agent install code created (works once, 15 minutes)");
+    return json(res);
+  }
   if (p === "/api/selftest" && m === "POST") return json({ job_id: await enqueueJob(env, "selftest", {}) });
   if (p === "/api/flow" && m === "POST") return json(await startFlow(env, body));
   if (p === "/api/flow/cancel" && m === "POST") return json(await cancelFlow(env));
@@ -830,6 +859,17 @@ async function api(req, env, url) {
 }
 
 // ---------------------------------------------------------------- PC agent API
+// Called by install-agent.ps1 with a one-time code instead of a session.
+async function enrollAgent(req, env, url) {
+  if (req.method !== "POST") throw new HttpError(405, "POST only");
+  const body = await req.json().catch(() => ({}));
+  if (!env.AGENT_TOKEN || !(await redeemInstall(env, body.code, now()))) {
+    throw new HttpError(401, "This install code is wrong, used or expired.");
+  }
+  await addEvent(env, `PC agent set up on ${String(body.host || "a PC").replace(/[^\w .-]/g, "").slice(0, 40)}`);
+  return { url: url.origin, token: env.AGENT_TOKEN, code_repo: env.CODE_REPO, data_repo: env.DATA_REPO };
+}
+
 async function agentApi(req, env, url) {
   const auth = req.headers.get("authorization") || "";
   if (req.method !== "POST" || !env.AGENT_TOKEN || !auth.startsWith("Bearer ") || !(await safeEqual(auth.slice(7), env.AGENT_TOKEN))) {
@@ -838,7 +878,8 @@ async function agentApi(req, env, url) {
   const body = await req.json().catch(() => ({}));
   const t = now();
   const prevAgent = (await kvGet(env, "agent")) || {};
-  const agent = { host: String(body.host || prevAgent.host || "").slice(0, 80), version: String(body.version || prevAgent.version || "").slice(0, 20), last_seen: t };
+  const agent = { host: String(body.host || prevAgent.host || "").slice(0, 80), version: String(body.version || prevAgent.version || "").slice(0, 20), last_seen: t,
+    launch: body.launch == null ? !!prevAgent.launch : !!body.launch };          // its start link is registered
   await kvPut(env, "agent", agent);
 
   if (url.pathname === "/api/agent/keys") {

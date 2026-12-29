@@ -138,7 +138,7 @@ def test_leadforge_caps_count_from_state(tmp_path):
     month, day = enrich.month_key(), enrich.today()
     write_state(tmp_path, collect={
         "getprospect": {"months": {month: {"reveals": 50, "searches": 3}}, "days": {day: {"searches": 2}}},
-        "lusha": {"months": {month: {"reveals": 2, "searches": 20}}},
+        "lusha": {"months": {month: {"reveals": 2, "searches": 100}}},
         "contactout": {"months": {month: {"reveals": 10}}},      # old browser-collector state: ignored
     }, usage={"hunter_credits": 50})
     t = by_name(quota.report(tmp_path, ALL_KEYS, make=maker()))

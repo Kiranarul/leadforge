@@ -220,3 +220,13 @@ td.wrapcell { white-space: normal; min-width: 180px; }
 .key-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .key-hint { font-size: 12px; padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,.06); color: var(--text); }
 
+/* work waiting for the PC agent + its install panel */
+.pcq { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 14px 18px; margin-bottom: 18px; border-radius: var(--r); border: 1px solid rgba(99,102,241,.5); background: linear-gradient(90deg, rgba(99,102,241,.16), rgba(99,102,241,.04)); }
+.pcq.off { border-color: rgba(251,191,36,.45); background: linear-gradient(90deg, rgba(251,191,36,.1), rgba(251,191,36,.02)); }
+.pcq-ic { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; flex: none; background: var(--card2); border: 1px solid var(--line2); color: var(--run); }
+.pcq.off .pcq-ic { color: var(--warn); }
+.pcq-b { flex: 1; min-width: 220px; }
+.pcq-b b { font-size: 15px; }
+.pca-what { margin: 0; max-width: 78ch; }
+.pca-steps { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg2); display: grid; gap: 12px; }
+.pca-steps ol { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13px; }

@@ -8,6 +8,7 @@
     { "binding": "DB", "database_name": "leadforge-dashboard", "database_id": "75037b6b-5bfe-4414-9251-7b8456f784ff" }
   ],
   "vars": {
+    "CODE_REPO": "Kiranarul/leadforge",
     "DATA_REPO": "Kiranarul/leadforge-data",
     "DATA_BRANCH": "main",
     "RUN_REPO": "mpowerindiaorgin-a11y/leadforge",

@@ -14,7 +14,15 @@ HUNTER_API_KEY, GETPROSPECT_API_KEY, LUSHA_API_KEY, APOLLO_API_KEY (company deta
 QUICKEMAILVERIFICATION_API_KEY (email check through an API, for rows SMTP could not settle).
 The agent also reports each lead source's free limits (leadforge.py --quota: free balance calls only)
 at start, after every job, every 6 hours and when the dashboard asks. "data_dir" (optional) is the
-private data repo, default ../leadforge-data.
+private data repo, default ../leadforge-data. That repo is pulled first, so the numbers include
+what the GitHub runs used.
+
+The agent keeps itself current: at start and every 6 hours, while idle, it fast-forwards this folder
+to the latest code and restarts when something changed ("auto_update": false turns that off).
+
+  agent.py               run in a console window (start-agent.cmd)
+  agent.py --background  no window, output goes to agent.log (what agent-setup.ps1 registers for
+                         sign-in and for the dashboard's "Start PC agent" button)
 """
 from __future__ import annotations
 
@@ -32,11 +40,13 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 HERE = Path(__file__).resolve().parent
 POLL_S = 10
 PUSH_S = 3
 LOG_LINES = 80
+LOG_MAX_BYTES = 1_000_000
+START_LINK = "leadforge-agent"      # leadforge-agent://start, registered by agent-setup.ps1
 QUOTA_EVERY_S = 6 * 3600
 QUOTA_KEYS = ("HUNTER_API_KEY", "GETPROSPECT_API_KEY", "LUSHA_API_KEY", "APOLLO_API_KEY",
               "QUICKEMAILVERIFICATION_API_KEY")
@@ -52,6 +62,68 @@ def say(msg: str) -> None:
 def read_config() -> dict:
     cfg_path = HERE / "agent.config.json"
     return json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+
+
+def data_dir(cfg: dict | None = None) -> Path:
+    cfg = cfg if cfg is not None else read_config()
+    return Path(cfg.get("data_dir") or HERE.parent / "leadforge-data")
+
+
+def git(folder: Path, *args: str, timeout: int = 90) -> tuple[int, str]:
+    """Run git quietly. It never asks for a sign-in: nobody is looking at a background agent."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    try:
+        r = subprocess.run(["git", "-C", str(folder), *args], env=env, timeout=timeout, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+    return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+
+
+def self_update(cfg: dict | None = None) -> bool:
+    """Fast-forward this folder to the latest code. True when the code changed (restart needed)."""
+    cfg = cfg if cfg is not None else read_config()
+    if cfg.get("auto_update") is False or not (HERE / ".git").exists():
+        return False
+    code, before = git(HERE, "rev-parse", "HEAD")
+    if code != 0:
+        return False
+    if git(HERE, "pull", "--ff-only", "--quiet")[0] != 0:
+        say("could not update the agent code; continuing with this version")
+        return False
+    return git(HERE, "rev-parse", "HEAD")[1] not in ("", before)
+
+
+def restart(guard: socket.socket, background: bool) -> None:
+    say("new version downloaded; restarting")
+    guard.close()                       # the new copy needs the one-agent-per-PC port
+    cmd = [sys.executable, "-u", str(HERE / "agent.py"), *sys.argv[1:]]
+    if background:
+        subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL)
+        sys.exit(0)
+    sys.exit(subprocess.call(cmd, cwd=HERE))      # keep the console window attached
+
+
+def has_start_link() -> bool:
+    """True when the dashboard's "Start PC agent" button can start THIS copy (Windows only)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{START_LINK}\shell\open\command") as k:
+            return str(HERE / "agent.py").lower() in str(winreg.QueryValueEx(k, "")[0]).lower()
+    except (ImportError, OSError):
+        return False
+
+
+def log_to_file() -> None:
+    """--background runs under pythonw, which has no console: send all output to agent.log."""
+    path = HERE / "agent.log"
+    try:
+        if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+            path.replace(path.with_suffix(".log.1"))
+    except OSError:
+        pass                            # another process still has it open; keep appending
+    sys.stdout = sys.stderr = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
 
 
 def load_config() -> tuple[str, str]:
@@ -198,11 +270,14 @@ def quota_env() -> dict:
 
 def refresh_quota(client: Client) -> None:
     """Run leadforge.py --quota and send the result (no keys in it) to the dashboard."""
-    out = Path(read_config().get("data_dir") or HERE.parent / "leadforge-data") / "out"
+    repo = data_dir()
+    if (repo / ".git").exists() and git(repo, "pull", "--ff-only", "--quiet")[0] != 0:
+        say("could not update the data folder; limits may miss the latest GitHub runs")
+    out = repo / "out"
     body: dict = {}
     try:
         r = subprocess.run([python_exe(), "-u", str(HERE / "leadforge.py"), "--quota", "--out", str(out)],
-                           cwd=HERE, env=quota_env(), capture_output=True, timeout=120,
+                           cwd=HERE, env=quota_env(), capture_output=True, stdin=subprocess.DEVNULL, timeout=120,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         line = next((x for x in r.stdout.decode("utf-8", "replace").splitlines() if x.startswith("QUOTA_JSON ")), "")
         body = {"quota": json.loads(line[len("QUOTA_JSON "):])} if line else {"error": f"limits check failed (exit {r.returncode})"}
@@ -216,20 +291,29 @@ def refresh_quota(client: Client) -> None:
 
 
 def main() -> None:
+    background = "--background" in sys.argv[1:]
+    if background:
+        log_to_file()
     try:   # one agent per PC
         guard = socket.socket()
         guard.bind(("127.0.0.1", 47625))
     except OSError:
         sys.exit("Another LeadForge agent is already running on this PC.")
+    (HERE / "agent.pid").write_text(str(os.getpid()), encoding="ascii")     # agent-setup.ps1 stops it by this
+    if self_update():
+        restart(guard, background)
     url, token = load_config()
     client = Client(url, token)
-    say(f"LeadForge agent {VERSION} connected to {url}. Leave this window open; Ctrl+C to stop.")
-    hello = {"host": platform.node(), "version": VERSION}
+    say(f"LeadForge agent {VERSION} connected to {url}." +
+        ("" if background else " Leave this window open; Ctrl+C to stop."))
+    hello = {"host": platform.node(), "version": VERSION, "launch": has_start_link()}
     errors = 0
     last_quota = 0.0
     while True:
         try:
             if time.monotonic() - last_quota > QUOTA_EVERY_S or not last_quota:
+                if last_quota and self_update():
+                    restart(guard, background)
                 last_quota = time.monotonic()
                 refresh_quota(client)
             resp = client.post("/api/agent/poll", hello)
