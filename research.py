@@ -507,11 +507,10 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
 
 
 def push_queue(dash: Dashboard, items: list[dict]) -> int:
-    first = dash.call("queue", {"items": items[:200]})
-    for i in range(200, len(items), 200):
-        dash.call("queue", {"items": items[i:i + 200]})
+    for i in range(0, len(items), 200):                  # diff: the dashboard writes only what changed
+        dash.call("queue", {"items": items[i:i + 200], "diff": True})
     # Open work that is not in this list any more is dropped; anything handed out stays.
-    return dash.call("queue", {"items": [], "finish_started": first["now"]})["removed"] if items else 0
+    return dash.call("queue", {"items": [], "keep": [x["key"] for x in items]})["removed"] if items else 0
 
 
 def push_known(dash: Dashboard, out: Path, domains_file: str | None) -> int:

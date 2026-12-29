@@ -3,6 +3,7 @@
 // deduped against the existing domain list and harvested domains, and must have a mail server.
 // The browser drives the steps one call at a time, so each request stays small (CPU + subrequests).
 
+import { remember } from "./usage.js";
 const UA = "LeadForge-dashboard/1.0 (company research tool)";
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 // Public Overpass servers, tried in order. overpass-api.de refuses connections from Cloudflare
@@ -255,7 +256,7 @@ async function getSearch(env, id) {
   return s;
 }
 async function counts(env, id) {
-  const r = await env.DB.prepare("SELECT status, COUNT(*) AS n FROM candidates WHERE search_id = ? GROUP BY status").bind(id).all();
+  const r = await remember(env.DB, `counts:${id}`, 60, () => env.DB.prepare("SELECT status, COUNT(*) AS n FROM candidates WHERE search_id = ? GROUP BY status").bind(id).all());
   const c = {};
   for (const x of r.results) c[x.status] = x.n;
   return c;

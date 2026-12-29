@@ -2,6 +2,7 @@
 //   domains.txt (private data repo) -> harvest (GitHub Actions on RUN_REPO)
 //   -> email check (local PC agent, port 25) -> results (private data repo).
 // Secrets: DASH_PASSWORD, SESSION_SECRET, AGENT_TOKEN, GH_DATA_TOKEN, GH_RUN_TOKEN.
+import { metered, saveUsage, usageToday } from "./usage.js";
 import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 import { createInstall, redeemInstall } from "./agent-install.js";
 import { defaultSettings, normalizeSettings, nextAction, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
@@ -12,7 +13,7 @@ const GH = "https://api.github.com";
 const RESULT_FILES = ["valid.csv", "new-leads.csv", "catchall.csv", "people.csv", "review.csv", "company.csv", "unbound.csv", "company-info.csv",
   "published.csv", "register.csv"];
 const DEFAULTS = { harvest_spd: 7, verify_spd: 15, job_test: 90, job_prepare: 60, job_publish: 90, job_setup: 75 };
-const AGENT_ONLINE_S = 60;
+const AGENT_ONLINE_S = 90;
 const AGENT_LOST_S = 300;
 const MAX_PARALLEL = 10;           // workflow max-parallel
 const SESSION_S = 7 * 86400;
@@ -33,7 +34,8 @@ function json(obj, status = 200, headers = {}) {
 }
 
 export default {
-  async scheduled(controller, env) {
+  async scheduled(controller, plain) {
+    const env = metered(plain);
     const raw = await kvGet(env, "schedule");
     const settings = normalizeSettings(raw || defaultSettings(), raw);
     const ms = Number(controller && controller.scheduledTime) || Date.now();
@@ -63,57 +65,69 @@ export default {
     }
     if (changed) await kvPut(env, "schedule", settings);
     try { await startResearchRun(env, false); } catch (e) { console.error("research run", e.message); }
+    await saveUsage(env, 1);
   },
 
-  async fetch(req, env, ctx) {
-    const url = new URL(req.url);
-    try {
-      if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
-      if (/^\/api\/research\/(work|next|results|searches|known)$/.test(url.pathname)) return await researchApi(req, env, url);
-      if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/") ||
-          url.pathname.startsWith("/api/automation/research/")) {
-        if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
-          throw new HttpError(401, "Automation token required");
-        }
-        if (url.pathname === "/api/automation/schedule") {
-          if (req.method !== "GET") throw new HttpError(405, "GET only");
-          const settings = normalizeSettings((await kvGet(env, "schedule")) || defaultSettings());
-          return json(automationProfile(settings, url.searchParams.get("id") || ""));
-        }
-        if (url.pathname === "/api/automation/keys") {
-          if (req.method !== "GET") throw new HttpError(405, "GET only");
-          return json({ keys: await exportEnabledKeys(env, kvGet, HttpError) });
-        }
-        const operation = url.pathname.split("/").pop();
-        if (url.pathname.startsWith("/api/automation/research/")) {
-          const get = { results: research.unhandled, companies: research.companies, finished: research.finished }; const post = { queue: research.queue, handled: research.markHandled, known: research.saveKnown };
-          if (req.method === "GET" && Object.hasOwn(get, operation)) return json(await get[operation](env, now()));
-          if (req.method === "POST" && Object.hasOwn(post, operation)) return json(await post[operation](env, await req.json().catch(() => ({})), now()));
-          throw new HttpError(404, "Not found");
-        }
-        const allowed = req.method === "GET" ? ["search", "backlog"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
-        if (!allowed.includes(operation)) throw new HttpError(404, "Not found");
-        url.pathname = `/api/finder/${operation}`;
-        return await finderApi(req, env, url, helpers, { automated: true });
-      }
-      if (url.pathname === "/api/agent-enroll") return json(await enrollAgent(req, env, url));
-      if (url.pathname === "/api/login") return await login(req, env);
-      if (url.pathname === "/api/logout") {
-        return json({ ok: true }, 200, { "set-cookie": "lf_s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
-      }
-      if (url.pathname.startsWith("/api/")) {
-        if (!(await authed(req, env))) throw new HttpError(401, "Login required");
-        if (req.method !== "GET" && req.headers.get("x-lf") !== "1") throw new HttpError(403, "Missing header");
-        return await api(req, env, url);
-      }
-      return env.ASSETS.fetch(req);
-    } catch (e) {
-      const status = e instanceof HttpError ? e.status : 500;
-      if (status === 500) console.error(e && e.stack ? e.stack : String(e));
-      return json({ error: e instanceof HttpError ? e.message : "Internal error" }, status);
-    }
+  async fetch(req, plain, ctx) {
+    const env = metered(plain);
+    const answer = await respond(req, env, ctx);
+    ctx.waitUntil(saveUsage(env));
+    return answer;
   },
 };
+
+async function respond(req, env, ctx) {
+  const url = new URL(req.url);
+  try {
+    if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
+    if (/^\/api\/research\/(work|next|results|searches|known)$/.test(url.pathname)) return await researchApi(req, env, url);
+    if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/") ||
+        url.pathname.startsWith("/api/automation/research/")) {
+      if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
+        throw new HttpError(401, "Automation token required");
+      }
+      if (url.pathname === "/api/automation/schedule") {
+        if (req.method !== "GET") throw new HttpError(405, "GET only");
+        const settings = normalizeSettings((await kvGet(env, "schedule")) || defaultSettings());
+        return json(automationProfile(settings, url.searchParams.get("id") || ""));
+      }
+      if (url.pathname === "/api/automation/keys") {
+        if (req.method !== "GET") throw new HttpError(405, "GET only");
+        return json({ keys: await exportEnabledKeys(env, kvGet, HttpError) });
+      }
+      const operation = url.pathname.split("/").pop();
+      if (url.pathname.startsWith("/api/automation/research/")) {
+        const get = { results: research.unhandled, companies: research.companies, finished: research.finished }; const post = { queue: research.queue, handled: research.markHandled, known: research.saveKnown };
+        if (req.method === "GET" && Object.hasOwn(get, operation)) return json(await get[operation](env, now()));
+        if (req.method === "POST" && Object.hasOwn(post, operation)) return json(await post[operation](env, await req.json().catch(() => ({})), now()));
+        throw new HttpError(404, "Not found");
+      }
+      const allowed = req.method === "GET" ? ["search", "backlog"] : req.method === "POST" ? ["plan", "source", "check", "score", "add", "finish"] : [];
+      if (!allowed.includes(operation)) throw new HttpError(404, "Not found");
+      url.pathname = `/api/finder/${operation}`;
+      return await finderApi(req, env, url, helpers, { automated: true });
+    }
+    if (url.pathname === "/api/agent-enroll") return json(await enrollAgent(req, env, url));
+    if (url.pathname === "/api/login") return await login(req, env);
+    if (url.pathname === "/api/logout") {
+      return json({ ok: true }, 200, { "set-cookie": "lf_s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
+    }
+    if (url.pathname.startsWith("/api/")) {
+      if (!(await authed(req, env))) throw new HttpError(401, "Login required");
+      if (req.method !== "GET" && req.headers.get("x-lf") !== "1") throw new HttpError(403, "Missing header");
+      return await api(req, env, url);
+    }
+    return env.ASSETS.fetch(req);
+  } catch (e) {
+    const status = e instanceof HttpError ? e.status : 500;
+    if (status === 500) console.error(e && e.stack ? e.stack : String(e));
+    // The database refuses everything once the free day is used up; say so instead of "Internal error".
+    if (status === 500 && /D1/i.test(e && e.message) && /daily|quota|limit/i.test(e.message)) {
+      return json({ error: "The free daily database limit is used up. LeadForge works again after 05:30 India time. Nothing is lost." }, 503);
+    }
+    return json({ error: e instanceof HttpError ? e.message : "Internal error" }, status);
+  }
+}
 
 // ---------------------------------------------------------------- research assistant
 // Its key opens these five addresses and nothing else.
@@ -822,6 +836,7 @@ async function status(env) {
   out.quota_req = (await kvGet(env, "quota_req")) || 0;
   try { out.finder = await lastSearch(env); } catch (e) { out.errors.finder = e.message; }
   out.ai = !!env.AI;
+  try { out.database = await usageToday(env.DB); } catch { /* the table comes with the next update */ }
   out.schedule = normalizeSettings((await kvGet(env, "schedule")) || defaultSettings());
   out.events = (await env.DB.prepare("SELECT ts, text FROM events ORDER BY id DESC LIMIT 30").all()).results;
   return out;
@@ -934,7 +949,9 @@ async function agentApi(req, env, url) {
   const prevAgent = (await kvGet(env, "agent")) || {};
   const agent = { host: String(body.host || prevAgent.host || "").slice(0, 80), version: String(body.version || prevAgent.version || "").slice(0, 20), last_seen: t,
     launch: body.launch == null ? !!prevAgent.launch : !!body.launch };          // its start link is registered
-  await kvPut(env, "agent", agent);
+  // It checks in every few seconds; once a minute is enough to know that it is there.
+  const same = ["host", "version", "launch"].every((k) => prevAgent[k] === agent[k]);
+  if (!same || t - (prevAgent.last_seen || 0) >= 60) await kvPut(env, "agent", agent);
 
   if (url.pathname === "/api/agent/keys") {
     return json({ keys: await exportEnabledKeys(env, kvGet, HttpError) });

@@ -2,6 +2,8 @@
 
 import argparse
 import csv
+import hashlib
+import json
 import os
 import sys
 import time
@@ -39,7 +41,7 @@ def is_ignored(address, domain, ignored_emails, ignored_domains):
     return any(_domain_matches(host, blocked) for host in (domain, mail_domain) for blocked in ignored_domains)
 
 
-def fetch_ignored(client, origin, token):
+def fetch_ignored(client, origin, token, state=None):
     response = client.get(f"{origin}/api/integrations/leadforge/ignored", headers={"Authorization": f"Bearer {token}"},
                           allow_redirects=False, timeout=40)
     if response.status_code != 200:
@@ -47,6 +49,8 @@ def fetch_ignored(client, origin, token):
     data = response.json()
     emails = {str(item).strip().lower() for item in (data.get("emails") or []) if str(item).strip()}
     domains = {str(item).strip().lower() for item in (data.get("domains") or []) if str(item).strip()}
+    if state is not None:                                # what Postroom already has, and whether it wants to be left alone
+        state.update(paused=bool(data.get("paused")), synced=data.get("synced") if isinstance(data.get("synced"), dict) else {})
     return emails, domains
 
 
@@ -96,17 +100,34 @@ def _contacts(path, profiles, wanted, evidence):
                    "source_date": source_date, "company_source_date": company_source_date}
 
 
-def _send(client, url, token, batch, sleep):
+PART = 50                           # contacts per part, on average
+
+
+def parts(contacts):
+    """Contacts in fixed parts: (name, fingerprint, contacts). A contact always lands in the same part, so one
+    new or changed lead means one part to send again, not the whole list."""
+    n = 8
+    while n * PART < len(contacts):
+        n *= 2
+    split = {}
+    for row in contacts:
+        split.setdefault(int(hashlib.sha256(row["email"].encode()).hexdigest()[:8], 16) % n, []).append(row)
+    for i, rows in sorted(split.items()):
+        rows.sort(key=lambda r: r["email"])
+        yield f"{n}:{i}", hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest(), rows
+
+
+def _send(client, url, token, body, sleep):
     """One batch. A passing server error is tried again: the import skips contacts it already has."""
     for wait in (3, 10, 30, None):
         try:
-            response = client.post(url, headers={"Authorization": f"Bearer {token}"}, json={"contacts": batch}, allow_redirects=False, timeout=40)
+            response = client.post(url, headers={"Authorization": f"Bearer {token}"}, json=body, allow_redirects=False, timeout=40)
             code = response.status_code
         except (requests.ConnectionError, requests.Timeout):
             code = 0
         if code == 200:
             return 200, response.json()
-        if wait is None or (code and code < 500 and code != 429):
+        if wait is None or (code and code < 500):
             return code, {}
         sleep(wait)
 
@@ -118,10 +139,13 @@ def sync(path, origin, token, max_age_days=None, now=None, sleep=time.sleep):
     if max_age_days is not None and max_age_days <= 0:
         raise ValueError("max_age_days must be greater than zero.")
     contacts = list({row["email"]: row for row in sorted(verified_contacts(path), key=lambda r: r["evidence"] == "checked")}.values())
-    totals = dict(added=0, skipped=0, ignored=0, outdated=0, invalid=0, companies_created=0)
+    totals = dict(added=0, skipped=0, unchanged=0, ignored=0, outdated=0, invalid=0, companies_created=0)
+    state = {}
     cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=max_age_days)) if max_age_days else None
     with requests.Session() as client:
-        ignored_emails, ignored_domains = fetch_ignored(client, origin, token)
+        ignored_emails, ignored_domains = fetch_ignored(client, origin, token, state)
+        if state["paused"]:
+            return {**totals, "paused": True}
         sendable = []
         for row in contacts:
             if is_ignored(row["email"], row["source_domain"], ignored_emails, ignored_domains):
@@ -133,16 +157,28 @@ def sync(path, origin, token, max_age_days=None, now=None, sleep=time.sleep):
                     totals["outdated"] += 1
                     continue
             sendable.append(row)
-        failed = []
-        for index in range(0, len(sendable), 100):
-            code, result = _send(client, f"{origin}/api/integrations/leadforge/contacts", token, sendable[index:index + 100], sleep)
-            if code != 200:
-                if code and code < 500:                  # refused, not a hiccup: the next batch would be refused too
-                    raise ValueError(f"Postroom returned HTTP {code} on batch {index // 100 + 1}.")
-                failed.append((index // 100 + 1, code))
+        failed, number = [], 0
+        for name, fingerprint, rows in parts(sendable):
+            if state["synced"].get(name) == fingerprint:
+                totals["unchanged"] += len(rows)
                 continue
-            for key in ("added", "skipped", "ignored", "invalid", "companies_created"):
-                totals[key] += int(result.get(key) or 0)
+            whole = True
+            for index in range(0, len(rows), 100):
+                number += 1
+                body = {"contacts": rows[index:index + 100]}
+                if whole and index + 100 >= len(rows):   # the last request says: this part is complete
+                    body.update(part=name, fingerprint=fingerprint)
+                code, result = _send(client, f"{origin}/api/integrations/leadforge/contacts", token, body, sleep)
+                if code == 429:                          # close to its daily limit: tomorrow's sync goes on from here
+                    return {**totals, "paused": True}
+                if code and 200 != code < 500:           # refused, not a hiccup: the next request would be refused too
+                    raise ValueError(f"Postroom returned HTTP {code} on batch {number}.")
+                if code != 200:
+                    failed.append((number, code))
+                    whole = False
+                    continue
+                for key in ("added", "skipped", "ignored", "invalid", "companies_created"):
+                    totals[key] += int(result.get(key) or 0)
         if failed:                                       # the other batches are in; the next sync brings these
             raise ValueError("Postroom returned " + ", ".join(f"HTTP {code} on batch {n}" if code else f"no answer on batch {n}" for n, code in failed) + "; the other batches were saved.")
     return totals
@@ -173,6 +209,8 @@ def main(argv):
     except (OSError, KeyError, TypeError, requests.RequestException):
         print("Postroom sync could not complete. Accepted batches can be retried safely.", file=sys.stderr)
         return 1
+    if result.pop("paused", False):
+        print("Postroom is close to its daily database limit. The rest is sent with the next sync after midnight UTC.")
     summary = [(key, value) for key, value in result.items() if key != "outdated" or value]
     print("Postroom CRM: " + ", ".join(f"{value} {key.replace('_', ' ')}" for key, value in summary))
     return 0

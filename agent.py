@@ -42,7 +42,7 @@ from pathlib import Path
 
 VERSION = "1.6.0"
 HERE = Path(__file__).resolve().parent
-POLL_S = 10
+POLL_S = 15
 PUSH_S = 3
 LOG_LINES = 80
 LOG_MAX_BYTES = 1_000_000

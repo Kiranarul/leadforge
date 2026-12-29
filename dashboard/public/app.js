@@ -314,8 +314,10 @@ async function load() {
   }
   const active = S && ((S.harvest && S.harvest.active) || (S.verify.job && ["queued", "running"].includes(S.verify.job.status)) ||
     (S.flow && ["harvesting", "verifying"].includes(S.flow.stage)) || quotaPending() || starting());
-  if (!$("#app").classList.contains("hidden")) timer = setTimeout(load, active ? 5000 : 20000);
+  if (!$("#app").classList.contains("hidden") && !document.hidden) timer = setTimeout(load, active ? 5000 : 30000);
 }
+// A tab nobody looks at asks nothing; it catches up when it is opened again.
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#app").classList.contains("hidden")) load(); });
 async function loadDomains(force = false) {
   if (domainsLoaded && !force) return;
   try {
@@ -368,6 +370,13 @@ function renderQuota() {
   const rows = [el("tr", {}, el("td", { text: "Company websites (crawl)" }), el("td", {}, el("span", { class: "chip ok", text: "Always on" })),
     el("td", { text: "no limit" }), el("td", { text: "—" }), ...leadCells("website"),
     el("td", { class: "muted small", text: "Names and emails the company publishes on its own site." }))];
+  if (S.database) {
+    const d = S.database, pct = d.share < 0.01 ? "under 1%" : Math.round(d.share * 100) + "%";
+    rows.push(el("tr", {}, el("td", { text: "Cloudflare database" }), el("td", {}, el("span", { class: "chip " + (d.paused ? "bad" : d.share >= 0.5 ? "warn" : "ok"), text: d.paused ? "Paused for today" : "Ready" })),
+      el("td", { text: `${num(d.read)} / ${num(d.read_limit)} read · ${num(d.written)} / ${num(d.write_limit)} written` }), el("td", { text: `${pct} used` }),
+      el("td", { text: "—" }), el("td", { text: "—" }), el("td", { text: "—" }),
+      el("td", { class: "muted small", text: `Free daily limit, starts again at ${new Date(d.resets_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. From 80% on, the research assistant waits so the dashboard keeps working.` })));
+  }
   for (const t of (rep && rep.tools) || []) {
     const [cls, label] = Q_STATUS[t.status] || ["", t.status];
     let used = t.cap != null ? `${num(t.used)} / ${num(t.cap)} ${t.unit || ""}` : t.used ? num(t.used) : "—";

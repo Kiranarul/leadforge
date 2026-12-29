@@ -280,6 +280,12 @@ find companies -> domains.txt (data repo) -> harvest (GitHub Actions, RUN_REPO) 
 * **Estimates** start from defaults (7 s per domain per batch to harvest, with 8 sites crawled
   at once, and 15 s per domain to check) and are re-learned from the slowest batch of every
   finished run (moving average stored in D1).
+* **Cloudflare's free database limit** (5 million rows read and 100,000 written per UTC day, reset at
+  05:30 India time): `dashboard/src/usage.js` adds up what every request reads and writes. The limits
+  table shows today's share; from 80% on the research assistant is told to stop for the day. To keep
+  use small, an idle PC agent asks every 15 seconds and is noted once a minute, a page in a hidden tab
+  does not refresh, and the work list writes only rows that changed. Commands run with
+  `wrangler d1 execute` count too: analyse a local copy, not the live database.
 * **Runner code**: before each harvest the dashboard asks GitHub to sync the runner fork
   (`RUN_REPO`) with this repo (`merge-upstream`), so code changes reach Actions without a
   manual "Sync fork". If the token may not do that, the run still starts and an event says so.

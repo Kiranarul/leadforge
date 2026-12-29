@@ -73,3 +73,11 @@ CREATE TABLE IF NOT EXISTS research_results (
 CREATE TABLE IF NOT EXISTS research_known (domain TEXT PRIMARY KEY);   -- every company already in LeadForge
 CREATE INDEX IF NOT EXISTS research_results_handled ON research_results (handled, id);
 CREATE INDEX IF NOT EXISTS research_results_item ON research_results (item_id);
+-- Small lookups instead of walking a table: the PC agent asks these every few seconds.
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, id);
+CREATE INDEX IF NOT EXISTS flows_stage ON flows (stage, id);
+CREATE INDEX IF NOT EXISTS research_items_open ON research_items (status, type, not_before);
+-- What was handed out, handed in and merged per India day, counted as it happens.
+CREATE TABLE IF NOT EXISTS research_tally (day TEXT NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, name)) WITHOUT ROWID;
+-- Rows read and written per UTC day, as Cloudflare counts them (free plan: 5 million and 100,000).
+CREATE TABLE IF NOT EXISTS database_usage (day TEXT PRIMARY KEY, rows_read INTEGER NOT NULL DEFAULT 0, rows_written INTEGER NOT NULL DEFAULT 0);
