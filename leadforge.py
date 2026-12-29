@@ -396,9 +396,23 @@ def pattern_order(domain: str) -> tuple[str, ...]:
     return ORDER_IN if is_indian_domain(domain) else ORDER_DEFAULT
 
 
+_NAME_SUFFIX = frozenset("jr sr ii iii iv md do phd msn bsn bs ba ms ma rn np dnp mba mph mha facs fache cpa esq".split())
+
+
+def mail_names(first: str, last: str) -> tuple[str, str]:
+    """First and last name as mail addresses use them: no middle initials, no Jr. or degrees."""
+    f = (first or "").split()
+    if len(f) > 1 and len(name_key(f[0])) > 1:
+        f = f[:1] + [t for t in f[1:] if len(name_key(t)) > 1]
+    l = (last or "").replace(",", " ").split()
+    while len(l) > 1 and name_key(l[-1]) in _NAME_SUFFIX:
+        l.pop()
+    return name_key(" ".join(f)), name_key(" ".join(l))
+
+
 def permutations(first: str, last: str, domain: str, learned: str | None = None, limit: int = 6) -> list[str]:
     """Candidate addresses for a person, best first, at most `limit` (max 6)."""
-    f, l = name_key(first), name_key(last)
+    f, l = mail_names(first, last)
     if not f or not l:
         return []
     order = list(pattern_order(domain))
@@ -420,7 +434,7 @@ def permutations(first: str, last: str, domain: str, learned: str | None = None,
 def infer_pattern(first: str, last: str, local: str) -> str | None:
     """Which naming pattern produced `local` for this person, if any."""
     local = local.lower()
-    f, l = name_key(first), name_key(last)
+    f, l = mail_names(first, last)
     if not f or not l or is_role(local):
         return None
     for key, fn in PATTERNS.items():

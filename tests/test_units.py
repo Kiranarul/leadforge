@@ -114,6 +114,15 @@ def test_patterns_fold_accents_and_cap():
     assert len(set(got)) == len(got)
 
 
+@pytest.mark.parametrize("first, last, want", [
+    ("Carey M.", "Howard", "carey.howard"), ("Noel A.", "Garcia Jr.", "noel.garcia"),
+    ("Emily", "Weber DNP", "emily.weber"), ("Mary Ann", "Lee", "maryann.lee"),
+    ("C. Shane", "Smith", "cshane.smith"), ("Wei", "Ma", "wei.ma"), ("Lan", "Do", "lan.do")])
+def test_middle_initials_and_degrees_stay_out_of_addresses(first, last, want):
+    assert lf.permutations(first, last, "acme.com")[0] == want + "@acme.com"
+    assert lf.infer_pattern(first, last, want) == "first.last"
+
+
 def test_learned_pattern_goes_first():
     got = lf.permutations("Jane", "Doe", "acme.com", learned="firstl")
     assert got[0] == "janed@acme.com"
