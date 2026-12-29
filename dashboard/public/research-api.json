@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "LeadForge research work list",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "See the open work, take items, submit results, start your own company searches and check which websites are already known. The key cannot read, change or delete leads, and cannot send anything. Send a User-Agent of your own, such as LeadForgeConnector/1.0; some default ones are refused."
  },
  "servers": [
@@ -209,7 +209,7 @@
      {
       "name": "ids",
       "in": "query",
-      "description": "Only these item_ids, separated by commas",
+      "description": "Only these item_ids, separated by commas. Items that are already reserved are returned again, so a batch that broke off can go on.",
       "schema": {
        "type": "string"
       }

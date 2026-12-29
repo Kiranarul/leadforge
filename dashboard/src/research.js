@@ -13,7 +13,8 @@ const MAX_RESULTS = 25;
 const RETRY_DEFERRED_S = 6 * 3600;
 const MAX_ATTEMPTS = 5;
 const AGAIN_S = { not_found: 90 * 86400, found: 180 * 86400, partial: 120 * 86400, needs_decision: 180 * 86400, deferred: 30 * 86400 };
-const DISPATCH_GAP_S = 3600;
+const DISPATCH_GAP_S = 1700;           // at most one merge per half hour
+const MAX_DAILY = 2000;                 // only a stop for a runaway loop; more than a day of real work
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const sha = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
@@ -25,7 +26,7 @@ const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.isFinit
 
 export async function settings(env) {
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
-  return { enabled: false, daily: 100, extra: 300, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, ...(row ? JSON.parse(row.v) : {}) };
+  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, ...(row ? JSON.parse(row.v) : {}) };
 }
 async function save(env, s, t) {
   await env.DB.prepare("INSERT INTO kv (k, v, updated) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated")
@@ -74,7 +75,8 @@ export async function nextItems(env, s, want, t) {
   if (!n) return { items: [], ...before, message: before.extra_left ? "Today's amount is done. For more, ask with extra=true." : "Today's amount is done. Stop for today." };
   const split = (v) => (Array.isArray(v) ? v : String(v || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
   const types = split(want.type).filter((x) => TYPES.includes(x)); const ids = split(want.ids).map(Number).filter(Number.isInteger).slice(0, MAX_NEXT);
-  const args = [t + LEASE_S, dayOf(t), t, t, t]; let where = READY;
+  // Asking for certain items also returns ones that are already reserved, so a batch that broke off can go on.
+  const args = [t + LEASE_S, dayOf(t), t, t, t]; let where = ids.length ? `(${READY} OR status = 'leased')` : READY;
   if (split(want.type).length) { where += " AND type IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify(types)); }
   if (split(want.ids).length) { where += " AND id IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify(ids)); }
   const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?
@@ -256,7 +258,7 @@ export async function overview(env, t) {
 export async function update(env, body, t) {
   const s = await settings(env);
   if (typeof body.enabled === "boolean") s.enabled = body.enabled;
-  if (body.daily != null) s.daily = int(body.daily, 5, 500, s.daily);
+  if (body.daily != null) s.daily = int(body.daily, 5, MAX_DAILY, s.daily);
   if (body.extra != null) s.extra = int(body.extra, 0, 1000, s.extra);
   if (["ask", "stop"].includes(body.after)) s.after = body.after;
   await save(env, s, t);
@@ -271,7 +273,7 @@ export async function dueForRun(env, t) {
   if (w.n && (w.n >= 40 || t - w.newest > 900)) return true;
   if (t - (s.last_dispatch || 0) > 20 * 3600) return true;
   if (!s.enabled || t - (s.last_dispatch || 0) < 6 * 3600) return false;
-  return (await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND not_before <= ?").bind(t).first()).n < s.daily;
+  return (await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND not_before <= ?").bind(t).first()).n < Math.min(s.daily, 300);
 }
 export async function markDispatched(env, t) {
   await env.DB.prepare("INSERT OR IGNORE INTO kv (k, v, updated) VALUES (?, ?, ?)").bind(KEY, JSON.stringify(await settings(env)), t).run();

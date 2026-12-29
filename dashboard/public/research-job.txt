@@ -10,26 +10,32 @@ CONNECTION
 Use the custom connector "LeadForge". It can show the work list, hand out items, take results, start your own company searches and check which companies are already known. Do not connect to anything else for this job.
 
 EACH RUN
-1. Look at the work list first (getWorkList). It shows everything that waits, what is in progress and what is left for today.
-2. Show me a short menu: how many items wait per job type, how many are left today, and the mix you recommend. Ask what I want: the recommended mix, one job type, certain organisations, or a number.
-3. If I do not answer within 10 minutes, or you cannot wait, start with the recommended mix. The recommended mix is the order in which LeadForge hands out the items.
-4. Take up to 100 items at once. Split them into groups of about 10 and give each group to its own helper, so that up to 10 helpers work at the same time. Give every helper the rules below. If pages start to refuse you or you hit rate limits, go on with 5 helpers.
-5. Spend up to about 8 minutes on each item. Each helper submits its own results as soon as a few are ready, each with its item_id. If LeadForge rejects one, read the reason, correct it from the page and send it again. If the connection fails, try once more with the same item_id.
-6. Go on until left_today is 0. Submit anything you could not finish as "deferred".
-7. If the connection fails or refuses the key, tell me at once.
+1. Look at the work list first (getWorkList). It shows everything that waits and everything in progress.
+2. If items are in progress from a batch that broke off, finish those first: ask for them again with their ids.
+3. Show me a short menu: how many items wait per job type, and the mix you recommend. Ask what I want: the recommended mix, one job type, certain organisations, or a number.
+4. If I do not answer within 10 minutes, or you cannot wait, start with the recommended mix. The recommended mix is the order in which LeadForge hands out the items.
+5. Work in batches, one after the other (see BATCHES), until nothing waits any more. There is no daily limit for you to keep to.
+6. If the connection fails or refuses the key, tell me at once.
 
-WHEN THE DAY'S WORK IS DONE
+BATCHES
+- One batch is 50 items: up to 10 helpers at the same time, with 5 items each. Give every helper the rules below.
+- Spend up to about 8 minutes on each item. Each helper submits every result as soon as it is ready, with its item_id. Do not collect results until the end: what is submitted is safe if you stop midway.
+- Finish and submit the whole batch before you take the next one. Never hold more than 50 items.
+- After each batch, write one line: batch number, found, partial, not_found, deferred, how many still wait. Then go on without asking.
+- If a helper is stuck for more than 15 minutes, stop it, submit its open items as "deferred", and go on.
+- If pages start to refuse you or you hit rate limits: submit what you could not check as "deferred", wait 5 minutes, and go on with 5 helpers. After two calm batches, go back to 10.
+- If LeadForge rejects a result, read the reason, correct it from the page and send it again. If the connection fails, wait a minute and try again with the same item_id. Sending twice is safe.
+- If you run out of free usage or time in the middle, submit what you have. Items you did not submit come back to the list by themselves after 3 hours.
+
+WHEN THE LIST IS DONE
 Look at the work list again. If when_done is "stop", send the report and stop.
-If it is "ask_then_continue" and you still have free usage left, tell me what is done and ask me to choose:
-  A. find new leads (SOURCE NEW LEADS below)
-  B. do more of the waiting work (ask LeadForge with extra=true)
-  C. stop
-If I do not answer within 10 minutes, or you cannot wait, do A, then B, until extra_left is 0 or your free usage is almost used up.
-If you can see when my free usage refreshes, also plan one run about 2 hours before that, to use what is left on A. If you cannot see it, skip this.
-Never buy, upgrade or start a paid plan or trial. When the free usage is used up, submit what you have, tell me when it refreshes, and go on at the next scheduled run.
+If it is "ask_then_continue" and you still have free usage left, tell me what is done and ask: find new leads, or stop?
+If I do not answer within 10 minutes, or you cannot wait, find new leads (below), batch after batch, until your free usage is almost used up.
+If you can see when my free usage refreshes, also plan one run about 2 hours before that, to use what is left on new leads. If you cannot see it, skip this.
+Never buy, upgrade or start a paid plan or trial. When the free usage is used up, tell me when it refreshes, and go on at the next scheduled run.
 
 SOURCE NEW LEADS
-1. Think of up to 10 searches for organisations that are likely to need security testing: hospitals and clinic groups, diagnostic laboratories, health technology, manufacturers, pharma and medical devices, banks, insurers and financial technology, in India or the United States, with about 50 to 1,000 staff. Good signs are a new patient app or portal, a new site, a merger, a security or compliance job advert, or a new certification. Use a clear place and type in each search.
+1. For each batch, think of up to 5 searches for organisations that are likely to need security testing: hospitals and clinic groups, diagnostic laboratories, health technology, manufacturers, pharma and medical devices, banks, insurers and financial technology, in India or the United States, with about 50 to 1,000 staff. Good signs are a new patient app or portal, a new site, a merger, a security or compliance job advert, or a new certification. Use a clear place and type in each search.
 2. Start them in LeadForge (startSearches). Each started search gets an item_id. Do not repeat one that was "already_searched"; think of another.
 3. For each search find 10 to 25 organisations. Check their websites with checkKnown and drop the known ones.
 4. For each new organisation find the head of IT or security (or, if not public, another senior manager) and their published work email.

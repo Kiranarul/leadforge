@@ -267,12 +267,12 @@ function renderResearch() {
   if (!RS) return;
   const left = Object.values(RS.waiting).reduce((a, b) => a + b, 0);
   $("#resState").textContent = !RS.has_key ? "Not connected yet. Create a key to start." :
-    `${RS.enabled ? "On" : "Paused"} · ${RS.last_seen ? "last seen " + when(RS.last_seen) : "has not connected yet"} · ${num(RS.given_today)} of ${num(RS.daily)} items handed out today · ${num(left)} waiting`;
+    `${RS.enabled ? "On" : "Paused"} · ${RS.last_seen ? "last seen " + when(RS.last_seen) : "has not connected yet"} · ${num(RS.given_today)} items handed out today · ${num(left)} waiting`;
   $("#resToggle").textContent = RS.enabled ? "Pause" : "Turn on";
   $("#resToggle").classList.toggle("hidden", !RS.has_key);
   $("#resKey span").textContent = RS.has_key ? "Replace key" : "Create key";
   $("#resNew").classList.toggle("hidden", !resKey);
-  for (const [id, v] of [["#resDaily", RS.daily], ["#resExtra", RS.extra], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
+  for (const [id, v] of [["#resDaily", RS.daily], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
   $("#resWaiting").textContent = left ? "Waiting: " + Object.entries(RS.waiting).map(([k, n]) => `${RES_TYPES[k] || k} ${num(n)}`).join(" · ") : "";
   const o = RS.outcomes, v = RS.verdicts;
   fill($("#resCounts"), kpi((o.found || 0) + (o.partial || 0), "found, last 7 days", "#34d399"), kpi(v.added || 0, "added after checking", "#22d3ee"),
@@ -297,7 +297,7 @@ $("#resJob").addEventListener("click", async () => {
   try { const r = await fetch("/research-job.txt"); if (!r.ok) throw new Error(); await copyText(await r.text(), "Copied. Paste it into the assistant's chat once it is connected."); } catch { toast("Could not load the job message.", true); }
 });
 $("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
-$("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), extra: Number($("#resExtra").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
+$("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
 $("#resRun").addEventListener("click", (e) => act(e.currentTarget, async () => { await call("/api/research/run", { method: "POST" }); }, "Started. It takes a few minutes."));
 
 // ------------------------------------------------------------------ loading

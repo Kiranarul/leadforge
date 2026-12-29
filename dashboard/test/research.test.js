@@ -18,7 +18,7 @@ const person = (x = {}) => ({ name: "Jane Doe", title: "CISO", page_link: "https
   email_page_link: "https://org1.com/contact", email_exact_text: "Write to jane.doe@org1.com", page_year: "2026", ...x });
 async function ready(n = 5, daily = 100) {
   const env = fakeEnv(); const { key } = await R.createKey(env, T);
-  await R.update(env, { daily }, T); await R.queue(env, { items: Array.from({ length: n }, (_, i) => item(i + 1)) }, T);
+  await R.update(env, { daily, extra: 300 }, T); await R.queue(env, { items: Array.from({ length: n }, (_, i) => item(i + 1)) }, T);
   return { env, key, s: await R.settings(env) };
 }
 
@@ -117,4 +117,14 @@ test("the assistant can start its own searches within the amount, never the same
 test("a known website is recognised in any spelling", async () => {
   const { env } = await ready(1); await R.saveKnown(env, { domains: ["acme.com", "bad domain", "b.org"] });
   assert.deepEqual(await R.known(env, { websites: ["https://www.Acme.com/about", "new.in", "nonsense", "http://b.org"] }), { known: ["acme.com", "b.org"], new: ["new.in"] });
+});
+test("a batch that broke off can go on, and the cap only stops a runaway loop", async () => {
+  const { env, s } = await ready(8); const a = (await R.nextItems(env, s, { limit: 5 }, T)).items.map((x) => x.item_id);
+  await R.submit(env, { item_id: a[0], outcome: "not_found" }, T + 60);
+  const open = (await R.workList(env, s, {}, T + 120)).in_progress.map((x) => x.item_id); assert.deepEqual(open, a.slice(1));
+  const again = await R.nextItems(env, s, { ids: a, limit: 50 }, T + 120);
+  assert.deepEqual(again.items.map((x) => x.item_id), a.slice(1), "a finished item is not handed out again"); assert.equal(again.items[0].organisation, "Org 2");
+  assert.equal((await R.workList(env, s, {}, T + 120)).given_today, 5, "going on does not count twice");
+  assert.equal((await R.nextItems(env, s, { limit: 5 }, T + 120)).items.length, 3, "others still get only free items");
+  assert.equal((await R.update(env, { daily: 99999 }, T)).daily, 2000);
 });
