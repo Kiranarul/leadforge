@@ -1017,8 +1017,8 @@ Ideas in rough priority order. None are built yet.
 
 - **Research assistant** (`dashboard/src/research.js`, `research.py`): your own AI assistant sees
   the open work, takes items, hands in results and starts its own company searches with one limited key
-  (Settings, Research assistant). The key cannot read, change or delete leads. It works in batches of 50
-  and can resume one that broke off; a cap of 2,000 items a day only stops a runaway loop. `research.py --apply` opens every link; an address counts as published only
+  (Settings, Research assistant). The key cannot read, change or delete leads. It chooses its own batch size
+  and can resume a batch that broke off; a cap of 2,000 items a day only stops a runaway loop. `research.py --apply` opens every link; an address counts as published only
   when it stands on the page, and it still goes through the email check. Two staff addresses that agree
   teach the company's format. Verified rows are never changed. `--queue` refills the work list and
   leaves out Postroom opt-outs.

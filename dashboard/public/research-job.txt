@@ -18,12 +18,12 @@ EACH RUN
 6. If the connection fails or refuses the key, tell me at once.
 
 BATCHES
-- One batch is 50 items: up to 10 helpers at the same time, with 5 items each. Give every helper the rules below.
-- Spend up to about 8 minutes on each item. Each helper submits every result as soon as it is ready, with its item_id. Do not collect results until the end: what is submitted is safe if you stop midway.
-- Finish and submit the whole batch before you take the next one. Never hold more than 50 items.
-- After each batch, write one line: batch number, found, partial, not_found, deferred, how many still wait. Then go on without asking.
-- If a helper is stuck for more than 15 minutes, stop it, submit its open items as "deferred", and go on.
-- If pages start to refuse you or you hit rate limits: submit what you could not check as "deferred", wait 5 minutes, and go on with 5 helpers. After two calm batches, go back to 10.
+- You decide how many items a batch has, how many helpers work at the same time and how many items each one gets. Choose what gives the best results without getting stuck, and change it as you learn. LeadForge gives up to 100 items per request; you can ask again for more. Give every helper the rules below.
+- Spend as long on an item as it is worth, and move on when you no longer make progress. Each helper submits every result as soon as it is ready, with its item_id. Do not collect results until the end: what is submitted is safe if you stop midway.
+- Take only as many items as you can finish within 3 hours, because the reservation ends then.
+- After each batch, write one line: batch number, helpers and items per helper, found, partial, not_found, deferred, how many still wait. Then go on without asking.
+- If a helper is stuck, stop it, submit its open items as "deferred", and go on.
+- If pages start to refuse you or you hit rate limits: submit what you could not check as "deferred", slow down for a while, and speed up again when it is calm.
 - If LeadForge rejects a result, read the reason, correct it from the page and send it again. If the connection fails, wait a minute and try again with the same item_id. Sending twice is safe.
 - If you run out of free usage or time in the middle, submit what you have. Items you did not submit come back to the list by themselves after 3 hours.
 
