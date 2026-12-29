@@ -162,6 +162,68 @@ def test_pdf_text_window_is_300_characters():
     assert (r2.binding, r2.tier) == ("none", "D")
 
 
+def make_pdf(*lines):
+    """A one-page PDF with each (x, y, text) drawn in the given order."""
+    ops = "".join(f"BT /F1 11 Tf 1 0 0 1 {x} {y} Tm ({t}) Tj ET\n" for x, y, t in lines).encode("latin-1")
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+            b"<</Length %d>>stream\n%s\nendstream" % (len(ops), ops),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, at = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        at.append(len(out))
+        out += b"%d 0 obj%s endobj\n" % (i, o)
+    xref = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % a for a in at)
+    return out + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % xref
+
+
+def test_pdf_columns_keep_each_name_with_its_number():
+    body = make_pdf((50, 700, "Dr. Bharath Chhabria"), (50, 680, "Contact: 9902555000"),
+                    (320, 700, "Dr. Harshith Rao"), (320, 680, "Contact: 9845012345"))
+    recs = documents.records_from_text(documents.pdf_text(body), "https://acme.in/a.pdf", "acme.in")
+    assert {r.phone.e164: f"{r.first} {r.last}" for r in recs} == {
+        "+919902555000": "Bharath Chhabria", "+919845012345": "Harshith Rao"}
+
+
+def test_unreadable_pdfs_give_no_text(monkeypatch):
+    good = make_pdf((50, 700, "Contact person: Asha Rao, reception desk"))
+    assert "Asha Rao" in documents.pdf_text(good)
+    assert documents.pdf_text(b"%PDF-1.4 this is not really a PDF") == ""
+    assert documents.pdf_text(b"<html>") == "" and documents.pdf_text(b"") == ""
+
+    def hangs(*a, **k):
+        raise documents.subprocess.TimeoutExpired("pdftext", 60)
+    monkeypatch.setattr(documents.subprocess, "run", hangs)
+    assert documents.pdf_text(good) == ""
+
+
+def test_pdf_reader_cleans_control_characters():
+    from sources import pdftext
+    assert pdftext.clean("Asha\r\nRao 442\x028500\x15") == "Asha\nRao 442-8500"
+
+
+def test_document_rows_do_not_swap_names():
+    text = ("1 Dr. Rajni Mittal M.D Nodal Officer\nDeptt. of Gynaecology\n9810501531\n"
+            "2 Dr. Harsh Vardhan Singh Senior Biochemist\n(IT)\n9810910824\n"
+            "3\nMrs. Sulakshna Chopra\nTutor 9811279934\n4 Mr. Sameer Khan")
+    recs = documents.records_from_text(text, "https://acme.in/a.pdf", "acme.in")
+    assert [(r.phone.e164[3:], r.first, r.last) for r in recs] == [
+        ("9810501531", "Rajni", "Mittal"), ("9810910824", "Harsh", "Singh"), ("9811279934", "Sulakshna", "Chopra")]
+
+
+def test_labelled_name_after_the_number_still_counts():
+    text = "(323) 442-8958\nAttn: Rod Hanners, CEO\nKeck Hospital\n(323) 865-6924\nAttn: Marty Sargeant, CEO"
+    recs = documents.records_from_text(text, "https://acme.com/a.pdf", "acme.com")
+    assert [r.last for r in recs] == ["Hanners", "Sargeant"]
+
+
+def test_by_line_keeps_wrapped_names_and_leaves_web_pages_alone():
+    assert [n.full for n in phones.find_names("Dr. Asha\nRao", by_line=True)] == ["Asha Rao"]
+    assert [n.full for n in phones.find_names("Mumbai Office\nAsha Rao, Director", by_line=True)] == ["Asha Rao"]
+    assert [n.full for n in phones.find_names("Mrs. Asha Rao\nTutor")] == ["Asha Rao Tutor"]      # unchanged
+
+
 # ---------------------------------------------------------------- tiers and assignment
 def test_tier_rules_including_d():
     t = phones.compute_tier
@@ -398,6 +460,7 @@ class FakeSession:
 
 
 def test_second_run_makes_zero_http_requests_for_cached_urls(tmp_path, monkeypatch):
+    monkeypatch.setattr(lf, "utc_now", lambda: "2026-12-29T00:00:00Z")     # rows carry the time they were found
     monkeypatch.setattr(lf.HostThrottle, "wait", lambda self, host: None)
     pages = {
         "https://acme.in/robots.txt": (200, "User-agent: *\nDisallow:\n", "text/plain"),

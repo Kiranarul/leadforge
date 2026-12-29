@@ -333,10 +333,12 @@ def name_tokens(s: str, company: str = "") -> tuple | None:
     return got[0] if got else None
 
 
-def find_names(text: str, known: tuple | list = (), company: str = "") -> list[Name]:
+def find_names(text: str, known: tuple | list = (), company: str = "", by_line: bool = False) -> list[Name]:
     """Names in `text`: names already found on the site, plus names with a cue
     (an honorific, a label such as 'Contact person:', or a job title right after).
-    A capitalised pair with no cue is ignored: on contact pages it is usually a place."""
+    A capitalised pair with no cue is ignored: on contact pages it is usually a place.
+    by_line (documents): a name that is complete on its own line does not run into the next
+    one ("Sulakshna Chopra" / "Tutor"); a name that is really wrapped is still read whole."""
     company_words = frozenset(w.lower() for w in re.findall(r"[A-Za-z]{3,}", company or ""))
     found: list[Name] = []
 
@@ -361,11 +363,18 @@ def find_names(text: str, known: tuple | list = (), company: str = "") -> list[N
                 lab = m.group("label").lower()
                 if PERSON_TITLE_RE.search(lab):
                     title = m.group("label").strip().title()
-            got = _name_tokens(m.group("name"), company_words, trim="head" if cue == "titled" else "tail")
+            name, base, got = m.group("name"), m.start("name"), None
+            trim = "head" if cue == "titled" else "tail"
+            if by_line and "\n" in name:            # a title follows its name, other cues come before it
+                cut = name.rindex("\n") + 1 if trim == "head" else 0
+                line = name[cut:] if trim == "head" else name[:name.index("\n")]
+                got = _name_tokens(line, company_words, trim=trim)
+                if got:
+                    base += cut
+            got = got or _name_tokens(name, company_words, trim=trim)
             if not got:
                 continue
             toks, a, b = got
-            base = m.start("name")
             add(Name(base + a, base + b, toks, title=title[:60], cue=cue))
     found.sort(key=lambda n: n.start)
     return found

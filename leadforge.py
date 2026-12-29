@@ -2342,7 +2342,7 @@ def tcp_probe(host: str, port: int, proxy: ProxyConfig | None, timeout: float = 
 def cmd_selftest(args) -> int:
     print(f"LeadForge {VERSION} self-test on Python {sys.version.split()[0]}")
     for mod, pkg in (("requests", "requests"), ("bs4", "beautifulsoup4"), ("dns", "dnspython"), ("socks", "PySocks"),
-                     ("phonenumbers", "phonenumbers"), ("pdfplumber", "pdfplumber")):
+                     ("phonenumbers", "phonenumbers"), ("pypdfium2", "pypdfium2")):
         print(f"  dependency {pkg}: {'ok' if importlib.util.find_spec(mod) else 'MISSING'}")
     proxy = load_proxy(args)
     raw_set = bool(os.environ.get("SOCKS5_PROXY", "").strip()) and args.proxy_env

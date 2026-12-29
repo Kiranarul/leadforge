@@ -377,7 +377,7 @@ removes the link and the shortcut.
 | HTTP in flight, all sites | 8 at once |
 | IndiaMART / TradeIndia | 1 request per 4 s, at most 2 listings per company, cached |
 | Tender URLs | 1 request per 5 s, cached |
-| PDFs | max 20 MB and 60 s each, max 50 pages read |
+| PDFs | max 20 MB and 60 s each, max 50 pages read, by PDFium (the PDF engine of Chrome) in a separate process, so a broken file costs one PDF and not the batch |
 | Cache | every URL is looked up in the disk cache before any request |
 
 ## Output

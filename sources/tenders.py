@@ -62,7 +62,7 @@ def _domain_near(text: str, start: int, end: int, window: int) -> str:
 def parse_tender_text(text: str, url: str, regions: tuple = ("IN",), window: int = phones.PDF_WINDOW) -> list[Record]:
     text = re.sub(r"[ \t\r\f\v]+", " ", _deobfuscate(text or ""))
     org = organisation(text)
-    names = phones.find_names(text, (), org)
+    names = phones.find_names(text, (), org, by_line=True)
     recs = []
     for start, end, ph in phones.find_numbers(text, regions):
         n = phones.nearest_name(names, start, end, window=window)
