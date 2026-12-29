@@ -124,3 +124,33 @@ def test_verified_contacts_skips_masked_surnames(tmp_path):
         w.writerow({"email": "real@acme.com", "domain": "acme.com", "status": "valid", "first": "Jane", "last": "Doe"})
     rows = list(postroom_sync.verified_contacts(valid))
     assert [r["email"] for r in rows] == ["real@acme.com"]
+
+
+def _leads(path, n):
+    _write_csv(path, lf.FIELDS, [lf.make_row(email=f"p{i}@acme.com", first="P", last=f"Q{i}", company="Acme", domain="acme.com", status="valid") for i in range(n)])
+
+
+def test_a_passing_server_error_is_tried_again(tmp_path, monkeypatch):
+    _leads(tmp_path / "valid.csv", 150)
+    s, waits = FakeSession(post_replies=[FakeResponse(500), FakeResponse(503)]), []
+    monkeypatch.setattr(postroom_sync.requests, "Session", lambda: s)
+    assert postroom_sync.sync(tmp_path / "valid.csv", "https://crm.example", "t", sleep=waits.append)["added"] == 150
+    assert waits == [3, 10]
+
+
+def test_one_failing_batch_does_not_hold_up_the_others(tmp_path, monkeypatch):
+    _leads(tmp_path / "valid.csv", 250)
+    s = FakeSession(post_replies=[FakeResponse(500)] * 4)
+    monkeypatch.setattr(postroom_sync.requests, "Session", lambda: s)
+    with pytest.raises(ValueError, match="HTTP 500 on batch 1; the other batches were saved"):
+        postroom_sync.sync(tmp_path / "valid.csv", "https://crm.example", "t", sleep=lambda _s: None)
+    assert [len(c[2]["contacts"]) for c in s.calls if c[0] == "POST"] == [100, 100, 100, 100, 100, 50]
+
+
+def test_a_refusal_stops_at_once(tmp_path, monkeypatch):
+    _leads(tmp_path / "valid.csv", 250)
+    s = FakeSession(post_replies=[FakeResponse(401)])
+    monkeypatch.setattr(postroom_sync.requests, "Session", lambda: s)
+    with pytest.raises(ValueError, match="HTTP 401 on batch 1"):
+        postroom_sync.sync(tmp_path / "valid.csv", "https://crm.example", "t", sleep=lambda _s: None)
+    assert sum(c[0] == "POST" for c in s.calls) == 1

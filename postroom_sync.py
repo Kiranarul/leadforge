@@ -4,6 +4,7 @@ import argparse
 import csv
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -95,7 +96,22 @@ def _contacts(path, profiles, wanted, evidence):
                    "source_date": source_date, "company_source_date": company_source_date}
 
 
-def sync(path, origin, token, max_age_days=None, now=None):
+def _send(client, url, token, batch, sleep):
+    """One batch. A passing server error is tried again: the import skips contacts it already has."""
+    for wait in (3, 10, 30, None):
+        try:
+            response = client.post(url, headers={"Authorization": f"Bearer {token}"}, json={"contacts": batch}, allow_redirects=False, timeout=40)
+            code = response.status_code
+        except (requests.ConnectionError, requests.Timeout):
+            code = 0
+        if code == 200:
+            return 200, response.json()
+        if wait is None or (code and code < 500 and code != 429):
+            return code, {}
+        sleep(wait)
+
+
+def sync(path, origin, token, max_age_days=None, now=None, sleep=time.sleep):
     parsed = urlsplit(origin)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.path or parsed.query or parsed.fragment or not token:
         raise ValueError("Postroom requires an HTTPS origin and an import credential.")
@@ -117,14 +133,18 @@ def sync(path, origin, token, max_age_days=None, now=None):
                     totals["outdated"] += 1
                     continue
             sendable.append(row)
+        failed = []
         for index in range(0, len(sendable), 100):
-            response = client.post(f"{origin}/api/integrations/leadforge/contacts", headers={"Authorization": f"Bearer {token}"},
-                                   json={"contacts": sendable[index:index + 100]}, allow_redirects=False, timeout=40)
-            if response.status_code != 200:
-                raise ValueError(f"Postroom returned HTTP {response.status_code} on batch {index // 100 + 1}.")
-            result = response.json()
+            code, result = _send(client, f"{origin}/api/integrations/leadforge/contacts", token, sendable[index:index + 100], sleep)
+            if code != 200:
+                if code and code < 500:                  # refused, not a hiccup: the next batch would be refused too
+                    raise ValueError(f"Postroom returned HTTP {code} on batch {index // 100 + 1}.")
+                failed.append((index // 100 + 1, code))
+                continue
             for key in ("added", "skipped", "ignored", "invalid", "companies_created"):
                 totals[key] += int(result.get(key) or 0)
+        if failed:                                       # the other batches are in; the next sync brings these
+            raise ValueError("Postroom returned " + ", ".join(f"HTTP {code} on batch {n}" if code else f"no answer on batch {n}" for n, code in failed) + "; the other batches were saved.")
     return totals
 
 

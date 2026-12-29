@@ -169,6 +169,10 @@ if ($apiCheck) {
   if ($LASTEXITCODE -ne 0) { Write-Host 'Note: the API check failed; continuing with what was checked.' }
 }
 
+# Accept-all companies found just now: their published staff addresses go to Postroom's "published" group.
+& $Python (Join-Path $PSScriptRoot 'research.py') --out $outDir --published
+if ($LASTEXITCODE -ne 0) { Write-Host 'Note: the published list was not refreshed; continuing.' }
+
 git -C $DataDir add out
 git -C $DataDir diff --cached --quiet
 if ($LASTEXITCODE -eq 0) { Write-Host 'Nothing changed. Done.' -ForegroundColor Green; exit 0 }
