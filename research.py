@@ -383,6 +383,7 @@ NOT_IT = re.compile(r"marketing|digital health|medical director|professor|facult
 SIZE_ORDER = {"201-1000": 0, "51-200": 1, "1001+": 2, "11-50": 3, "": 4}
 INDIA = ["Chennai", "Bengaluru", "Hyderabad", "Mumbai", "Pune", "Delhi NCR", "Ahmedabad", "Kolkata", "Coimbatore", "Kochi", "Jaipur", "Lucknow", "Indore", "Visakhapatnam", "Nagpur", "Vadodara"]
 KINDS = ["private hospitals and hospital groups", "diagnostic laboratories and health technology companies", "manufacturers", "pharmaceutical and medical device companies", "banks, insurers and financial technology companies"]
+OWN = ("infinitesol.com", "infinitesol.io")       # the seller itself is never a prospect
 SHARE = {"check_person": 25, "find_person": 30, "find_email_style": 20, "register_contact": 15, "find_companies": 10}
 
 
@@ -397,7 +398,7 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
     named = [r for r in people + catchall if r["first"] and r["last"] and "*" not in r["first"] + r["last"]]
     info = {(c.get("domain") or "").lower(): c for c in companies}
     state = enrich.State(out / "enrich-state.json").data["patterns"]
-    mails, blocked = set(ignored_emails), tuple(ignored_domains)
+    mails, blocked = set(ignored_emails), (*ignored_domains, *OWN)
     skip = lambda d: any(d == b or d.endswith("." + b) for b in blocked)
     size = lambda d: (info.get(d) or {}).get("size") or ""
     valid = {r["domain"].lower() for r in people if r["status"] == "valid"}
