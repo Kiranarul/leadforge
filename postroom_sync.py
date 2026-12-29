@@ -74,6 +74,8 @@ def verified_contacts(path):
                    **{field: (profile.get(field) or "")[:300] for field in ("city", "state", "country", "address")},
                    "email": address, "first_name": first[:100], "last_name": last[:100],
                    "company": (row.get("company") or domain)[:150], "title": (row.get("title") or "")[:200],
+                   "linkedin": (row.get("linkedin") or "").strip()[:300],
+                   "company_linkedin": (profile.get("linkedin") or "").strip()[:300],
                    "company_phone": (row.get("company_phone_e164") or row.get("company_phone") or "")[:40],
                    "source_date": source_date, "company_source_date": company_source_date}
 

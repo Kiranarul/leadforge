@@ -66,12 +66,12 @@ def _write_csv(path, fieldnames, rows):
 def test_sync_fetches_ignored_list_and_sends_source_dates(tmp_path, monkeypatch):
     valid = tmp_path / "valid.csv"
     company_info = tmp_path / "company-info.csv"
-    _write_csv(company_info, ["domain", "website", "city", "state", "country", "address", "checked_at"], [
-        {"domain": "acme.com", "website": "https://acme.com", "city": "Pune", "state": "MH", "country": "India", "address": "1 Road", "checked_at": "2026-12-15"},
+    _write_csv(company_info, ["domain", "website", "city", "state", "country", "address", "linkedin", "checked_at"], [
+        {"domain": "acme.com", "linkedin": "https://www.linkedin.com/company/acme", "website": "https://acme.com", "city": "Pune", "state": "MH", "country": "India", "address": "1 Road", "checked_at": "2026-12-15"},
         {"domain": "blocked.io", "website": "https://blocked.io", "city": "NYC", "state": "NY", "country": "US", "address": "2 Ave", "checked_at": "2026-12-14"},
     ])
     _write_csv(valid, lf.FIELDS, [
-        lf.make_row(email="ada@acme.com", first="Ada", last="Lovelace", title="CISO", company="Acme", domain="acme.com", status="valid", verified_at="2026-12-16T10:00:00Z"),
+        lf.make_row(email="ada@acme.com", first="Ada", last="Lovelace", title="CISO", linkedin="https://www.linkedin.com/in/ada", company="Acme", domain="acme.com", status="valid", verified_at="2026-12-16T10:00:00Z"),
         lf.make_row(email="old@acme.com", first="Old", last="Lead", title="CTO", company="Acme", domain="acme.com", status="valid", found_at="2026-06-01T00:00:00Z", verified_at="2026-12-16T10:00:00Z"),
         lf.make_row(email="skip@acme.com", first="Skip", last="Me", domain="acme.com", status="valid", verified_at="2026-12-16T10:00:00Z"),
         lf.make_row(email="bob@blocked.io", first="Bob", last="Blocked", domain="blocked.io", status="valid", verified_at="2026-12-16T10:00:00Z"),
@@ -87,6 +87,8 @@ def test_sync_fetches_ignored_list_and_sends_source_dates(tmp_path, monkeypatch)
     sent = session.calls[1][2]["contacts"]
     assert [c["email"] for c in sent] == ["ada@acme.com", "old@acme.com"]
     assert sent[0]["source_date"] == "2026-12-16T10:00:00Z"
+    assert (sent[0]["linkedin"], sent[0]["company_linkedin"]) == ("https://www.linkedin.com/in/ada", "https://www.linkedin.com/company/acme")
+    assert (sent[1]["linkedin"], sent[1]["company_linkedin"]) == ("", "https://www.linkedin.com/company/acme")
     assert sent[0]["company_source_date"] == "2026-12-15"
     assert sent[1]["source_date"] == "2026-06-01T00:00:00Z"
 
