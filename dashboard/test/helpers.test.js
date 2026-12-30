@@ -100,6 +100,32 @@ test("a good second person for the same task keeps it away from Muse", async () 
   const { go, who, merge } = await ready(1, 5, { type: "find_companies", payload: { search: "Labs in Erode, India" } }); const r = rowsOf(await go()); assert.equal(r.length, 5);
   await go([fill(r[0], { Organisation: "Erode Labs", "Website found": "erodelabs.in" })], T + H4); await merge("refused"); assert.equal(who(1), "done/sheet", "a search for new companies is not worth a second look");
 });
+test("new companies: what we have is named before the search and dropped after it", async () => {
+  const { env, go, who } = await ready(1, 5, { type: "find_companies", payload: { search: "hospitals in and around Boston, USA", city: "Boston" } }); const DAY = 86400;
+  env.db.exec("INSERT INTO prospects (domain, name, region) VALUES ('old.org', 'Old', 'Boston'), ('far.org', 'Far', 'Miami'); INSERT INTO research_known VALUES ('chain.com'), ('trust.co.in')");
+  const r = rowsOf(await go()); assert.equal(r.length, 5); assert.match(r[0][1], /5 organisations that we do not have yet: hospitals.*skip them: old\.org\./); assert.match(r[1][1], /first row of this task/); assert.ok(!r[1][1].includes("old.org") && !r[0][1].includes("far.org"));
+  const co = (i, name, site) => fill(r[i], { Organisation: name, "Website found": site, "Page link": `https://${site.replace(/^https?:\/\//, "").split("/")[0]}/team` });
+  const b = await go([co(0, "New One", "https://www.new1.org/home"), co(1, "Old", "old.org"), co(2, "Chain Boston", "boston.chain.com"), co(3, "New One again", "new1.org"), co(4, "Trust", "www.trust.co.in")], T + H4);
+  assert.deepEqual([b.answers.received, b.answers.already_known], [1, 4]); assert.match(b.chat_line, /4 organisation\(s\) you named are already in LeadForge/);
+  const [got] = (await R.unhandled(env)).results; assert.deepEqual(got.result.people.map((p) => p.organisation), ["New One"]); assert.match(got.result.notes, /^Already in LeadForge: old\.org, chain\.com, new1\.org, trust\.co\.in\./); assert.equal(who(1), "done/sheet");
+  assert.equal(env.db.prepare("SELECT not_before n FROM research_items").get().n, T + H4 + 90 * DAY, "one new company is not enough to ask again soon");
+});
+test("a search with nothing new gets one other try, then rests; a good one comes back in three days", async () => {
+  const { env, go, who, muse } = await ready(2, 5, { type: "find_companies", payload: { search: "clinics in and around Denver, USA", city: "Denver" } }); const DAY = 86400; const at = (id) => env.db.prepare("SELECT not_before n FROM research_items WHERE id = ?").get(id).n;
+  env.db.exec("INSERT INTO research_known VALUES ('known.org')"); const r = rowsOf(await go()); const co = (row, name, site) => fill(row, { Organisation: name, "Website found": site, "Page link": `https://${site}/team` });
+  const mine = (l, id) => l.filter((x) => x[0] === id); const [a, z] = [mine(r, 1), mine(r, 2)];
+  const b = await go([co(a[0], "Known", "known.org"), ...a.slice(1).map((x) => none(x)), co(z[0], "A", "a.org"), co(z[1], "B", "b.org"), fill(z[2], { Organisation: "", "Website found": "c.org" })], T + H4);
+  assert.deepEqual([b.answers.second_try, b.answers.received, b.answers.already_known], [1, 1, 1]); assert.equal(at(2), T + H4 + 3 * DAY); assert.equal((await R.unhandled(env)).results.find((x) => x.result.people.length).result.people.length, 2, "a row without a name does not count");
+  const again = mine(rowsOf(b), 1); assert.match(again[0][1], /skip them: known\.org, a\.org, b\.org\./); assert.doesNotMatch(again[0][1], /Second try/); assert.notEqual(again[0][2], a[0][2]);
+  assert.equal((await go(again.map((x) => none(x)), T + 2 * H4)).answers.received, 1); assert.deepEqual([who(1), at(1)], ["done/sheet", T + 2 * H4 + 90 * DAY]); assert.equal((await muse(T + 3 * H4)).length, 0, "Muse never searches for companies");
+  await R.queue(env, { items: [item(2, { type: "find_companies" })], diff: true }, T + 4 * DAY); assert.equal(who(2), "open/");
+});
+test("at most one company search per helper, and the rows are spread evenly", async () => {
+  const { env, go } = await ready(16, 20); await R.queue(env, { items: Array.from({ length: 9 }, (_, i) => item(i + 101, { type: "find_companies", priority: 0, payload: { search: "labs in and around Ohio City", city: "X" } })) }, T);
+  const a = await go(); const wide = (l) => new Set(l.rows.filter((x) => /do not have yet/.test(x[1])).map((x) => x[0])).size; const sizes = a.lists.map((l) => l.rows.length);
+  assert.equal(a.lists.reduce((n, l) => n + wide(l), 0), 4); assert.equal(new Set(rowsOf(a).map((x) => x[0])).size, 20); assert.ok(Math.max(...sizes) <= 13 && Math.min(...sizes) >= 6, String(sizes));
+  for (const l of a.lists) for (const m of a.lists) if (l !== m) assert.ok(!l.rows.some((x) => m.rows.some((y) => y[0] === x[0])), "a task never spans two tabs");
+});
 test("the owner's switches hold, and nothing is lost while Meta AI is paused", async () => {
   const { env, go, muse } = await ready(5, 5); const link = "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit#gid=0";
   await go([], T, { sheet_link: link }); assert.equal((await R.overview(env, T)).sheet.link, link.split("#")[0]);

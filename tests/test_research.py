@@ -209,6 +209,22 @@ def test_backlog_fills_the_day_from_earlier_searches():
     assert [b for op, b in calls if op == "add"] == [{"id": 1, "domains": ["a.com", "d.com"]}, {"id": 2, "domains": ["b.com"]}]
 
 
+def test_company_searches_cover_the_us_first_and_name_their_city(tmp_path):
+    setup_rows(tmp_path, [])
+    q = [i for i in research.build_queue(tmp_path, []) if i["type"] == "find_companies"]
+    assert len(q) == len({i["key"] for i in q}) == len(research.US) * len(research.US_KINDS) + len(research.INDIA) * len(research.KINDS) == 200
+    assert q[0]["key"] == "companies:new york:hospitals and health systems" and q[0]["payload"]["city"] == "New York"
+    assert q[0]["payload"]["search"].endswith("in and around New York, New York, USA") and q[-1]["payload"]["search"].endswith("Vadodara, India")
+    assert [i["key"] for i in research.build_queue(tmp_path, [], finished={q[0]["key"]}) if i["type"] == "find_companies"][0] == q[1]["key"]
+
+
+def test_companies_that_must_not_be_contacted_count_as_known(tmp_path):
+    setup_rows(tmp_path, [])
+    sent = []
+    research.push_known(type("D", (), {"call": lambda _s, name, body: sent.extend(body["domains"])})(), tmp_path, None, {"stop.org"})
+    assert "stop.org" in sent
+
+
 def test_known_companies_come_from_every_list(tmp_path):
     setup_rows(tmp_path, [dict(email="", first="A", last="B", domain="acme.com", status="name_only")])
     (tmp_path / "done.txt").write_text("done.org\n", encoding="utf-8")

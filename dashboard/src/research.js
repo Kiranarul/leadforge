@@ -181,7 +181,7 @@ export async function startSearches(env, s, body, t) {
   return { searches: out, ...room(s, await issuedToday(env, t)) };
 }
 
-const domainOf = (v) => { const d = String(v || "").trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split(/[/?#:]/)[0].replace(/^www\./, "").replace(/\.+$/, ""); return /^(?:[a-z0-9-]+\.)+[a-z]{2,24}$/.test(d) ? d : ""; };
+export const domainOf = (v) => { const d = String(v || "").trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "").split(/[/?#:]/)[0].replace(/^www\./, "").replace(/\.+$/, ""); return /^(?:[a-z0-9-]+\.)+[a-z]{2,24}$/.test(d) ? d : ""; };
 export async function known(env, body) {
   const asked = [...new Set(list(body && body.websites, 200).map(domainOf).filter(Boolean))];
   const r = await env.DB.prepare(`SELECT value AS d FROM json_each(?) WHERE value IN (SELECT domain FROM research_known) OR value IN (SELECT domain FROM prospects)`).bind(JSON.stringify(asked)).all();

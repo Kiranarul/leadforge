@@ -578,6 +578,12 @@ def add_domains(path: Path, pairs: list[tuple[str, str]], done: set[str]) -> int
 SIZE_ORDER = {"201-1000": 0, "51-200": 1, "1001+": 2, "11-50": 3, "": 4}
 INDIA = ["Chennai", "Bengaluru", "Hyderabad", "Mumbai", "Pune", "Delhi NCR", "Ahmedabad", "Kolkata", "Coimbatore", "Kochi", "Jaipur", "Lucknow", "Indore", "Visakhapatnam", "Nagpur", "Vadodara"]
 KINDS = ["private hospitals and hospital groups", "diagnostic laboratories and health technology companies", "manufacturers", "pharmaceutical and medical device companies", "banks, insurers and financial technology companies"]
+US = {"New York": "New York", "Los Angeles": "California", "Chicago": "Illinois", "Houston": "Texas", "Phoenix": "Arizona", "Philadelphia": "Pennsylvania", "Dallas": "Texas", "Atlanta": "Georgia", "Boston": "Massachusetts",
+      "Miami": "Florida", "Washington": "DC", "San Francisco": "California", "Seattle": "Washington", "Denver": "Colorado", "San Diego": "California", "Minneapolis": "Minnesota", "Tampa": "Florida", "Detroit": "Michigan",
+      "St. Louis": "Missouri", "Baltimore": "Maryland", "Charlotte": "North Carolina", "San Antonio": "Texas", "Austin": "Texas", "Orlando": "Florida", "Portland": "Oregon", "Sacramento": "California", "Pittsburgh": "Pennsylvania",
+      "Las Vegas": "Nevada", "Cincinnati": "Ohio", "Kansas City": "Missouri", "Columbus": "Ohio", "Cleveland": "Ohio", "Indianapolis": "Indiana", "Nashville": "Tennessee", "Milwaukee": "Wisconsin", "Raleigh": "North Carolina",
+      "Salt Lake City": "Utah", "Jacksonville": "Florida", "Memphis": "Tennessee", "Louisville": "Kentucky"}
+US_KINDS = ["hospitals and health systems", "medical groups, clinics and surgery centers with several locations", "diagnostic laboratories, imaging centers and health technology companies"]
 OWN = ("infinitesol.com", "infinitesol.io")       # the seller itself is never a prospect
 SHARE = {"check_person": 25, "find_person": 30, "find_email_style": 20, "register_contact": 15, "find_companies": 10}
 
@@ -618,9 +624,9 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
     for r in register.read_rows(out / register.FILE):
         if not r["website"] and (r["type"] in ("Hospital", "Community health centre", "Psychiatric hospital", "Rehabilitation hospital") or int(r["sites"] or 0) >= 3):
             lists["register_contact"].append((f"npi:{r['npi']}", {"organisation": r["company"][:120], "place": f"{r['city']}, {r['state']}", "person": {"name": f"{r['first']} {r['last']}", "title": r["title"][:120]}}))
-    for kind in KINDS:
-        for city in INDIA:
-            lists["find_companies"].append((f"companies:{city}:{kind}".lower(), {"search": f"{kind} with 50 or more staff in and around {city}, India", "want": "up to 8 organisations"}))
+    places = [(kind, city, f"{city}, {state}, USA") for kind in US_KINDS for city, state in US.items()] + [(kind, city, f"{city}, India") for kind in KINDS for city in INDIA]
+    for kind, city, place in places:                     # the dashboard brings a search back while it still finds new companies
+        lists["find_companies"].append((f"companies:{city}:{kind}".lower(), {"search": f"{kind} with 50 or more staff in and around {place}", "city": city, "want": "up to 5 organisations"}))
     items = []
     for kind, got in lists.items():                      # a fixed mix: each day holds some of every job type
         for i, (key, payload) in enumerate([x for x in got if x[0][:200] not in finished][:600]):
@@ -635,9 +641,9 @@ def push_queue(dash: Dashboard, items: list[dict]) -> int:
     return dash.call("queue", {"items": [], "keep": [x["key"] for x in items]})["removed"] if items else 0
 
 
-def push_known(dash: Dashboard, out: Path, domains_file: str | None) -> int:
-    """Every company LeadForge already has, so the assistant's own searches skip them."""
-    names = {r["domain"].strip().lower() for f in ("people.csv", "catchall.csv", "review.csv") for r in lf.read_csv_rows(out / f)} | set(OWN)
+def push_known(dash: Dashboard, out: Path, domains_file: str | None, blocked=()) -> int:
+    """Every company LeadForge already has or must not contact, so a search for new companies skips them."""
+    names = {r["domain"].strip().lower() for f in ("people.csv", "catchall.csv", "review.csv") for r in lf.read_csv_rows(out / f)} | set(OWN) | set(blocked)
     for p in (out / lf.DONE_FILE, Path(domains_file) if domains_file else None):
         if p is not None and p.exists():
             names |= {lf.normalize_domain(x) or "" for x in p.read_text(encoding="utf-8").splitlines()}
@@ -684,9 +690,10 @@ def main(argv=None) -> int:
             dash.call("handled", {"handled": handled[i:i + 400]})
         pending.unlink()
     if a.queue:
-        items = build_queue(out, dash.call("companies")["companies"], *ignored(), finished=set(dash.call("finished")["keys"]))
+        stop = ignored()
+        items = build_queue(out, dash.call("companies")["companies"], *stop, finished=set(dash.call("finished")["keys"]))
         removed = push_queue(dash, items)
-        known = push_known(dash, out, a.domains)
+        known = push_known(dash, out, a.domains, stop[1])
         print(f"Research: {len(items)} item(s) on the work list, {removed} no longer needed, {known} known companies.")
     return 0
 
