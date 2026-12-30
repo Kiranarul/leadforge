@@ -163,7 +163,7 @@ async function chatLine(env, since) {
   if (!r.length) return "";
   const bad = r.filter((x) => ["refused", "unproven"].includes(x.verdict)); const n = (rx) => bad.filter((x) => rx.test(x.note || "")).length;
   const why = [[n(/not found on the page/), "the name was not on the page", "Open the page and copy the words that show the name."], [n(/job title/), "the job title was not next to the name", "Use a page that shows the name and the job title together."],
-    [n(/could not open/), "the page could not be opened", "Choose a page that opens without signing in."], [n(/website/), "the website belongs to someone else", "Check that the home page shows the organisation's name."]].filter((x) => x[0]).sort((a, b) => b[0] - a[0]);
+    [n(/do not name the company/), "the page did not name the company", "Use a page that shows the person together with the company."], [n(/could not open/), "the page could not be opened", "Choose a page that opens without signing in."], [n(/website/), "the website belongs to someone else", "Check that the home page shows the organisation's name."]].filter((x) => x[0]).sort((a, b) => b[0] - a[0]);
   return `I checked ${r.length} answer(s) that named someone: ${r.length - bad.length} held up, ${bad.length} did not${why.length ? " (" + why.map((x) => `${x[1]}: ${x[0]}`).join(", ") + "). " + why[0][2] : "."}`;
 }
 const WHY = { refused: "LeadForge did not find the name on that page.", unproven: "LeadForge could not prove it from that page.", nothing: "Nothing was found." };

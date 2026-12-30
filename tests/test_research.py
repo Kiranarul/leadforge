@@ -474,3 +474,14 @@ def test_an_answer_to_a_task_about_a_job_title_adds_nobody(tmp_path):
 
 def test_names_in_capitals_are_written_normally():
     assert research.split_person("MR. NACHUM ROKEACH") == ("Nachum", "Rokeach") and research.split_person("Jane McDonald, MD") == ("Jane", "McDonald") and research.split_person("J. B. Roe") == ("J. B.", "Roe")
+
+
+def test_an_answer_in_the_wrong_row_does_not_reach_that_company(tmp_path):
+    setup_rows(tmp_path)
+    other = {"organisation": "Zenith Labs", "website": "zenithlabs.in"}
+    p = person(email="", page="https://acme.com/team")
+    handled, _, _ = merge_meta(tmp_path, meta([p], site="zenithlabs.in", item=other))
+    assert handled[0]["verdict"] == "unproven" and "do not name the company" in handled[0]["note"] and rows(tmp_path) == {}
+    page = "Panel: Anil Rao, CIO, Zenith Laboratories"
+    assert research.names_company(page, "Zenith Labs Pvt Ltd", "zenithlabs.in", "https://news.com/x") and research.names_company("", "Zenith Labs", "zenithlabs.in", "https://www.zenithlabs.in/team")
+    assert not research.names_company(page, "City General Hospital", "cgh.org", "https://news.com/x") and not research.names_company(page, "", "", "https://news.com/x")

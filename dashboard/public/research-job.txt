@@ -17,7 +17,7 @@ DO THIS NOW, ONCE
 3. Make a small reusable tool for the exchange, so it runs without thinking about the rows.
 4. Tell me "Ready".
 
-EXCHANGE, every day every 2 hours from 08:00 to 22:00 India time
+EXCHANGE, every day at every full hour from 08:00 to 22:00 India time
 1. Send all rows of the four Helper tabs, unchanged, with exchangeWithMetaAi.
 2. Write the lists you get back into the same tabs: the columns as the header, then the rows, and nothing of the old rows left.
 3. If chat_line is not empty, add it to Team chat as a row from LeadForge to Meta AI, Status "open".

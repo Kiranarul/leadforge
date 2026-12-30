@@ -172,6 +172,17 @@ def site_fits(page: tuple[str, str], organisation: str) -> bool:
     return (len(joined) > 5 and joined in page_text) or 3 * sum(f" {w} " in spaced or (len(w) > 4 and w in page_text) for w in want) >= 2 * len(want)
 
 
+COMMON = GENERIC | {"super", "speciality", "specialty", "rehabilitation", "treatment", "university", "national", "american", "first", "city"}
+
+
+def names_company(text: str, organisation: str, domain: str, link: str) -> bool:
+    """Is this page about that company? An answer written into the wrong row of the Sheet must not reach another company."""
+    if domain and same_company(domain, lf.normalize_domain(link) or ""):
+        return True
+    label, own = _letters(domain.split(".")[0]), [w for w in _words(organisation).split() if len(w) > 3 and w not in COMMON]
+    return site_fits(("ok", text), organisation) or bool(own and f" {own[0]} " in _words(text)) or (len(label) > 3 and label in _letters(_plain(text)))
+
+
 def _public(url: str) -> bool:
     host = urlsplit(url).hostname or ""
     try:
@@ -405,9 +416,13 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
                 missing = person_on(text, first, last, p.get("title") or "") if page_state in ("ok", "thin") else "page"
                 copy = copies.get(p["page_link"], ("blocked", "", ""))
                 if missing and copy[0] in ("ok", "thin") and not person_on(copy[1], first, last, p.get("title") or ""):
-                    missing, p["page_year"] = "", p.get("page_year") or copy[2]
+                    missing, p["page_year"], text = "", p.get("page_year") or copy[2], copy[1]
                 if missing:
                     done["unopened" if missing == "page" or page_state == "thin" else "title_not_on_page" if missing == "title" else "not_on_page"] += 1
+                    continue
+                wrote = (p.get("email") or "").lower()
+                if not names_company(text, (p if x["type"] == "find_companies" else item).get("organisation") or "", d, p["page_link"]) and not (wrote and same_company(d, mail_domain(wrote))):
+                    done["company_not_on_page"] += 1
                     continue
                 done["proven"] += 1
                 done["successor"] += lf.name_key(p["name"]) != lf.name_key(str((item.get("person") or {}).get("name") or ""))
@@ -482,9 +497,9 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
         if done["look"] or extra:
             notes.append({"date": stamp[:10], "company": item.get("organisation") or "", "website": site, "type": x["type"], "note": extra[:600], "look": "yes" if done["look"] else ""})
         verdict = ("look" if done["look"] else "added" if done["added"] or done["email"] or done["website"] else "updated" if done["updated"] or done["left"] or done["marked"]
-                   else "nothing" if x["result"]["outcome"] in ("not_found", "deferred") else "known" if done["proven"] else "unproven" if done["unopened"] or done["title_not_on_page"] or done["website_unproven"] else "known" if done["already_verified"] else "refused" if done["not_on_page"] or done["email_not_on_page"] else "nothing")
+                   else "nothing" if x["result"]["outcome"] in ("not_found", "deferred") else "known" if done["proven"] else "unproven" if done["unopened"] or done["title_not_on_page"] or done["company_not_on_page"] or done["website_unproven"] else "known" if done["already_verified"] else "refused" if done["not_on_page"] or done["email_not_on_page"] else "nothing")
         parts = [f"{done[k]} {t}" for k, t in (("added", "new contact(s)"), ("emails", "email(s) accepted for checking"), ("left", "left the company"), ("marked", "marked as old or closed"), ("website", "new website"),
-                 ("not_on_page", "not found on the page"), ("unopened", "page(s) LeadForge could not open"), ("title_not_on_page", "job title(s) not on the page"), ("website_unproven", "website(s) that do not show the organisation"), ("email_not_on_page", "email(s) not on the page"), ("already_verified", "already verified")) if done[k]]
+                 ("not_on_page", "not found on the page"), ("unopened", "page(s) LeadForge could not open"), ("title_not_on_page", "job title(s) not on the page"), ("company_not_on_page", "page(s) that do not name the company"), ("website_unproven", "website(s) that do not show the organisation"), ("email_not_on_page", "email(s) not on the page"), ("already_verified", "already verified")) if done[k]]
         handled.append({"id": x["id"], "verdict": verdict, "note": ", ".join(parts)})
         counts.update(done)
         counts["results"] += 1
@@ -662,7 +677,7 @@ def main(argv=None) -> int:
         added = add_domains(Path(a.domains), pairs, done) if a.domains and pairs else 0
         pending.write_text(json.dumps(handled), encoding="utf-8")
         print(f"Research: {c['results']} result(s), {c['added']} new contact(s), {c['emails']} email(s) accepted for checking, {c['formats']} guess(es) corrected, "
-              f"{c['not_on_page'] + c['email_not_on_page'] + c['unopened'] + c['title_not_on_page'] + c['website_unproven']} claim(s) refused, {added} new website(s).")
+              f"{c['not_on_page'] + c['email_not_on_page'] + c['unopened'] + c['title_not_on_page'] + c['company_not_on_page'] + c['website_unproven']} claim(s) refused, {added} new website(s).")
     if a.confirm and pending.exists():
         handled = json.loads(pending.read_text(encoding="utf-8"))
         for i in range(0, len(handled), 400):            # the dashboard takes at most 500 at a time
