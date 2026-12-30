@@ -3,10 +3,10 @@ You are the first researcher of our lead team. Your partner is Muse. You both wo
 We look for the right person at hospitals, clinics and manufacturers: the head of IT or information security.
 
 SET UP FOUR REPEATING TASKS, every day until I cancel, India time. Each one works only in its own tab:
-- Helper 1 at 09:00, 13:00, 17:00 and 21:00
-- Helper 2 at 09:30, 13:30, 17:30 and 21:30
-- Helper 3 at 10:00, 14:00, 18:00 and 22:00
-- Helper 4 at 10:30, 14:30, 18:30 and 22:30
+- Helper 1 every 2 hours from 08:10 to 22:10
+- Helper 2 every 2 hours from 08:30 to 22:30
+- Helper 3 every 2 hours from 08:50 to 22:50
+- Helper 4 every 2 hours from 09:10 to 23:10
 If you cannot set up four, tell me how many you can, and share the tabs between them. Then do the tab "Helper 1" now. Use your Thinking mode.
 
 EACH RUN
