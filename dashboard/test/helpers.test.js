@@ -123,7 +123,7 @@ test("a search with nothing new gets one other try, then rests; a good one comes
 test("at most one company search per helper, and the rows are spread evenly", async () => {
   const { env, go } = await ready(16, 20); await R.queue(env, { items: Array.from({ length: 9 }, (_, i) => item(i + 101, { type: "find_companies", priority: 0, payload: { search: "labs in and around Ohio City", city: "X" } })) }, T);
   const a = await go(); const wide = (l) => new Set(l.rows.filter((x) => /do not have yet/.test(x[1])).map((x) => x[0])).size; const sizes = a.lists.map((l) => l.rows.length);
-  assert.equal(a.lists.reduce((n, l) => n + wide(l), 0), 4); assert.equal(new Set(rowsOf(a).map((x) => x[0])).size, 20); assert.ok(Math.max(...sizes) <= 13 && Math.min(...sizes) >= 6, String(sizes));
+  assert.deepEqual(a.lists.map(wide), [1, 1, 1, 1], "searches that wait side by side go to different helpers"); assert.equal(new Set(rowsOf(a).map((x) => x[0])).size, 20); assert.deepEqual(sizes, [9, 9, 9, 9]);
   for (const l of a.lists) for (const m of a.lists) if (l !== m) assert.ok(!l.rows.some((x) => m.rows.some((y) => y[0] === x[0])), "a task never spans two tabs");
 });
 test("the owner's switches hold, and nothing is lost while Meta AI is paused", async () => {

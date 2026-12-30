@@ -242,13 +242,15 @@ export async function exchange(env, s, body, t) {
   }
   const strange = sum.not_ours ? [`${sum.not_ours} row(s) were not tasks from me, so I ignored them. Work only on rows that already have a task number, and never add a company or a row.`] : [];
   if (sum.already_known) strange.push(`${sum.already_known} organisation(s) you named are already in LeadForge. Compare the website with the skip list before you research anyone.`);
-  // Every helper gets about the same number of rows, and a task never spans two tabs.
+  // Company searches go one to each helper, the rest fills the tabs in order up to an even share. A task never spans two tabs.
   const weight = (x) => LINES[x.type] || 1; const share = Math.ceil(Math.max(s.sheet_open, held.reduce((n, x) => n + weight(x), 0)) / HELPERS);
-  const lists = Array.from({ length: HELPERS }, (_, i) => ({ tab: `Helper ${i + 1}`, rows: [] })); let at = 0; let load = 0;
+  const load = Array(HELPERS).fill(0); const tab = new Map(); const put = (x, at) => { load[at] += weight(x); tab.set(x.id, at); };
+  held.filter((x) => wide.has(x.id)).forEach((x, i) => put(x, i % HELPERS));
+  for (const x of held) if (!wide.has(x.id)) put(x, load.findIndex((n) => n < share));
+  const lists = Array.from({ length: HELPERS }, (_, i) => ({ tab: `Helper ${i + 1}`, rows: [] }));
   for (const x of held) {
-    if (load >= share && at < HELPERS - 1) { at++; load = 0; }
-    const names = (skip.get(x.id) || []).join(", "); load += weight(x);
-    lists[at].rows.push(...taskRows({ ...x, fix: fixes.get(x.id), before: tried.get(x.id), second: second.has(x.id), skip: names.length > SKIP_LIST ? names.slice(0, names.lastIndexOf(", ", SKIP_LIST)) : names }));
+    const names = (skip.get(x.id) || []).join(", ");
+    lists[tab.get(x.id)].rows.push(...taskRows({ ...x, fix: fixes.get(x.id), before: tried.get(x.id), second: second.has(x.id), skip: names.length > SKIP_LIST ? names.slice(0, names.lastIndexOf(", ", SKIP_LIST)) : names }));
   }
   const muse = await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND who = 'muse'").first();
   return { message: !s.sheet_on ? "Meta AI is paused by the owner. Leave the tabs empty." : held.length ? "Write these lists into the tabs, over the old content." : "No tasks are waiting right now.",
