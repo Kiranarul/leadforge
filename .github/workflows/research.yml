@@ -53,6 +53,9 @@ jobs:
           QUICKEMAILVERIFICATION_API_KEY: ${{ secrets.QUICKEMAILVERIFICATION_API_KEY }}
           QUICKEMAILVERIFICATION_API_KEYS: ${{ secrets.QUICKEMAILVERIFICATION_API_KEYS }}
         run: python leadforge.py --verify-pending --verify-api --out data/out --budget-minutes 15
+      - name: Add the company phone numbers
+        continue-on-error: true
+        run: python leadforge.py --company-phones --out data/out
       - name: Save the work
         working-directory: data
         run: |

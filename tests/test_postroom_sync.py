@@ -82,7 +82,7 @@ def test_sync_fetches_ignored_list_and_sends_source_dates(tmp_path, monkeypatch)
     monkeypatch.setattr(postroom_sync.requests, "Session", lambda: session)
 
     result = postroom_sync.sync(valid, "https://postroom.example.com", "secret-token-value-1234567890")
-    assert result == {"added": 2, "skipped": 0, "unchanged": 0, "ignored": 3, "outdated": 0, "invalid": 0, "companies_created": 2}
+    assert result == {"added": 2, "skipped": 0, "unchanged": 0, "ignored": 3, "outdated": 0, "invalid": 0, "companies_created": 1}
     assert session.calls[0] == ("GET", "https://postroom.example.com/api/integrations/leadforge/ignored", None)
     sent = sorted((c for call in session.calls[1:] for c in call[2]["contacts"]), key=lambda c: c["email"])
     assert [c["email"] for c in sent] == ["ada@acme.com", "old@acme.com"]
@@ -167,28 +167,28 @@ def _sync(tmp_path, monkeypatch, **kw):
 def test_only_changed_contacts_are_sent_again(tmp_path, monkeypatch):
     _leads(tmp_path / "valid.csv", 700)
     first, posts = _sync(tmp_path, monkeypatch)
-    assert first["added"] == 700 and all(len(p["contacts"]) <= 100 for p in posts) and len({p["part"] for p in posts}) == len(posts) == 16
-    synced = {p["part"]: p["fingerprint"] for p in posts}
+    synced = {name: fingerprint for p in posts for name, fingerprint in p["parts"].items()}
+    assert first["added"] == 700 and all(len(p["contacts"]) <= 50 for p in posts) and len(posts) < 20 and len(synced) > 100
     same, posts = _sync(tmp_path, monkeypatch, ignored={"emails": [], "domains": [], "synced": synced})
     assert (same["unchanged"], same["added"], posts) == (700, 0, [])
     _leads(tmp_path / "valid.csv", 701)                                       # one new lead: only its part goes
     more, posts = _sync(tmp_path, monkeypatch, ignored={"emails": [], "domains": [], "synced": synced})
-    assert len(posts) == 1 and "p700@acme.com" in {c["email"] for c in posts[0]["contacts"]} and more["unchanged"] == 701 - len(posts[0]["contacts"])
+    assert len(posts) == 1 and "p700@acme.com" in {c["email"] for c in posts[0]["contacts"]} and len(posts[0]["contacts"]) < 25
+    assert more["unchanged"] == 701 - len(posts[0]["contacts"])
     _leads(tmp_path / "valid.csv", 700)                                       # one now ignored in Postroom: only its part goes
     ignored, posts = _sync(tmp_path, monkeypatch, ignored={"emails": ["p5@acme.com"], "domains": [], "synced": synced})
     assert ignored["ignored"] == 1 and len(posts) == 1 and "p5@acme.com" not in {c["email"] for c in posts[0]["contacts"]}
 
 
-def test_a_large_part_is_complete_only_when_every_request_arrived(tmp_path, monkeypatch):
-    _leads(tmp_path / "valid.csv", 250)
-    monkeypatch.setattr(postroom_sync, "parts", lambda rows: [("8:0", "f" * 64, rows)])
-    _, posts = _sync(tmp_path, monkeypatch)
-    assert ["part" in p for p in posts] == [False, False, True]
-    s = FakeSession(post_replies=[FakeResponse(500)] * 4)
-    monkeypatch.setattr(postroom_sync.requests, "Session", lambda: s)
-    with pytest.raises(ValueError):
-        postroom_sync.sync(tmp_path / "valid.csv", "https://crm.example", "t", sleep=lambda _s: None)
-    assert not any("part" in c[2] for c in s.calls if c[0] == "POST")
+def test_a_request_names_exactly_the_parts_it_holds():
+    rows = [{"email": f"p{i}@acme.com", "n": i} for i in range(300)]
+    every = list(postroom_sync.parts(rows))
+    batches = list(postroom_sync.requests_of(every))
+    size = {name: len(r) for name, _, r in every}
+    assert all(len(b) == sum(size[n] for n in names) and len(b) <= postroom_sync.BATCH for b, names in batches)
+    assert sorted(r["n"] for b, _ in batches for r in b) == list(range(300)) and len(size) == sum(len(names) for _, names in batches)
+    assert [len(b) for b, _ in postroom_sync.requests_of([("8:0", "f", rows[:70]), ("8:1", "e", rows[70:75])])] == [70, 5]
+    assert list(postroom_sync.requests_of([])) == []
 
 
 def test_the_sync_waits_when_postroom_is_near_its_daily_limit(tmp_path, monkeypatch, capsys):

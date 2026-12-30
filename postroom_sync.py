@@ -100,7 +100,8 @@ def _contacts(path, profiles, wanted, evidence):
                    "source_date": source_date, "company_source_date": company_source_date}
 
 
-PART = 50                           # contacts per part, on average
+PART = 8                            # contacts per part, at most this many on average
+BATCH = 50                          # contacts per request, more only for a single larger part
 
 
 def parts(contacts):
@@ -115,6 +116,18 @@ def parts(contacts):
     for i, rows in sorted(split.items()):
         rows.sort(key=lambda r: r["email"])
         yield f"{n}:{i}", hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest(), rows
+
+
+def requests_of(changed):
+    """Whole parts put together into requests, so a few small changes travel in one."""
+    batch, names = [], {}
+    for name, fingerprint, rows in changed:
+        if batch and len(batch) + len(rows) > BATCH:
+            yield batch, names
+            batch, names = [], {}
+        batch, names = batch + rows, {**names, name: fingerprint}
+    if batch:
+        yield batch, names
 
 
 def _send(client, url, token, body, sleep):
@@ -157,28 +170,24 @@ def sync(path, origin, token, max_age_days=None, now=None, sleep=time.sleep):
                     totals["outdated"] += 1
                     continue
             sendable.append(row)
-        failed, number = [], 0
+        changed = []
         for name, fingerprint, rows in parts(sendable):
             if state["synced"].get(name) == fingerprint:
                 totals["unchanged"] += len(rows)
+            else:
+                changed.append((name, fingerprint, rows))
+        failed = []
+        for number, (rows, names) in enumerate(requests_of(changed), 1):
+            code, result = _send(client, f"{origin}/api/integrations/leadforge/contacts", token, {"contacts": rows, "parts": names}, sleep)
+            if code == 429:                              # close to its daily limit: tomorrow's sync goes on from here
+                return {**totals, "paused": True}
+            if code and 200 != code < 500:               # refused, not a hiccup: the next request would be refused too
+                raise ValueError(f"Postroom returned HTTP {code} on batch {number}.")
+            if code != 200:
+                failed.append((number, code))
                 continue
-            whole = True
-            for index in range(0, len(rows), 100):
-                number += 1
-                body = {"contacts": rows[index:index + 100]}
-                if whole and index + 100 >= len(rows):   # the last request says: this part is complete
-                    body.update(part=name, fingerprint=fingerprint)
-                code, result = _send(client, f"{origin}/api/integrations/leadforge/contacts", token, body, sleep)
-                if code == 429:                          # close to its daily limit: tomorrow's sync goes on from here
-                    return {**totals, "paused": True}
-                if code and 200 != code < 500:           # refused, not a hiccup: the next request would be refused too
-                    raise ValueError(f"Postroom returned HTTP {code} on batch {number}.")
-                if code != 200:
-                    failed.append((number, code))
-                    whole = False
-                    continue
-                for key in ("added", "skipped", "ignored", "invalid", "companies_created"):
-                    totals[key] += int(result.get(key) or 0)
+            for key in ("added", "skipped", "ignored", "invalid", "companies_created"):
+                totals[key] += int(result.get(key) or 0)
         if failed:                                       # the other batches are in; the next sync brings these
             raise ValueError("Postroom returned " + ", ".join(f"HTTP {code} on batch {n}" if code else f"no answer on batch {n}" for n, code in failed) + "; the other batches were saved.")
     return totals
