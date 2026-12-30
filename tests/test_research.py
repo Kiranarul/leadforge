@@ -355,7 +355,8 @@ META = {
 }
 
 
-COPIES = {"https://shy.com/team": ("ok", "Shy Labs. Jane Doe, CISO, jane.doe@shy.com", "2026"), "https://shy.com/2019": ("ok", "Shy Labs. Jane Doe, CISO", "2019")}
+COPIES = {"https://shy.com/team": ("ok", "Shy Labs. Jane Doe, CISO, jane.doe@shy.com", "2026"), "https://shy.com/2019": ("ok", "Shy Labs. Jane Doe, CISO", "2019"),
+          "https://shut.com/": ("ok", "Shut Radiology, open every day", "2025")}
 
 
 def meta(people=(), kind="find_person", site="acme.com", outcome="found", **kw):
@@ -432,3 +433,12 @@ def test_the_archive_is_asked_only_for_an_exact_copy(monkeypatch):
     assert research.archive_copy("https://a.com/x") == ("ok", "text", "2026") and asked == ["https://web.archive.org/web/20260102030405id_/https://a.com/x"]
     Answer.stamp = "../evil"
     assert research.archive_copy("https://a.com/x") == ("blocked", "", "")
+
+
+def test_a_website_that_refuses_us_can_be_proven_from_the_public_archive(tmp_path):
+    setup_rows(tmp_path)
+    ask = {"organisation": "Shut Radiology", "website": "", "person": {"name": "Jane Doe", "title": "CISO"}}
+    p = person(email="", page="https://acme.com/team")
+    for site, verdict, found in (("other.com", "unproven", []), ("shut.com", "added", [("shut.com", "Shut Radiology")])):
+        handled, domains, _ = merge_meta(tmp_path, meta([p], "register_contact", "", website=site, website_link=f"https://{site}/", item=ask))
+        assert (handled[0]["verdict"], domains) == (verdict, found)

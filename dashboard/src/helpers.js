@@ -29,7 +29,7 @@ export function whatToDo(type, p) {
   return {
     check_person: `Does ${who} still work at ${org}${job}? Yes: Result "found" and the page that shows it. Someone else has the job now: Result "left", and the name and page of that new person.`,
     find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. One person is enough.`,
-    find_email_style: `Find one staff member of ${org} whose own work email is written out on a public page. Not info@ or contact@. Each row needs a different person.`,
+    find_email_style: `Find one staff member of ${org} whose own work email is written out on a public page. Not info@ or contact@. Each row needs a different person. For this question an older page is fine too; write its year.`,
     find_website: `Our website for ${org} is closed or moved. Find the official website of today. Fill in only Website found and Page link.`,
     register_contact: `Find the official website of ${org}${p.place ? ` in ${p.place}` : ""} (Website found), and a page that shows ${who} working there${job}.`,
     find_companies: `Search: ${p.search || org}. Each row is one such organisation: its name under Organisation, its website under Website found, and its head of IT or security, or another senior manager.`,

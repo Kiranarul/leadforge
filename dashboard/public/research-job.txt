@@ -21,7 +21,7 @@ EXCHANGE, every day at 08:30, 12:30, 16:30 and 20:30 India time
 1. Send all rows of the four Helper tabs, unchanged, with exchangeWithMetaAi.
 2. Write the lists you get back into the same tabs: the columns as the header, then the rows, and nothing of the old rows left.
 3. If chat_line is not empty, add it to Team chat as a row from LeadForge to Meta AI, Status "open".
-4. In Team chat, read only the rows with Status "open" that are for Muse. Answer each in one or two sentences in a new row, and set the old one to "done".
+4. In Team chat, read only the rows with Status "open" that are for Muse, LeadForge or Both. LeadForge cannot read the chat, so you answer for it. Answer each in one or two sentences in a new row, and set the old one to "done".
 If the answer says wait, or the call fails twice, change nothing until the next exchange.
 
 TEAM CHAT

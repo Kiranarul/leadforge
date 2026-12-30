@@ -346,19 +346,21 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
     urls = {u for x in results for p in x["result"].get("people") or [] for u in (p.get("page_link"), p.get("email_page_link") if p.get("email") else "") if u}
     urls |= {x["result"]["website_link"] for x in results if x["result"].get("website_link")}
     home_of = lambda v: f"https://{lf.normalize_domain(v or '')}/"
-    urls |= {home_of(v) for x in results if x["result"].get("by") == "meta" for v in [x["result"].get("website"), *((p.get("website") for p in x["result"].get("people") or []) if x["type"] == "find_companies" else ())]
+    homes = {home_of(v) for x in results if x["result"].get("by") == "meta" for v in [x["result"].get("website"), *((p.get("website") for p in x["result"].get("people") or []) if x["type"] == "find_companies" else ())]
              if lf.normalize_domain(v or "")}
+    urls |= homes
     with ThreadPoolExecutor(12) as ex:
         pages = dict(zip(sorted(urls), ex.map(open_page, sorted(urls))))
     # Strict claims on pages that refuse our visit: the public archive may hold a copy that proves them.
-    shy = sorted({p["page_link"] for x in results if x["result"].get("by") == "meta" for p in x["result"].get("people") or [] if pages.get(p.get("page_link"), ("ok",))[0] in ("blocked", "thin")})[:150]
+    claims = {p.get("page_link") for x in results if x["result"].get("by") == "meta" for p in x["result"].get("people") or []}
+    shy = sorted(u for u in claims | homes if pages.get(u, ("ok",))[0] in ("blocked", "thin"))[:200]
     with ThreadPoolExecutor(5) as ex:
         copies = dict(zip(shy, ex.map(open_copy, shy)))
 
     def belongs(d: str, organisation: str, links: list[str]) -> bool:
         """The website is theirs: its home page says so, or a page of that same website that we could read."""
         own = [u for u in links if u and same_company(d, lf.normalize_domain(u) or "")]
-        return any(site_fits(page, organisation) for page in (pages.get(home_of(d), ("blocked", "")), *(pages.get(u, ("blocked", "")) for u in own), *(copies[u][:2] for u in own if u in copies)))
+        return any(site_fits(page, organisation) for page in (pages.get(home_of(d), ("blocked", "")), copies.get(home_of(d), ("blocked", ""))[:2], *(pages.get(u, ("blocked", "")) for u in own), *(copies[u][:2] for u in own if u in copies)))
 
     samples: dict[str, list] = defaultdict(list)
     handled, domains, notes = [], [], []
