@@ -132,14 +132,14 @@ def test_new_websites_go_to_the_list_once(tmp_path):
     assert f.read_text(encoding="utf-8").split() [-1] == "new-clinic.org"
 
 
-def test_published_group_reaches_postroom_marked_and_guesses_do_not(tmp_path):
+def test_published_group_and_guesses_reach_postroom_marked(tmp_path):
     base = dict(domain="acme.com", status="catchall", company="Acme", title="CISO", found_at=NOW)
     setup_rows(tmp_path, [], [dict(base, email="jane.doe@acme.com", first="Jane", last="Doe", source="u; email=published; via=research"),
                               dict(base, email="amy.poe@acme.com", first="Amy", last="Poe", source="u; email=guessed:first.last")])
     lf.write_csv_atomic(tmp_path / "valid.csv", [lf.make_row(**dict(base, email="bo.roe@acme.com", first="Bo", last="Roe", status="valid"))])
     assert research.write_published(tmp_path) == 1
-    got = {c["email"]: c["evidence"] for c in postroom_sync.verified_contacts(tmp_path / "valid.csv")}
-    assert got == {"bo.roe@acme.com": "checked", "jane.doe@acme.com": "published"}
+    got = {c["email"]: c["evidence"] for c in postroom_sync.contacts_to_send(tmp_path / "valid.csv")}
+    assert got == {"bo.roe@acme.com": "checked", "jane.doe@acme.com": "published", "amy.poe@acme.com": "unchecked"}
 
 
 def test_work_list_mixes_the_jobs_and_leaves_out_opt_outs(tmp_path):
@@ -314,7 +314,7 @@ def test_leads_of_a_closed_organisation_are_marked_not_deleted(tmp_path):
     assert c["marked"] == 2 and handled[0]["verdict"] == "look"
     assert research.write_published(tmp_path) == 0
     lf.write_csv_atomic(tmp_path / "valid.csv", [r for r in lf.read_csv_rows(tmp_path / "people.csv") if r["status"] == "valid"])
-    assert list(postroom_sync.verified_contacts(tmp_path / "valid.csv")) == []
+    assert [c["email"] for c in postroom_sync.contacts_to_send(tmp_path / "valid.csv")] == ["x.y@other.com"]     # nobody of the closed one
     assert not [i for i in research.build_queue(tmp_path, []) if i["payload"].get("website") == "acme.com"]
     merged = merge(tmp_path, result([], "find_person", outcome="partial", organisation_status="merged", site="other.com"))
     assert "stale" not in rows(tmp_path)["Yo"]["source"] and merged[2]["marked"] == 0

@@ -1,10 +1,11 @@
-"""Copy verified LeadForge contacts into Postroom CRM."""
+"""Copy LeadForge contacts into Postroom CRM, each marked as checked or not."""
 
 import argparse
 import csv
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -54,18 +55,45 @@ def fetch_ignored(client, origin, token, state=None):
     return emails, domains
 
 
-def verified_contacts(path):
+# A heading or a department taken for a name on a website, such as "Associate Medical" or "Hope Hospitals".
+NOT_A_PERSON_RE = re.compile(r"\b(hospitals?|clinics?|medical|surgery|lab|administration|coordinators?|oncologist|testimonials|foundation|"
+                             r"appointments?|improvement|department|services|institute|cent(?:er|re))\b", re.I)
+# What is known about an address, from least to most. A person or address that stands in several files goes with the most.
+EVIDENCE = ("dead", "unchecked", "published", "checked")
+TRIED_RE = re.compile(r"tried=([^;\s]+@[^;\s]+)")
+
+
+def contacts_to_send(path):
+    """One entry per person and per address, the best known one."""
+    rank = lambda row: EVIDENCE.index(row["evidence"])                       # noqa: E731
+    people, addresses = {}, {}
+    for row in sorted(all_contacts(path), key=rank, reverse=True):
+        person = (row["first_name"].lower(), row["last_name"].lower(), row["source_domain"]) if row["evidence"] != "dead" else row["email"]
+        if person not in people and row["email"] not in addresses:
+            people[person] = addresses[row["email"]] = row
+    return list(addresses.values())
+
+
+def all_contacts(path):
     profiles = {}
     company_file = path.with_name("company-info.csv")
     if company_file.exists():
         with company_file.open(encoding="utf-8-sig", newline="") as source:
             profiles = {r["domain"].strip().lower(): r for r in csv.DictReader(source) if r.get("domain")}
     # published.csv: companies whose server accepts every address, so no check can confirm one, but
-    # the person's own address stands on a public page. Postroom keeps these in a separate group.
-    extra = path.with_name("published.csv")
-    yield from _contacts(path, profiles, "valid", "checked")
-    if extra != path and extra.exists():
-        yield from _contacts(extra, profiles, "catchall", "published")
+    # the person's own address stands on a public page. The rest of people.csv and catchall.csv is not confirmed.
+    yield from _contacts(path, profiles, ("valid",), "checked")
+    for name, wanted, evidence in (("published.csv", ("catchall",), "published"), ("people.csv", ("unverified", "greylist"), "unchecked"),
+                                   ("catchall.csv", ("catchall",), "unchecked")):
+        extra = path.with_name(name)
+        if extra != path and extra.exists():
+            yield from _contacts(extra, profiles, wanted, evidence)
+    people = path.with_name("people.csv")
+    if people.exists():                                  # addresses the mail server refused: Postroom stops using them
+        with people.open(encoding="utf-8-sig", newline="") as source:
+            for row in csv.DictReader(source):
+                for address in TRIED_RE.findall(row.get("source") or "") if row.get("status") == "invalid" else ():
+                    yield {"evidence": "dead", "email": address.lower(), "source_domain": (row.get("domain") or "").strip().lower()}
 
 
 def _contacts(path, profiles, wanted, evidence):
@@ -81,9 +109,11 @@ def _contacts(path, profiles, wanted, evidence):
             local, _, mail_domain = address.partition("@")
             # Staff mail on another domain than the website counts only when research proved it.
             proven = "email=published" in (row.get("source") or "") or "via=research" in (row.get("source") or "")
-            if row.get("status") != wanted or not (first or last) or "*" in first or "*" in last or not local or not domain or (mail_domain != domain and not proven):
+            if row.get("status") not in wanted or not (first or last) or "*" in first or "*" in last or not local or not domain or (mail_domain != domain and not proven):
                 continue
             if "; stale=closed" in (row.get("source") or ""):        # the organisation has closed
+                continue
+            if evidence == "unchecked" and NOT_A_PERSON_RE.search(f"{first} {last}"):
                 continue
             if evidence == "published" and "email=published" not in (row.get("source") or ""):
                 continue
@@ -151,7 +181,7 @@ def sync(path, origin, token, max_age_days=None, now=None, sleep=time.sleep):
         raise ValueError("Postroom requires an HTTPS origin and an import credential.")
     if max_age_days is not None and max_age_days <= 0:
         raise ValueError("max_age_days must be greater than zero.")
-    contacts = list({row["email"]: row for row in sorted(verified_contacts(path), key=lambda r: r["evidence"] == "checked")}.values())
+    contacts = contacts_to_send(path)
     totals = dict(added=0, skipped=0, unchanged=0, ignored=0, outdated=0, invalid=0, companies_created=0)
     state = {}
     cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=max_age_days)) if max_age_days else None
@@ -194,7 +224,7 @@ def sync(path, origin, token, max_age_days=None, now=None, sleep=time.sleep):
 
 
 def _parse_args(argv):
-    parser = argparse.ArgumentParser(description="Copy verified LeadForge contacts into Postroom CRM.")
+    parser = argparse.ArgumentParser(description="Copy LeadForge contacts into Postroom CRM.")
     parser.add_argument("path", help="Path to valid.csv")
     parser.add_argument("--max-age-days", type=int, default=None, help="Skip leads sourced more than N days ago")
     args = parser.parse_args(argv)

@@ -115,15 +115,32 @@ def test_build_leads_records_found_at():
     assert leads[0].row["found_at"].endswith("Z")
 
 
-def test_verified_contacts_skips_masked_surnames(tmp_path):
+def test_masked_surnames_are_left_out(tmp_path):
     valid = tmp_path / "valid.csv"
     with valid.open("w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["email", "domain", "status", "first", "last"])
         w.writeheader()
         w.writerow({"email": "j***@acme.com", "domain": "acme.com", "status": "valid", "first": "Jane", "last": "D***e"})
         w.writerow({"email": "real@acme.com", "domain": "acme.com", "status": "valid", "first": "Jane", "last": "Doe"})
-    rows = list(postroom_sync.verified_contacts(valid))
+    rows = postroom_sync.contacts_to_send(valid)
     assert [r["email"] for r in rows] == ["real@acme.com"]
+
+
+def test_unchecked_addresses_go_along_marked_and_each_person_once(tmp_path):
+    row = lambda email, first, last, status, source, **kw: lf.make_row(email=email, first=first, last=last, domain="acme.com", company="Acme", status=status, source=source, **kw)
+    _write_csv(tmp_path / "valid.csv", lf.FIELDS, [row("ada.l@acme.com", "Ada", "Lovelace", "valid", "x")])
+    _write_csv(tmp_path / "people.csv", lf.FIELDS, [
+        row("ada.l@acme.com", "Ada", "Lovelace", "valid", "x"), row("bo.roe@acme.com", "Bo", "Roe", "unverified", "email=guessed:first.last"),
+        row("cy.poe@acme.com", "Cy", "Poe", "greylist", "email=guessed:first.last"), row("", "Di", "Coe", "invalid", "email=guessed:f.last; tried=dcoe@acme.com"),
+        row("a.medical@acme.com", "Associate", "Medical", "unverified", "x"), row("info@acme.com", "", "", "role", "x"), row("gone@acme.com", "Ed", "Foe", "unverified", "x; stale=closed"), row("", "Al", "Noe", "name_only", "x")])
+    _write_csv(tmp_path / "catchall.csv", lf.FIELDS, [
+        row("a.lovelace@acme.com", "Ada", "Lovelace", "catchall", "x"),         # the same person, verified above
+        row("flo.moe@acme.com", "Flo", "Moe", "catchall", "x; email=published"), row("gus.loe@acme.com", "Gus", "Loe", "catchall", "email=guessed:first.last")])
+    _write_csv(tmp_path / "published.csv", lf.FIELDS, [row("flo.moe@acme.com", "Flo", "Moe", "catchall", "x; email=published")])
+    got = postroom_sync.contacts_to_send(tmp_path / "valid.csv")
+    assert {c["email"]: c["evidence"] for c in got} == {"ada.l@acme.com": "checked", "flo.moe@acme.com": "published", "bo.roe@acme.com": "unchecked",
+                                                       "cy.poe@acme.com": "unchecked", "gus.loe@acme.com": "unchecked", "dcoe@acme.com": "dead"}
+    assert sum(len(r) for _, _, r in postroom_sync.parts(got)) == 6
 
 
 def _leads(path, n):
