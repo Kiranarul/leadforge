@@ -46,7 +46,8 @@ MAX_PAGE, MAX_PDF = 3_000_000, 20_000_000
 MARK = "via=research"
 META = "; by=meta"                  # the free first pass, see STRICT below
 RECHECK_DAYS = 120                  # a person the assistant found is not asked about again before this
-NPI_LINK = re.compile(r"^https?://npiregistry\.cms\.hhs\.gov/\S*?(\d{10})\b", re.I)      # these pages are empty without a browser
+# Register pages are empty without a browser and its copies refuse us. The number is looked up in the official register instead.
+NPI_LINK = re.compile(r"^https?://(?:www\.)?(?:npiregistry\.cms\.hhs\.gov|opennpi\.com|npidb\.org|npiprofile\.com|npino\.com)/\S*?(?<!\d)(\d{10})(?!\d)", re.I)
 # A page that tests its visitor instead of showing its content.
 WALL = re.compile(r"pardon our interruption|checking your browser|just a moment|attention required|access denied|captcha|unusual traffic|request unsuccessful|"
                   r"(?:are you|verify(?:ing)? (?:that )?you are|you're) (?:a |not a )?(?:human|robot)|(?:enable|requires?|turn on) javascript", re.I)
@@ -231,6 +232,8 @@ def archive_copy(url: str) -> tuple[str, str, str]:
 # ------------------------------------------------------------------ names, addresses, formats
 def split_person(name: str) -> tuple[str, str]:
     s = re.sub(r"\s+", " ", CREDENTIAL.sub("", TITLES.sub("", (name or "").strip()))).strip(" .-")
+    if len(s) > 5 and s.isupper():                        # registers write NICHOLAS DESTEFANE
+        s = s.title()
     t = s.split()
     while len(t) > 2 and lf.name_key(t[-1]) in lf._NAME_SUFFIX:
         t.pop()
@@ -386,7 +389,7 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
         for p in (res.get("people") or [])[:25]:
             d = lf.normalize_domain(p.get("website") or "") if x["type"] == "find_companies" else home
             first, last = split_person(p["name"])
-            if not d or not last:
+            if not d or not last or NOT_A_NAME.search(str((item.get("person") or {}).get("name") or "")):      # the question itself was wrong
                 done["skipped"] += 1
                 continue
             if strict and x["type"] == "find_companies" and not belongs(d, p.get("organisation") or "", [p["page_link"]]):

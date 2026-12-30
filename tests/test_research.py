@@ -449,3 +449,28 @@ def test_a_job_title_is_never_researched_as_a_person(tmp_path):
     setup_rows(tmp_path, [dict(base, email="o.s@acme.com", first="Orthopedic", last="Surgeon", title="Director of Information Technology"), dict(base, email="m.n@acme.com", first="Marlon", last="Nurse", title="Chief Information Officer")])
     assert [i["payload"]["person"]["name"] for i in research.build_queue(tmp_path, []) if i["type"] == "check_person"] == ["Marlon Nurse"]
     assert not enrich.is_it("Director of Robotic Technology") and enrich.is_it("Director of Information Technology")
+
+
+def test_copies_of_the_register_are_looked_up_in_the_official_one(monkeypatch):
+    class Answer:
+        status_code = 200
+
+        def json(self):
+            return {"results": [{"number": "1629823844", "basic": {"authorized_official_first_name": "ARVINDER", "authorized_official_last_name": "UPPAL", "authorized_official_title_or_position": "President"}}]}
+    asked = []
+    monkeypatch.setattr(research.requests.Session, "get", lambda _s, url, params=None, **_k: asked.append((url, params["number"])) or Answer())
+    for link in ("https://opennpi.com/provider/1629823844", "https://npiregistry.cms.hhs.gov/provider-view/1629823844"):
+        state, text = research.fetch(link)
+        assert state == "ok" and research.person_on(text, *research.split_person("DR. ARVINDER UPPAL"), "PRESIDENT") == ""
+    assert asked == [(register.URL, "1629823844")] * 2
+    assert not research.NPI_LINK.match("https://evil.com/opennpi.com/1629823844") and not research.NPI_LINK.match("https://opennpi.com/provider/16298238441")
+
+
+def test_an_answer_to_a_task_about_a_job_title_adds_nobody(tmp_path):
+    setup_rows(tmp_path)
+    merge_meta(tmp_path, meta([person()], "check_person", item={"person": {"name": "Orthopedic Surgeon", "title": "Director"}}))
+    assert rows(tmp_path) == {}
+
+
+def test_names_in_capitals_are_written_normally():
+    assert research.split_person("MR. NACHUM ROKEACH") == ("Nachum", "Rokeach") and research.split_person("Jane McDonald, MD") == ("Jane", "McDonald") and research.split_person("J. B. Roe") == ("J. B.", "Roe")
