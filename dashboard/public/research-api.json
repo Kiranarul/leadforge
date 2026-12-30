@@ -607,7 +607,7 @@
            "items": {
             "type": "string"
            },
-           "description": "One line of a tab, all 17 cells in the order of the columns, unchanged."
+           "description": "One line of a tab, all 18 cells in the order of the columns, unchanged."
           }
          },
          "sheet_link": {
@@ -640,6 +640,10 @@
            "additionalProperties": {
             "type": "integer"
            }
+          },
+          "chat_line": {
+           "type": "string",
+           "description": "When not empty: add it to the Team chat tab as a row from LeadForge to Meta AI."
           },
           "waiting_for_you": {
            "type": "integer"

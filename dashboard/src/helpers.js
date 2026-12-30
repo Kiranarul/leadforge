@@ -1,8 +1,9 @@
 // Meta AI's helpers: the free first pass.
 //
 // Meta AI cannot split work over helpers of its own and gives up early on long lists. So the work is cut for it:
-// one Google Sheet with a tab per helper, five tasks per tab, one simple question per row with ready searches,
-// and the answer goes into the same row. Each tab has its own repeating chat, so they work side by side.
+// one Google Sheet with four helper tabs, five tasks per tab, one simple question per row with ready searches,
+// and the answer goes into the same row. Each tab has its own repeating task. A fifth tab, "Team chat", is where
+// the two assistants write to each other; LeadForge adds one line about what held up.
 // The main assistant (Muse) carries the tabs back and forth with one call, exchange(). It never checks the
 // answers: the "research" workflow opens every page for free. What fails gets a second try by Meta AI with
 // other searches, and only then goes to Muse (who = 'muse').
@@ -10,7 +11,7 @@ import { usageToday } from "./usage.js";
 import { AGAIN_S, BUSY, META_TRIES, READY, SECOND_LOOK, cleanResult, dayOf, int, list, patch, tally, text } from "./research.js";
 
 export const HOLD_S = 3 * 86400;        // a task nobody answers goes to the end of the list after this
-export const EACH = 5;                  // tasks per helper: more than this and Meta AI starts to skip
+export const HELPERS = 4;               // tabs in the Sheet; the prompts name them, so the number is fixed
 const MAX_ROWS = 400;
 const LINK_RE = /^https?:\/\/[^\s/$.?#][^\s]{3,1500}$/i;
 const EMAIL_RE = /^[a-z0-9][a-z0-9._%+'-]{0,63}@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
@@ -19,8 +20,8 @@ const NO_PROOF = /^https?:\/\/(?:[^/]*\.)?(?:linkedin\.com|zoominfo\.com|rocketr
 
 // ---------------------------------------------------------------- one row per answer
 export const COLUMNS = ["Task", "What to do", "Searches to try", "Organisation", "Website", "Person", "Place",
-  "Result", "Name", "Job title", "Website found", "Page link", "Copied text", "Year", "Email", "Email page link", "Note"];
-const FIELD = ["task", "", "", "organisation", "site", "", "", "result", "name", "title", "website", "link", "text", "year", "email", "email_link", "note"];
+  "Result", "Name", "Job title", "Website found", "Page link", "Copied text", "Year", "Email", "Email page link", "Confidence", "Note"];
+const FIELD = ["task", "", "", "organisation", "site", "", "", "result", "name", "title", "website", "link", "text", "year", "email", "email_link", "confidence", "note"];
 const LINES = { find_email_style: 2, find_companies: 5 };      // answers wanted per task
 
 export function whatToDo(type, p) {
@@ -66,8 +67,9 @@ function taskRows(x) {
 // ---------------------------------------------------------------- reading the answers
 function kind(x) {
   const w = x.result.toLowerCase();
+  if (/time ?-?out|timed out|out of time|too slow|blocked|try later/.test(w)) return "";      // not answered: it stays for the next run
   if (/\bleft\b|no longer|replaced/.test(w)) return "left";
-  if (/not|none|nothing|\bno\b|unsure|unclear|blocked/.test(w)) return "not_found";
+  if (/not|none|nothing|\bno\b|unsure|unclear/.test(w)) return "not_found";
   return /found|yes|still|partial/.test(w) || x.name || (x.website && x.link) ? "found" : "";
 }
 const lower = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -107,6 +109,7 @@ function readRow(r) {
   x.task = int(x.task.replace(/\D+/g, ""), 1, 1e12, 0); x.email = x.email.replace(/^mailto:/i, "");
   if (/^(not[ _]?found|none|n\/a|unknown|-|—)$/i.test(x.email)) x.email = "";
   for (const k of ["name", "title", "link", "website"]) if (/^(not[ _]?found|none|n\/a|unknown|-|—)$/i.test(x[k])) x[k] = "";
+  if (/low|medium|high/i.test(x.confidence)) x.note = `${x.note ? x.note + ". " : ""}Confidence ${x.confidence.toLowerCase()}`;
   x.kind = kind(x); return x;
 }
 
@@ -146,9 +149,19 @@ async function takeRows(env, body, t) {
 }
 
 // ---------------------------------------------------------------- one call: answers in, new lists out
+// One line for the Team chat, so Meta AI learns what goes wrong without costing the other assistant a thought.
+async function chatLine(env, since) {
+  const r = (await env.DB.prepare("SELECT verdict, note FROM research_results WHERE handled > ? AND json_extract(data, '$.by') = 'meta' AND json_array_length(data, '$.people') > 0 LIMIT 300").bind(since).all()).results;
+  if (!r.length) return "";
+  const bad = r.filter((x) => ["refused", "unproven"].includes(x.verdict)); const n = (rx) => bad.filter((x) => rx.test(x.note || "")).length;
+  const why = [[n(/not found on the page/), "the name was not on the page", "Open the page and copy the words that show the name."], [n(/job title/), "the job title was not next to the name", "Use a page that shows the name and the job title together."],
+    [n(/could not open/), "the page could not be opened", "Choose a page that opens without signing in."], [n(/website/), "the website belongs to someone else", "Check that the home page shows the organisation's name."]].filter((x) => x[0]).sort((a, b) => b[0] - a[0]);
+  return `I checked ${r.length} answer(s) that named someone: ${r.length - bad.length} held up, ${bad.length} did not${why.length ? " (" + why.map((x) => `${x[1]}: ${x[0]}`).join(", ") + "). " + why[0][2] : "."}`;
+}
 const WHY = { refused: "LeadForge did not find the name on that page.", unproven: "LeadForge could not prove it from that page.", nothing: "Nothing was found." };
 export async function exchange(env, s, body, t) {
   if ((await usageToday(env.DB)).paused) return { wait: true, message: BUSY };
+  const since = s.sheet_seen || t; const chat_line = await chatLine(env, since);
   if (!s.sheet_seen || t - s.sheet_seen > 300) await patch(env, "sheet_seen", t);
   const link = text(body.sheet_link, 300);
   if (/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[\w-]{20,}/.test(link) && link !== s.sheet_link) await patch(env, "sheet_link", link.split(/[?#]/)[0]);
@@ -169,8 +182,9 @@ export async function exchange(env, s, body, t) {
     const p = JSON.parse(r.data).people[0]; tried.set(r.item_id, `${p ? `Last time: ${p.name}, ${p.page_link}. ` : ""}${WHY[r.verdict] || WHY.nothing}`);
   }
   const lists = [];
-  for (let i = 0; i < Math.max(1, Math.ceil(s.sheet_open / EACH)); i++) lists.push({ tab: `Helper ${i + 1}`, rows: held.slice(i * EACH, (i + 1) * EACH).flatMap((x) => taskRows({ ...x, fix: fixes.get(x.id), before: tried.get(x.id) })) });
+  const each = Math.ceil(s.sheet_open / HELPERS);
+  for (let i = 0; i < HELPERS; i++) lists.push({ tab: `Helper ${i + 1}`, rows: held.slice(i * each, (i + 1) * each).flatMap((x) => taskRows({ ...x, fix: fixes.get(x.id), before: tried.get(x.id) })) });
   const muse = await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND who = 'muse'").first();
   return { message: !s.sheet_on ? "Meta AI is paused by the owner. Leave the tabs empty." : held.length ? "Write these lists into the tabs, over the old content." : "No tasks are waiting right now.",
-    answers: sum, waiting_for_you: muse.n, columns: COLUMNS, lists };
+    answers: sum, waiting_for_you: muse.n, chat_line, columns: COLUMNS, lists };
 }

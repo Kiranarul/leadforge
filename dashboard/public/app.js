@@ -274,11 +274,9 @@ function renderResearch() {
   $("#resNew").classList.toggle("hidden", !resKey);
   for (const [id, v] of [["#resDaily", RS.daily], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
   const sh = RS.sheet, wk = sh.week;
-  $("#shState").textContent = !sh.last_seen ? "Not connected yet. Follow the four steps." : `${sh.on ? "On" : "Paused"} · last exchange ${when(sh.last_seen)} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} left for the main assistant`;
+  $("#shState").textContent = !sh.last_seen ? "Not connected yet. Follow the three steps." : `${sh.on ? "On" : "Paused"} · last exchange ${when(sh.last_seen)} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} left for the main assistant`;
   $("#shToggle").textContent = sh.on ? "Pause" : "Turn on"; $("#shToggle").classList.toggle("hidden", !sh.last_seen);
   $("#shLink").classList.toggle("hidden", !sh.link); if (sh.link) $("#shLink").href = sh.link;
-  fill($("#shHelpers"), ...Array.from({ length: Math.ceil(sh.open / 5) }, (_, i) => { const b = el("button", { type: "button", class: "btn", text: `Copy helper ${i + 1}` }); b.disabled = !sh.link; b.addEventListener("click", () => copyHelper(i + 1)); return b; }));
-  $("#shHint").textContent = sh.link ? "Paste each one into its own new Meta AI chat." : "These buttons work as soon as your main assistant has made the Sheet.";
   for (const [id, v] of [["#shOpen", sh.open], ["#shFocus", RS.focus]]) if (document.activeElement !== $(id)) $(id).value = v;
   fill($("#shCounts"), ...(sh.last_seen ? [kpi((wk["done:found"] || 0) + (wk["done:partial"] || 0), "found by Meta AI, 7 days", "#34d399"), kpi((wk["merged:added"] || 0) + (wk["merged:updated"] || 0) + (wk["merged:known"] || 0), "held up in LeadForge's check", "#22d3ee"),
     kpi((wk["merged:refused"] || 0) + (wk["merged:unproven"] || 0), "did not hold up", "#f87171"), kpi(wk["done:not_found"] || 0, "not found", "#64748b")] : []));
@@ -307,9 +305,9 @@ $("#resJob").addEventListener("click", async () => {
 });
 $("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
 $("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
-async function copyHelper(n) {
-  try { const r = await fetch("/helper-job.txt"); if (!r.ok) throw new Error(); await copyText((await r.text()).replaceAll("{SHEET}", RS.sheet.link).replaceAll("{N}", n), `Helper ${n} copied. Paste it into a new Meta AI chat.`); } catch { toast("Could not load the message.", true); }
-}
+$("#shCopy").addEventListener("click", async () => {
+  try { const r = await fetch("/helper-job.txt"); if (!r.ok) throw new Error(); await copyText(await r.text(), "Copied. Paste it into a new Meta AI chat."); } catch { toast("Could not load the message.", true); }
+});
 for (const [id, body] of [["#shOpen", (v) => ({ sheet_open: Number(v) })], ["#shFocus", (v) => ({ focus: v })]]) {
   $(id).addEventListener("change", (e) => { const v = e.target.value; e.target.blur(); act(e.target, async () => { RS = await call("/api/research", { method: "PUT", body: body(v) }); renderResearch(); }, "Saved."); });
 }

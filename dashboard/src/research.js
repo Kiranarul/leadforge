@@ -332,7 +332,7 @@ export async function update(env, body, t) {
   if (["ask", "stop"].includes(body.after)) s.after = body.after;
   if (["all", "leftovers"].includes(body.focus)) s.focus = body.focus;
   if (typeof body.sheet_on === "boolean") s.sheet_on = body.sheet_on;
-  if (body.sheet_open != null) s.sheet_open = int(body.sheet_open, 5, 100, s.sheet_open);
+  if (body.sheet_open != null) s.sheet_open = int(body.sheet_open, 4, 100, s.sheet_open);
   await save(env, s, t);
   return overview(env, t);
 }
