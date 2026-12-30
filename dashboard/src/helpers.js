@@ -1,8 +1,8 @@
 // Meta AI's helpers: the free first pass.
 //
-// Meta AI cannot split work over helpers of its own and gives up early on long lists. So the work is cut for it:
+// Meta AI gives up early on long lists, and can be scheduled once an hour at most. So the work is cut for it:
 // one Google Sheet with four helper tabs, five tasks per tab, one simple question per row with ready searches,
-// and the answer goes into the same row. Each tab has its own repeating task. A fifth tab, "Team chat", is where
+// and the answer goes into the same row. One hourly run does all four tabs. A fifth tab, "Team chat", is where
 // the two assistants write to each other; LeadForge adds one line about what held up.
 // A free timer inside the Sheet (public/sheet-script.txt) watches the tab "Status". When every helper is done, it
 // swaps answers for new tasks with one call, exchange(). Nobody spends credits on it, and nobody checks the answers: the "research" workflow opens every page for free. What fails gets a second try by Meta AI with

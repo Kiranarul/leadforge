@@ -4,9 +4,9 @@ We look for the right person at hospitals, clinics and manufacturers: the head o
 
 FIRST: delete all LeadForge tasks I have scheduled with you before. These instructions replace them.
 
-THEN SET UP FOUR REPEATING TASKS with the same instructions, every hour, day and night, until I cancel:
-one at minute 00, one at minute 15, one at minute 30 and one at minute 45.
-If you cannot set up four, or cannot run every hour, tell me what you can do. Then do the first run now. Use your Thinking mode.
+THEN SET UP ONE REPEATING TASK with all these instructions: every hour at minute 00, day and night, until I cancel.
+One run does all "ready" helpers, from Helper 1 to Helper 4. Then do the first run now.
+Use your Thinking mode and one subagent per task, at most 5 at the same time.
 
 EACH RUN: THE TAB "Status" TELLS YOU WHAT TO DO
 1. Open the tab "Status". ready = has tasks for you. running = another run works on it. done = waits for new tasks.
@@ -15,7 +15,7 @@ EACH RUN: THE TAB "Status" TELLS YOU WHAT TO DO
 4. When every row with a Task number has a Result, set its Status to "done" and Last updated to the time now.
 5. Look at "Status" again, take the next "ready" helper and do the same, until none is ready.
 If you must stop in the middle of a tab, finish the row and set the Status back to "ready". The next run goes on from there. Do not ask me to write "continue".
-In "Status" change only the columns Status and Last updated. New tasks come by themselves when all helpers are done.
+In "Status" change only the columns Status and Last updated. Write the real time in India; if you do not know it, leave Last updated empty. New tasks come by themselves when all helpers are done.
 
 THE TASKS IN A HELPER TAB
 Take every row that has a Task number and an empty "Result", from top to bottom:
