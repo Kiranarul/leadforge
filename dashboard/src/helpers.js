@@ -34,7 +34,7 @@ export function whatToDo(type, p) {
   const org = p.organisation || p.website || "this organisation"; const who = p.person ? p.person.name : "this person"; const job = p.person && p.person.title ? ` as ${p.person.title}` : "";
   return {
     check_person: `Does ${who} still work at ${org}${job}? Yes: Result "found" and the page that shows it. Someone else has the job now: Result "left", and the name and page of that new person. Search the name alone too: a newer page may show another employer.`,
-    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. One person is enough. Then search that name once more: if a newer page shows another employer, the person has left, so look for the successor.`,
+    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. Do all searches for this person first. If no page names one, give the person who runs the organisation: CEO, managing director, COO, administrator, owner or founder. One person is enough, and "not found" is right only if you found neither. Then search that name once more: if a newer page shows another employer, the person has left, so look for the successor.`,
     find_email_style: `Find one staff member of ${org} whose own work email is written out on a public page. Not info@ or contact@. Each row needs a different person. For this question an older page is fine too; write its year.`,
     find_website: `Our website for ${org} is closed or moved. Find the official website of today. Fill in only Website found and Page link.`,
     register_contact: `Find the official website of ${org}${p.place ? ` in ${p.place}` : ""} (Website found), and a page that shows ${who} working there${job}.`,
@@ -47,7 +47,7 @@ export function searches(type, p, second) {
   const site = w ? [`site:${w} management team leadership`] : [];
   const first = {
     check_person: [`${who} ${o}`, ...(w ? [`site:${w} ${who}`] : []), `${o} ${p.person && p.person.title ? p.person.title : "IT head"}`],
-    find_person: [`${o} CISO OR "information security"`, `${o} CIO OR CTO OR "IT director" OR "IT head"`, ...site],
+    find_person: [`${o} CISO OR "information security"`, `${o} CIO OR CTO OR "IT director" OR "IT head"`, ...site, `${o} CEO OR "managing director" OR COO OR owner`],
     find_email_style: [`"@${w}"`, `site:${w} email contact department`, `"@${w}" filetype:pdf`],
     find_website: [`${o} official website`, `${o} new website OR merged OR renamed`],
     register_contact: [`${o}${at} official website`, `${who} ${o}`, `${o}${at} leadership`],
@@ -55,7 +55,7 @@ export function searches(type, p, second) {
   }[type] || [];
   const other = {
     check_person: [`${who} ${o} speaker OR award OR interview`, `${o} annual report ${p.person && p.person.title ? p.person.title : "IT"}`, `${o} appoints OR appointed CIO OR CISO`],
-    find_person: [`${o} cybersecurity speaker OR panel OR webinar`, `${o} appoints chief information officer`, `${o} annual report "information technology"`, `${o} tender IT department contact`],
+    find_person: [`${o} cybersecurity speaker OR panel OR webinar`, `${o} appoints chief information officer`, `${o} annual report OR tender "information technology"`, `${o} founder OR president OR administrator OR "chief executive"`],
     find_email_style: [`"@${w}" conference OR research OR author`, `"@${w}" press release contact`, `"@${w}" tender OR vendor OR careers`],
     find_website: [`${o} address phone`, `${o} press release`],
     register_contact: [`${o}${at} address phone`, `${o} press release OR news`, `${who}${at}`],

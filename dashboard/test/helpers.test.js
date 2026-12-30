@@ -41,6 +41,12 @@ test("each helper gets five tasks with one question and ready searches, and room
     assert.ok(H.whatToDo(type, p).length > 40 && H.searches(type, p, second).split(";").length >= 2, type); assert.notEqual(H.searches(type, p, true), H.searches(type, p, false));
   }
 });
+test("without a head of IT, the person who runs the organisation is an answer", async () => {
+  const { env, go, who } = await ready(1, 5); const [r] = rowsOf(await go()); assert.match(r[1], /CISO first.*Do all searches for this person first.*CEO, managing director/); assert.match(r[2], /CISO.*CEO OR/);
+  assert.match(H.searches("find_person", { organisation: "Acme" }, true), /founder OR president/);
+  assert.equal((await go([fill(r, { "Job title": "Chief Executive Officer", "Copied text": "Jane Doe, Chief Executive Officer" })], T + H4)).answers.received, 1); assert.equal(who(1), "done/sheet");
+  assert.equal((await R.unhandled(env)).results[0].result.people[0].title, "Chief Executive Officer");
+});
 test("some kinds of task have more than one line", async () => {
   const { env, go } = await ready(1, 5, { type: "find_email_style" }); const a = await go(); assert.deepEqual(rowsOf(a).map((r) => r[0]), [1, 1]);
   const b = await go(rowsOf(a).map((r, i) => fill(r, { Name: ["Jane Doe", "Raj Kumar"][i], "Job title": "", Email: ["jane.doe@org1.com", "raj.kumar@org1.com"][i], "Copied text": "Contact" })), T + H4);
@@ -102,6 +108,7 @@ test("the messages and the connector description fit the code", () => {
   assert.match(api.paths["/api/research/helpers"].post.requestBody.content["application/json"].schema.properties.rows.items.description, new RegExp(`all ${H.COLUMNS.length} cells`));
   for (const c of H.COLUMNS.slice(7)) assert.ok(helper.includes(c), c); assert.match(helper, /first seven columns/);
   for (const text of [helper, job]) { assert.ok(text.includes('"LeadForge team"') && text.includes("Team chat") && text.includes('"Status"')); assert.ok(!text.includes("{"), "ready to paste as it is"); }
+  assert.match(helper, /the person who runs it: CEO/); assert.match(job, /only when I write "run LeadForge"/); assert.doesNotMatch(job, /every day|weekdays|Mondays|Once a day/, "Muse works on demand");
   for (const state of ["ready", "running", "done"]) assert.ok(helper.includes(state) && script.includes(`'${state}'`));
   assert.deepEqual(script.match(/__\w+__/g), ["__LEADFORGE__", "__KEY__"]); assert.match(script, /^\/\*\*[^]*?@OnlyCurrentDoc\n \*\/\nfunction start\(\)/, "Run starts the first function"); assert.ok(script.includes(`'Helper ${H.HELPERS}'`) && !script.includes(`'Helper ${H.HELPERS + 1}'`));
 });
