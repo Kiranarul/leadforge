@@ -636,7 +636,7 @@
           },
           "answers": {
            "type": "object",
-           "description": "received: in LeadForge's check. second_try: Meta AI looks again. to_you: now on your work list. incomplete: something was missing, back to the helper.",
+           "description": "received: in LeadForge's check. second_try: Meta AI looks again. to_you: now on your work list. incomplete: something was missing, back to the helper. not_ours: rows that LeadForge never gave out, ignored.",
            "additionalProperties": {
             "type": "integer"
            }

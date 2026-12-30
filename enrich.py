@@ -59,7 +59,7 @@ DASHBOARD_KEY_MAP = {
 IT_RE = re.compile(r"\b(cio|ciso|cto)\b|chief (information|technology|digital|security|privacy)|information (technology|security|systems)|cyber|data protection|"
                    r"(head|director|manager|vp|vice president|lead)\b[^|]{0,20}\btechnology", re.I)
 IT_WORD = re.compile(r"\bI\.?T\b\.?")
-NOT_IT = re.compile(r"marketing|digital health|medical director|professor|faculty|culture|innovation|business school|psychiatry|academy|ventures", re.I)
+NOT_IT = re.compile(r"marketing|robotic|digital health|medical director|professor|faculty|culture|innovation|business school|psychiatry|academy|ventures", re.I)
 STALE_RE = re.compile(r"; stale=(closed|20\d\d)")        # the company may have closed, or the evidence is this old
 
 

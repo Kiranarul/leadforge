@@ -51,6 +51,7 @@ NPI_LINK = re.compile(r"^https?://npiregistry\.cms\.hhs\.gov/\S*?(\d{10})\b", re
 WALL = re.compile(r"pardon our interruption|checking your browser|just a moment|attention required|access denied|captcha|unusual traffic|request unsuccessful|"
                   r"(?:are you|verify(?:ing)? (?:that )?you are|you're) (?:a |not a )?(?:human|robot)|(?:enable|requires?|turn on) javascript", re.I)
 CLOSED = re.compile(r"\b(closed|ceased|defunct|dissolved)\b", re.I)
+NOT_A_NAME = re.compile(r"\b(hospitals?|department|surgeon|physician|director|officer|manager|non-executive|nominee|independent|committee)\b", re.I)   # a job title read as a name
 FREE_MAIL = re.compile(r"@(gmail|googlemail|yahoo|ymail|hotmail|outlook|live|msn|aol|icloud|rediffmail|proton(mail)?|gmx)\.")
 TITLES = re.compile(r"^(?:(?:dr|mr|mrs|ms|prof|col|capt|shri|smt|er|ca)\b\.?\s+)+", re.I)
 CREDENTIAL = re.compile(r",.*$|\((?:[^)]*)\)|[\"“”].*?[\"“”]")
@@ -351,6 +352,10 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
     urls |= homes
     with ThreadPoolExecutor(12) as ex:
         pages = dict(zip(sorted(urls), ex.map(open_page, sorted(urls))))
+        # Some websites answer only with "www." in front.
+        shut = sorted(h for h in homes if pages[h][0] != "ok")
+        for h, page in zip(shut, ex.map(open_page, [h.replace("https://", "https://www.", 1) for h in shut])):
+            pages[h] = page if page[0] == "ok" else pages[h]
     # Strict claims on pages that refuse our visit: the public archive may hold a copy that proves them.
     claims = {p.get("page_link") for x in results if x["result"].get("by") == "meta" for p in x["result"].get("people") or []}
     shy = sorted(u for u in claims | homes if pages.get(u, ("ok",))[0] in ("blocked", "thin"))[:200]
@@ -562,7 +567,7 @@ SHARE = {"check_person": 25, "find_person": 30, "find_email_style": 20, "registe
 def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domains=(), done_file=None, finished=frozenset()) -> list[dict]:
     out = Path(out_dir)
     people, catchall = lf.read_csv_rows(out / "people.csv"), lf.read_csv_rows(out / "catchall.csv")
-    named = [r for r in people + catchall if r["first"] and r["last"] and "*" not in r["first"] + r["last"]]
+    named = [r for r in people + catchall if r["first"] and r["last"] and "*" not in r["first"] + r["last"] and not NOT_A_NAME.search(f"{r['first']} {r['last']}")]
     info = {(c.get("domain") or "").lower(): c for c in companies}
     state = enrich.State(out / "enrich-state.json").data["patterns"]
     mails, blocked = set(ignored_emails), (*ignored_domains, *OWN)

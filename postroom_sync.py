@@ -56,7 +56,7 @@ def fetch_ignored(client, origin, token, state=None):
 
 
 # A heading or a department taken for a name on a website, such as "Associate Medical" or "Hope Hospitals".
-NOT_A_PERSON_RE = re.compile(r"\b(hospitals?|clinics?|medical|surgery|lab|administration|coordinators?|oncologist|testimonials|foundation|"
+NOT_A_PERSON_RE = re.compile(r"\b(hospitals?|clinics?|medical|surgery|lab|administration|coordinators?|oncologist|testimonials|foundation|surgeon|physician|non-executive|nominee|"
                              r"appointments?|improvement|department|services|institute|cent(?:er|re))\b", re.I)
 # What is known about an address, from least to most. A person or address that stands in several files goes with the most.
 EVIDENCE = ("dead", "unchecked", "published", "checked")

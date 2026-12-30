@@ -349,7 +349,7 @@ def test_every_merged_result_is_confirmed_in_small_pages(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------ Meta AI through the Google Sheet: a stricter check
 META = {
-    "https://acme.com/": ("ok", "Welcome to Acme Hospitals"), "https://other.org/": ("ok", "Best pizza in town"), "https://srisai.in/": ("ok", "<title>SriSai Hospital</title> care for all"),
+    "https://acme.com/": ("ok", "Welcome to Acme Hospitals"), "https://other.org/": ("ok", "Best pizza in town"), "https://www.grove.com/": ("ok", "Oak Grove Avenue, home of Shut Radiology"), "https://grove.com/": ("gone", ""), "https://srisai.in/": ("ok", "<title>SriSai Hospital</title> care for all"),
     "https://srisai.in/team": ("ok", "Dr. Anil Rao, Chief Information Officer, SriSai Hospital"),
     "https://acme.com/board": ("ok", "Jane Doe runs the bakery. " + "x " * 400 + "Our CISO is Tom Ray"), "https://acme.com/js": ("thin", "loading"),
 }
@@ -439,6 +439,13 @@ def test_a_website_that_refuses_us_can_be_proven_from_the_public_archive(tmp_pat
     setup_rows(tmp_path)
     ask = {"organisation": "Shut Radiology", "website": "", "person": {"name": "Jane Doe", "title": "CISO"}}
     p = person(email="", page="https://acme.com/team")
-    for site, verdict, found in (("other.com", "unproven", []), ("shut.com", "added", [("shut.com", "Shut Radiology")])):
+    for site, verdict, found in (("other.com", "unproven", []), ("shut.com", "added", [("shut.com", "Shut Radiology")]), ("grove.com", "added", [("grove.com", "Shut Radiology")])):
         handled, domains, _ = merge_meta(tmp_path, meta([p], "register_contact", "", website=site, website_link=f"https://{site}/", item=ask))
         assert (handled[0]["verdict"], domains) == (verdict, found)
+
+
+def test_a_job_title_is_never_researched_as_a_person(tmp_path):
+    base = dict(domain="acme.com", status="unverified", source="x; email=guessed:first.last")
+    setup_rows(tmp_path, [dict(base, email="o.s@acme.com", first="Orthopedic", last="Surgeon", title="Director of Information Technology"), dict(base, email="m.n@acme.com", first="Marlon", last="Nurse", title="Chief Information Officer")])
+    assert [i["payload"]["person"]["name"] for i in research.build_queue(tmp_path, []) if i["type"] == "check_person"] == ["Marlon Nurse"]
+    assert not enrich.is_it("Director of Robotic Technology") and enrich.is_it("Director of Information Technology")

@@ -27,8 +27,8 @@ const LINES = { find_email_style: 2, find_companies: 5 };      // answers wanted
 export function whatToDo(type, p) {
   const org = p.organisation || p.website || "this organisation"; const who = p.person ? p.person.name : "this person"; const job = p.person && p.person.title ? ` as ${p.person.title}` : "";
   return {
-    check_person: `Does ${who} still work at ${org}${job}? Yes: Result "found" and the page that shows it. Someone else has the job now: Result "left", and the name and page of that new person.`,
-    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. One person is enough.`,
+    check_person: `Does ${who} still work at ${org}${job}? Yes: Result "found" and the page that shows it. Someone else has the job now: Result "left", and the name and page of that new person. Search the name alone too: a newer page may show another employer.`,
+    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. One person is enough. Then search that name once more: if a newer page shows another employer, the person has left, so look for the successor.`,
     find_email_style: `Find one staff member of ${org} whose own work email is written out on a public page. Not info@ or contact@. Each row needs a different person. For this question an older page is fine too; write its year.`,
     find_website: `Our website for ${org} is closed or moved. Find the official website of today. Fill in only Website found and Page link.`,
     register_contact: `Find the official website of ${org}${p.place ? ` in ${p.place}` : ""} (Website found), and a page that shows ${who} working there${job}.`,
@@ -113,9 +113,14 @@ function readRow(r) {
   x.kind = kind(x); return x;
 }
 
+function sameTask(item, x) {
+  const p = JSON.parse(item.payload); const [a, b] = [lower(x.organisation), lower(p.organisation || "")]; const [c, d] = [lower(x.site), lower(p.website || "")];
+  if (item.type === "find_companies" || (!a && !c)) return true;             // there the helper writes the organisation itself
+  return !!(a && b && (a.includes(b) || b.includes(a))) || !!(c && d && (c.includes(d) || d.includes(c)));
+}
 async function takeRows(env, body, t) {
-  const rows = list(body.rows, MAX_ROWS).map(readRow).filter((x) => x.task && x.kind);
-  const sum = { received: 0, second_try: 0, to_you: 0, incomplete: 0, not_needed: 0 }; const fixes = new Map();
+  const all = list(body.rows, MAX_ROWS).map(readRow); const rows = all.filter((x) => x.task && x.kind);
+  const sum = { received: 0, second_try: 0, to_you: 0, incomplete: 0, not_needed: 0, not_ours: all.filter((x) => !x.task && x.name && lower(x.name) !== "name").length }; const fixes = new Map();
   if (!rows.length) return { sum, fixes };
   const ids = JSON.stringify([...new Set(rows.map((x) => x.task))]);
   const items = new Map((await env.DB.prepare("SELECT id, type, payload, status, who, attempts FROM research_items WHERE id IN (SELECT value FROM json_each(?))").bind(ids).all()).results.map((x) => [x.id, x]));
@@ -123,9 +128,12 @@ async function takeRows(env, body, t) {
   for (const r of (await env.DB.prepare("SELECT item_id, created FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta'").bind(ids).all()).results) { had.set(r.item_id, (had.get(r.item_id) || 0) + 1); if (t - r.created < 300) just.add(r.item_id); }
   const writes = []; const counts = {}; const groups = new Map();
   for (const x of rows) groups.set(x.task, [...(groups.get(x.task) || []), x]);
-  for (const [id, group] of groups) {
-    const item = items.get(id);
-    if (!item || item.who !== "sheet" || item.status !== "leased" || just.has(id)) { sum.not_needed++; continue; }
+  for (const [id, rowsOfTask] of groups) {
+    // Meta AI has added tasks of its own, with made-up numbers. Such a row must never end up at another company.
+    const item = items.get(id); const group = item ? rowsOfTask.filter((x) => sameTask(item, x)) : [];
+    sum.not_ours += rowsOfTask.length - group.length;
+    if (!group.length) continue;
+    if (item.who !== "sheet" || item.status !== "leased" || just.has(id)) { sum.not_needed++; continue; }
     const wrong = group.map((x) => missing(item.type, x)); const good = group.filter((_, i) => !wrong[i]);
     const facts = good.filter((x) => ["found", "left"].includes(x.kind) && (x.name || x.website));
     const use = facts.length ? facts : good.length === group.length ? good : [];
@@ -179,12 +187,14 @@ export async function exchange(env, s, body, t) {
   if (!s.sheet_on) held = [];
   const tried = new Map(); const ids = JSON.stringify(held.map((x) => x.id));
   for (const r of held.length ? (await env.DB.prepare("SELECT item_id, verdict, data FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta' ORDER BY id").bind(ids).all()).results : []) {
-    const p = JSON.parse(r.data).people[0]; tried.set(r.item_id, `${p ? `Last time: ${p.name}, ${p.page_link}. ` : ""}${WHY[r.verdict] || WHY.nothing}`);
+    const d = JSON.parse(r.data); const p = d.people[0]; const hint = text(d.notes, 220);
+    tried.set(r.item_id, `${hint ? `Your note from last time: "${hint}". If it names a person, look for a public page that proves it. ` : ""}${p ? `Last time: ${p.name}, ${p.page_link}. ` : ""}${WHY[r.verdict] || WHY.nothing}`);
   }
+  const strange = sum.not_ours ? `${sum.not_ours} row(s) were not tasks from me, so I ignored them. Work only on rows that already have a task number, and never add a company or a row.` : "";
   const lists = [];
   const each = Math.ceil(s.sheet_open / HELPERS);
   for (let i = 0; i < HELPERS; i++) lists.push({ tab: `Helper ${i + 1}`, rows: held.slice(i * each, (i + 1) * each).flatMap((x) => taskRows({ ...x, fix: fixes.get(x.id), before: tried.get(x.id) })) });
   const muse = await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND who = 'muse'").first();
   return { message: !s.sheet_on ? "Meta AI is paused by the owner. Leave the tabs empty." : held.length ? "Write these lists into the tabs, over the old content." : "No tasks are waiting right now.",
-    answers: sum, waiting_for_you: muse.n, chat_line, columns: COLUMNS, lists };
+    answers: sum, waiting_for_you: muse.n, chat_line: [strange, chat_line].filter(Boolean).join(" "), columns: COLUMNS, lists };
 }
