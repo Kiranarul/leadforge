@@ -2,8 +2,8 @@
  "openapi": "3.1.0",
  "info": {
   "title": "LeadForge research work list",
-  "version": "2.2.0",
-  "description": "See the open work, take items, submit results, start your own company searches and check which websites are already known. The key cannot read, change or delete leads, and cannot send anything. Send a User-Agent of your own, such as LeadForgeConnector/1.0; some default ones are refused."
+  "version": "2.3.0",
+  "description": "See the open work, take items, submit results, start your own company searches check which websites are already known, and exchange the task lists of the Meta AI helpers. The key cannot read, change or delete leads, and cannot send anything. Send a User-Agent of your own, such as LeadForgeConnector/1.0; some default ones are refused."
  },
  "servers": [
   {
@@ -583,6 +583,101 @@
      },
      "401": {
       "description": "Wrong or replaced key"
+     }
+    }
+   }
+  },
+  "/api/research/helpers": {
+   "post": {
+    "operationId": "exchangeWithMetaAi",
+    "summary": "Hand in the helper tabs of the Google Sheet and get the next lists",
+    "description": "One call does it all. Send every line of the tabs as it stands. LeadForge takes the answers, checks them itself, and returns the full new content of every tab. Send no rows the first time. If the answer does not arrive, send the same call again within five minutes.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "rows": {
+          "type": "array",
+          "maxItems": 400,
+          "items": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "One line of a tab, all 17 cells in the order of the columns, unchanged."
+          }
+         },
+         "sheet_link": {
+          "type": "string",
+          "description": "Link of the Google Sheet. Needed the first time, and when it changes."
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "message": {
+           "type": "string"
+          },
+          "wait": {
+           "type": "boolean",
+           "description": "true: change nothing in the Sheet now and try again at the next exchange."
+          },
+          "answers": {
+           "type": "object",
+           "description": "received: in LeadForge's check. second_try: Meta AI looks again. to_you: now on your work list. incomplete: something was missing, back to the helper.",
+           "additionalProperties": {
+            "type": "integer"
+           }
+          },
+          "waiting_for_you": {
+           "type": "integer"
+          },
+          "columns": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "lists": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "tab": {
+              "type": "string"
+             },
+             "rows": {
+              "type": "array",
+              "items": {
+               "type": "array",
+               "items": {}
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "Wrong or replaced key"
+     },
+     "423": {
+      "description": "Paused by the owner"
      }
     }
    }

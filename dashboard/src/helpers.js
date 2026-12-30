@@ -1,0 +1,176 @@
+// Meta AI's helpers: the free first pass.
+//
+// Meta AI cannot split work over helpers of its own and gives up early on long lists. So the work is cut for it:
+// one Google Sheet with a tab per helper, five tasks per tab, one simple question per row with ready searches,
+// and the answer goes into the same row. Each tab has its own repeating chat, so they work side by side.
+// The main assistant (Muse) carries the tabs back and forth with one call, exchange(). It never checks the
+// answers: the "research" workflow opens every page for free. What fails gets a second try by Meta AI with
+// other searches, and only then goes to Muse (who = 'muse').
+import { usageToday } from "./usage.js";
+import { AGAIN_S, BUSY, META_TRIES, READY, SECOND_LOOK, cleanResult, dayOf, int, list, patch, tally, text } from "./research.js";
+
+export const HOLD_S = 3 * 86400;        // a task nobody answers goes to the end of the list after this
+export const EACH = 5;                  // tasks per helper: more than this and Meta AI starts to skip
+const MAX_ROWS = 400;
+const LINK_RE = /^https?:\/\/[^\s/$.?#][^\s]{3,1500}$/i;
+const EMAIL_RE = /^[a-z0-9][a-z0-9._%+'-]{0,63}@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
+// Search results, sign-in walls and contact databases prove nothing.
+const NO_PROOF = /^https?:\/\/(?:[^/]*\.)?(?:linkedin\.com|zoominfo\.com|rocketreach\.co|contactout\.com|apollo\.io|lusha\.com|hunter\.io|signalhire\.com|bing\.com|duckduckgo\.com|meta\.ai|google\.[a-z.]+\/search)/i;
+
+// ---------------------------------------------------------------- one row per answer
+export const COLUMNS = ["Task", "What to do", "Searches to try", "Organisation", "Website", "Person", "Place",
+  "Result", "Name", "Job title", "Website found", "Page link", "Copied text", "Year", "Email", "Email page link", "Note"];
+const FIELD = ["task", "", "", "organisation", "site", "", "", "result", "name", "title", "website", "link", "text", "year", "email", "email_link", "note"];
+const LINES = { find_email_style: 2, find_companies: 5 };      // answers wanted per task
+
+export function whatToDo(type, p) {
+  const org = p.organisation || p.website || "this organisation"; const who = p.person ? p.person.name : "this person"; const job = p.person && p.person.title ? ` as ${p.person.title}` : "";
+  return {
+    check_person: `Does ${who} still work at ${org}${job}? Yes: Result "found" and the page that shows it. Someone else has the job now: Result "left", and the name and page of that new person.`,
+    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. One person is enough.`,
+    find_email_style: `Find one staff member of ${org} whose own work email is written out on a public page. Not info@ or contact@. Each row needs a different person.`,
+    find_website: `Our website for ${org} is closed or moved. Find the official website of today. Fill in only Website found and Page link.`,
+    register_contact: `Find the official website of ${org}${p.place ? ` in ${p.place}` : ""} (Website found), and a page that shows ${who} working there${job}.`,
+    find_companies: `Search: ${p.search || org}. Each row is one such organisation: its name under Organisation, its website under Website found, and its head of IT or security, or another senior manager.`,
+  }[type] || "";
+}
+// Ready searches, because "try harder" does not help an assistant that works alone. The second try looks in other places.
+export function searches(type, p, second) {
+  const o = `"${p.organisation || p.website || ""}"`; const w = p.website || ""; const who = p.person ? `"${p.person.name}"` : ""; const at = p.place ? ` ${p.place}` : "";
+  const site = w ? [`site:${w} management team leadership`] : [];
+  const first = {
+    check_person: [`${who} ${o}`, ...(w ? [`site:${w} ${who}`] : []), `${o} ${p.person && p.person.title ? p.person.title : "IT head"}`],
+    find_person: [`${o} CISO OR "information security"`, `${o} CIO OR CTO OR "IT director" OR "IT head"`, ...site],
+    find_email_style: [`"@${w}"`, `site:${w} email contact department`, `"@${w}" filetype:pdf`],
+    find_website: [`${o} official website`, `${o} new website OR merged OR renamed`],
+    register_contact: [`${o}${at} official website`, `${who} ${o}`, `${o}${at} leadership`],
+    find_companies: [`${p.search || ""}`, `list of ${p.search || ""}`, `${p.search || ""} head of IT`],
+  }[type] || [];
+  const other = {
+    check_person: [`${who} ${o} speaker OR award OR interview`, `${o} annual report ${p.person && p.person.title ? p.person.title : "IT"}`, `${o} appoints OR appointed CIO OR CISO`],
+    find_person: [`${o} cybersecurity speaker OR panel OR webinar`, `${o} appoints chief information officer`, `${o} annual report "information technology"`, `${o} tender IT department contact`],
+    find_email_style: [`"@${w}" conference OR research OR author`, `"@${w}" press release contact`, `"@${w}" tender OR vendor OR careers`],
+    find_website: [`${o} address phone`, `${o} press release`],
+    register_contact: [`${o}${at} address phone`, `${o} press release OR news`, `${who}${at}`],
+    find_companies: [`${p.search || ""} association members`, `${p.search || ""} award winners`],
+  }[type] || [];
+  return (second ? other : first).map((x) => x.trim()).filter((x) => x.length > 4).join("  ;  ");
+}
+function taskRows(x) {
+  const p = JSON.parse(x.payload); const blank = Array(COLUMNS.length - 7).fill("");
+  const again = x.fix ? `Missing last time: ${x.fix}. ` : x.before ? `Second try, look in other places. ${x.before} ` : "";
+  const n = LINES[x.type] || 1;
+  return Array.from({ length: n }, (_, i) => [x.id, `${again}${n > 1 ? `(${i + 1} of ${n}) ` : ""}${whatToDo(x.type, p)}`, searches(x.type, p, !!x.before), p.organisation || "", p.website || "", (p.person || {}).name || "", p.place || "", ...blank]);
+}
+
+// ---------------------------------------------------------------- reading the answers
+function kind(x) {
+  const w = x.result.toLowerCase();
+  if (/\bleft\b|no longer|replaced/.test(w)) return "left";
+  if (/not|none|nothing|\bno\b|unsure|unclear|blocked/.test(w)) return "not_found";
+  return /found|yes|still|partial/.test(w) || x.name || (x.website && x.link) ? "found" : "";
+}
+const lower = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+// What is missing in one row, in words an assistant can act on.
+function missing(type, x) {
+  if (x.kind === "not_found" || (x.kind === "left" && !x.name)) return "";
+  if (!x.name && type !== "find_website") return "the person's name";
+  if (!LINK_RE.test(x.link)) return "the full page link, starting with https://";
+  if (NO_PROOF.test(x.link)) return "a page that counts as proof, not LinkedIn, a contact database or a search result";
+  if (["find_website", "register_contact", "find_companies"].includes(type) && !x.website) return "the organisation's own website";
+  if (type === "find_website") return "";
+  if (!x.title && type !== "find_email_style") return "the job title as the page shows it";
+  if (!x.text) return "the words copied from the page";
+  if (x.email && !EMAIL_RE.test(x.email)) return "the complete email address, or an empty field";
+  if (x.email && x.email_link && (!LINK_RE.test(x.email_link) || NO_PROOF.test(x.email_link))) return "a public page that shows the email";
+  if (type === "find_email_style" && !x.email) return "the email address";
+  return "";
+}
+function resultOf(type, payload, rows) {
+  const people = rows.filter((x) => x.name && ["found", "left"].includes(x.kind)).map((x) => ({
+    name: x.name, title: x.title, organisation: x.organisation, website: x.website, page_link: x.link, exact_text: x.text, page_year: x.year,
+    email: x.email, email_page_link: x.email_link || x.link, email_exact_text: x.text.toLowerCase().includes(x.email.toLowerCase()) ? x.text : x.email, email_page_year: x.year }));
+  const site = rows.find((x) => x.website && x.kind === "found"); const asked = lower((payload.person || {}).name || "");
+  const left = type === "check_person" && rows.some((x) => x.kind === "left" && x.name && lower(x.name) !== asked);
+  const there = type === "check_person" && !left && people.some((p) => lower(p.name) === asked);
+  const { result, errors } = cleanResult({
+    outcome: people.some((p) => p.email) || (type === "find_website" && site) ? "found" : people.length ? "partial" : "not_found", people,
+    still_there: left ? "no" : there ? "yes" : "", website: site && type !== "find_companies" ? site.website : "", website_link: site ? site.link : "",
+    notes: rows.map((x) => x.note).filter(Boolean).join(" | ") });
+  return { result: { ...result, by: "meta" }, errors };
+}
+// The tabs come back as they are: lines of cells, or objects with the column names.
+function readRow(r) {
+  const at = (i) => (Array.isArray(r) ? r[i] : r && typeof r === "object" ? r[COLUMNS[i]] ?? r[COLUMNS[i].toLowerCase().replace(/ /g, "_")] : "");
+  const max = { link: 1500, email_link: 1500, text: 600, note: 300, result: 40, year: 20 }; const x = {};
+  FIELD.forEach((f, i) => { if (f) x[f] = text(at(i), max[f] || 200); });
+  x.task = int(x.task.replace(/\D+/g, ""), 1, 1e12, 0); x.email = x.email.replace(/^mailto:/i, "");
+  if (/^(not[ _]?found|none|n\/a|unknown|-|—)$/i.test(x.email)) x.email = "";
+  for (const k of ["name", "title", "link", "website"]) if (/^(not[ _]?found|none|n\/a|unknown|-|—)$/i.test(x[k])) x[k] = "";
+  x.kind = kind(x); return x;
+}
+
+async function takeRows(env, body, t) {
+  const rows = list(body.rows, MAX_ROWS).map(readRow).filter((x) => x.task && x.kind);
+  const sum = { received: 0, second_try: 0, to_you: 0, incomplete: 0, not_needed: 0 }; const fixes = new Map();
+  if (!rows.length) return { sum, fixes };
+  const ids = JSON.stringify([...new Set(rows.map((x) => x.task))]);
+  const items = new Map((await env.DB.prepare("SELECT id, type, payload, status, who, attempts FROM research_items WHERE id IN (SELECT value FROM json_each(?))").bind(ids).all()).results.map((x) => [x.id, x]));
+  const had = new Map(); const just = new Set();       // earlier tries, and answers of the last minutes: a repeated request is not a second try
+  for (const r of (await env.DB.prepare("SELECT item_id, created FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta'").bind(ids).all()).results) { had.set(r.item_id, (had.get(r.item_id) || 0) + 1); if (t - r.created < 300) just.add(r.item_id); }
+  const writes = []; const counts = {}; const groups = new Map();
+  for (const x of rows) groups.set(x.task, [...(groups.get(x.task) || []), x]);
+  for (const [id, group] of groups) {
+    const item = items.get(id);
+    if (!item || item.who !== "sheet" || item.status !== "leased" || just.has(id)) { sum.not_needed++; continue; }
+    const wrong = group.map((x) => missing(item.type, x)); const good = group.filter((_, i) => !wrong[i]);
+    const facts = good.filter((x) => ["found", "left"].includes(x.kind) && (x.name || x.website));
+    const use = facts.length ? facts : good.length === group.length ? good : [];
+    const { result, errors } = use.length ? resultOf(item.type, JSON.parse(item.payload), use) : { errors: [wrong.find(Boolean)] };
+    if (errors.length) {                // it stays with the helper, with the missing part named; the third time Muse takes it
+      const over = item.attempts >= 3;
+      writes.push(env.DB.prepare("UPDATE research_items SET attempts = ?, status = ?, who = ?, updated = ? WHERE id = ?").bind(over ? 0 : item.attempts + 1, over ? "open" : "leased", over ? "muse" : "sheet", t, id));
+      if (over) sum.to_you++; else { sum.incomplete++; fixes.set(id, text(errors[0], 160)); }
+      continue;
+    }
+    // Nothing found: a second try with other searches first, because that is free. Then it is Muse's turn.
+    const next = facts.length || !SECOND_LOOK.includes(item.type) ? null : (had.get(id) || 0) + 1 < META_TRIES ? "sheet" : "muse";
+    writes.push(env.DB.prepare("INSERT INTO research_results (item_id, outcome, data, created, handled) VALUES (?, ?, ?, ?, 0)").bind(id, result.outcome, JSON.stringify(result), t),
+      env.DB.prepare("UPDATE research_items SET status = ?, who = ?, not_before = ?, attempts = 0, updated = ? WHERE id = ?").bind(next ? "open" : "done", next || "sheet", next ? 0 : t + AGAIN_S[result.outcome], t, id));
+    counts[result.outcome] = (counts[result.outcome] || 0) + 1;
+    sum[next === "sheet" ? "second_try" : next === "muse" ? "to_you" : "received"]++;
+  }
+  for (const [k, n] of Object.entries(counts)) writes.push(tally(env, t, `sheet:done:${k}`, n));
+  for (let i = 0; i < writes.length; i += 50) await env.DB.batch(writes.slice(i, i + 50));
+  return { sum, fixes };
+}
+
+// ---------------------------------------------------------------- one call: answers in, new lists out
+const WHY = { refused: "LeadForge did not find the name on that page.", unproven: "LeadForge could not prove it from that page.", nothing: "Nothing was found." };
+export async function exchange(env, s, body, t) {
+  if ((await usageToday(env.DB)).paused) return { wait: true, message: BUSY };
+  if (!s.sheet_seen || t - s.sheet_seen > 300) await patch(env, "sheet_seen", t);
+  const link = text(body.sheet_link, 300);
+  if (/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[\w-]{20,}/.test(link) && link !== s.sheet_link) await patch(env, "sheet_link", link.split(/[?#]/)[0]);
+  const { sum, fixes } = await takeRows(env, body, t);
+  // Meta AI's first real answer proves that this way works: from then on Muse gets only what Meta AI could not settle.
+  if (!s.focus && sum.received + sum.second_try) await patch(env, "focus", "leftovers");
+  const HELD = "SELECT id, type, payload FROM research_items WHERE status = 'leased' AND who = 'sheet' AND lease_until >= ? ORDER BY priority, id LIMIT 100";
+  let held = (await env.DB.prepare(HELD).bind(t).all()).results; const free = s.sheet_on ? s.sheet_open - held.length : 0;
+  if (free > 0) {
+    // Tasks that came back unanswered go to the end of the line.
+    const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', who = 'sheet', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?
+      WHERE id IN (SELECT id FROM research_items WHERE ${READY} AND who <> 'muse' ORDER BY attempts, priority, id LIMIT ?) RETURNING id`).bind(t + HOLD_S, dayOf(t), t, t, t, free).all();
+    if (r.results.length) { await tally(env, t, "sheet:given", r.results.length).run(); held = (await env.DB.prepare(HELD).bind(t).all()).results; }
+  }
+  if (!s.sheet_on) held = [];
+  const tried = new Map(); const ids = JSON.stringify(held.map((x) => x.id));
+  for (const r of held.length ? (await env.DB.prepare("SELECT item_id, verdict, data FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta' ORDER BY id").bind(ids).all()).results : []) {
+    const p = JSON.parse(r.data).people[0]; tried.set(r.item_id, `${p ? `Last time: ${p.name}, ${p.page_link}. ` : ""}${WHY[r.verdict] || WHY.nothing}`);
+  }
+  const lists = [];
+  for (let i = 0; i < Math.max(1, Math.ceil(s.sheet_open / EACH)); i++) lists.push({ tab: `Helper ${i + 1}`, rows: held.slice(i * EACH, (i + 1) * EACH).flatMap((x) => taskRows({ ...x, fix: fixes.get(x.id), before: tried.get(x.id) })) });
+  const muse = await env.DB.prepare("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND who = 'muse'").first();
+  return { message: !s.sheet_on ? "Meta AI is paused by the owner. Leave the tabs empty." : held.length ? "Write these lists into the tabs, over the old content." : "No tasks are waiting right now.",
+    answers: sum, waiting_for_you: muse.n, columns: COLUMNS, lists };
+}

@@ -5,8 +5,8 @@
 // leads, change them, send anything or see any other part of the dashboard.
 // Results wait here until the "research" workflow has opened the links and merged what holds up.
 //
-// A second, free assistant (Meta AI) can work through a Google Sheet, see sheet.js. research_items.who says
-// whose turn it is: '' = nobody yet, 'sheet' = in the Sheet, 'muse' = the Sheet could not settle it.
+// A second, free assistant (Meta AI) goes first, through a Google Sheet, see helpers.js. research_items.who says
+// whose turn it is: '' = nobody yet, 'sheet' = Meta AI, 'muse' = Meta AI could not settle it.
 import { usageToday } from "./usage.js";
 
 const KEY = "research";
@@ -31,7 +31,7 @@ export const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.
 
 export async function settings(env) {
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
-  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, focus: "", sheet_on: false, sheet_hash: "", sheet_seen: 0, sheet_open: 20, ...(row ? JSON.parse(row.v) : {}) };
+  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, focus: "", sheet_on: true, sheet_seen: 0, sheet_open: 20, sheet_link: "", ...(row ? JSON.parse(row.v) : {}) };
 }
 export async function save(env, s, t) {
   await env.DB.prepare("INSERT INTO kv (k, v, updated) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated")
@@ -48,12 +48,12 @@ export async function createKey(env, t) {
   await save(env, { ...s, hash: await sha(key), key_created: t, enabled: true }, t);
   return { key };                       // shown once; only its hash is stored
 }
-export async function authorized(env, header, field = "hash") {
-  const m = String(header || "").match(field === "hash" ? /^Bearer (lfr_[0-9a-f]{48})$/ : /^Bearer (lfs_[0-9a-f]{48})$/);
+export async function authorized(env, header) {
+  const m = String(header || "").match(/^Bearer (lfr_[0-9a-f]{48})$/);
   if (!m) return null;
   const s = await settings(env);
-  if (!s[field]) return null;
-  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s[field]);
+  if (!s.hash) return null;
+  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s.hash);
   let diff = a.length ^ b.length;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ (b[i] || 0);
   return diff === 0 ? s : null;
@@ -112,10 +112,12 @@ async function earlier(env, ids) {
   if (!ids.length) return new Map();
   const r = await env.DB.prepare("SELECT item_id, data, note FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta' ORDER BY id")
     .bind(JSON.stringify(ids)).all();
-  return new Map(r.results.map((x) => {
+  const tries = new Map();
+  for (const x of r.results) {
     const d = JSON.parse(x.data); const said = d.people.slice(0, 3).map((p) => [p.name, p.title, p.page_link].filter(Boolean).join(", ")).join("; ");
-    return [x.item_id, text(`Meta AI ${said ? "reported " + said : "found nothing"}. ${x.note ? "LeadForge: " + x.note + ". " : ""}${d.notes ? "Note: " + d.notes : ""}`, 500)];
-  }));
+    tries.set(x.item_id, text(`${tries.get(x.item_id) || ""} Try: Meta AI ${said ? "reported " + said : "found nothing"}. ${x.note ? "LeadForge: " + x.note + ". " : ""}${d.notes ? "Note: " + d.notes : ""}`, 900));
+  }
+  return tries;
 }
 
 // Everything that waits, so the assistant can show it and the owner can choose.
@@ -135,7 +137,7 @@ export async function workList(env, s, want, t) {
   const slim = (x) => { const p = JSON.parse(x.payload); return { item_id: x.id, type: x.type, organisation: p.organisation || p.search || "", website: p.website || "", ...(p.person ? { person: p.person.name } : {}) }; };
   return {
     enabled: s.enabled, daily_amount: s.daily, given_today: issued, ...room(s, issued), when_done: s.after === "stop" || leftovers(s) ? "stop" : "ask_then_continue",
-    ...(leftovers(s) ? { note: "Meta AI does the wide research first. This list holds only what it could not prove. When it is empty, stop." } : {}),
+    ...(leftovers(s) ? { note: "Meta AI searches first. This list holds only what it could not settle in two tries. When it is empty, stop." } : {}),
     waiting, waiting_total: counts.reduce((a, x) => a + x.n, 0), comes_back_later: later[0].n, done_today: done,
     in_progress: active.map((x) => ({ ...slim(x), minutes_left: Math.round((x.lease_until - t) / 60) })),
     items: list.map(slim), next_offset: offset + list.length < total ? offset + list.length : null,
@@ -147,7 +149,7 @@ export async function startSearches(env, s, body, t) {
   await seen(env, s, t);
   if (!s.enabled) return { searches: [], message: "Paused by the owner. Stop for today." };
   if ((await usageToday(env.DB)).paused) return { searches: [], message: BUSY };
-  if (leftovers(s)) return { searches: [], message: "New companies come from the other assistant now. Stop when your list is done." };
+  if (leftovers(s)) return { searches: [], message: "New companies come from Meta AI now. Stop when your list is done." };
   const left = room(s, await issuedToday(env, t)); let free = left.left_today + left.extra_left;
   const wanted = [...new Map(list(body && body.searches, 10).map((x) => text(typeof x === "string" ? x : x && x.search, 240)).filter((x) => x.length >= 10).map((x) => [x.toLowerCase(), x])).values()];
   if (!wanted.length) return { searches: [], message: "Send searches: up to 10 texts such as 'private hospitals with 50 to 500 staff in Coimbatore, India'." };
@@ -274,6 +276,7 @@ export async function unhandled(env) {
     WHERE r.handled = 0 ORDER BY r.id LIMIT 900`).all();
   return { results: r.results.map((x) => ({ id: x.id, type: x.type, created: x.created, item: JSON.parse(x.payload), result: JSON.parse(x.data) })) };
 }
+export const META_TRIES = 2;            // free tries by Meta AI before the other assistant spends credits
 export const SECOND_LOOK = ["check_person", "find_person", "find_email_style", "find_website", "register_contact"];   // worth the other assistant's time
 export async function markHandled(env, body, t) {
   const st = env.DB.prepare("UPDATE research_results SET handled = ?, verdict = ?, note = ? WHERE id = ? AND handled = 0");
@@ -283,9 +286,10 @@ export async function markHandled(env, body, t) {
   const rows = done.map((x) => st.bind(t, x.verdict, x.note, x.id));
   const verdicts = {}; for (const x of done) { const k = `${sheet.has(x.id) ? "sheet:" : ""}merged:${x.verdict}`; verdicts[k] = (verdicts[k] || 0) + 1; }
   for (const [k, n] of Object.entries(verdicts)) rows.push(tally(env, t, k, n));
-  // Something the Sheet claimed did not hold up: the other assistant gets a turn, unless another row settled it.
+  // Something Meta AI claimed did not hold up: it tries once more, then the other assistant gets a turn. Unless another row settled it.
   const again = [...new Set(done.filter((x) => sheet.has(x.id) && ["refused", "unproven"].includes(x.verdict)).map((x) => sheet.get(x.id)))];
-  if (again.length) rows.push(env.DB.prepare(`UPDATE research_items SET status = 'open', who = 'muse', not_before = 0, attempts = 0, updated = ? WHERE id IN (SELECT value FROM json_each(?))
+  if (again.length) rows.push(env.DB.prepare(`UPDATE research_items SET status = 'open', not_before = 0,
+    who = CASE WHEN (SELECT COUNT(*) FROM research_results r WHERE r.item_id = research_items.id AND json_extract(r.data, '$.by') = 'meta') < ${META_TRIES} THEN 'sheet' ELSE 'muse' END, attempts = 0, updated = ? WHERE id IN (SELECT value FROM json_each(?))
     AND who = 'sheet' AND status = 'done' AND type IN (SELECT value FROM json_each(?))
     AND NOT EXISTS (SELECT 1 FROM research_results r WHERE r.item_id = research_items.id AND r.verdict IN ('added', 'updated', 'known'))`).bind(t, JSON.stringify(again), JSON.stringify(SECOND_LOOK)));
   for (let i = 0; i < rows.length; i += 50) await env.DB.batch(rows.slice(i, i + 50));
@@ -313,7 +317,7 @@ export async function overview(env, t) {
   const map = (rows, k) => Object.fromEntries(rows.map((x) => [x[k], x.n]));
   return {
     enabled: s.enabled, daily: s.daily, extra: s.extra, after: s.after, has_key: !!s.hash, key_created: s.key_created, last_seen: s.last_seen, now: t,
-    focus: s.focus || "all", sheet: { on: s.sheet_on, has_key: !!s.sheet_hash, last_seen: s.sheet_seen, open: s.sheet_open, week: sheet, in_sheet: map(turns, "who").sheet || 0, for_muse: map(turns, "who").muse || 0 },
+    focus: s.focus || "all", sheet: { on: s.sheet_on, last_seen: s.sheet_seen, open: s.sheet_open, link: s.sheet_link, week: sheet, in_sheet: map(turns, "who").sheet || 0, for_muse: map(turns, "who").muse || 0 },
     waiting: map(waiting, "type"), given_today: today, outcomes, verdicts: { ...verdicts, ...(unmerged[0].n ? { waiting: unmerged[0].n } : {}) },
     recent: last.map((x) => { const d = JSON.parse(x.data); const p = JSON.parse(x.payload);
       return { id: x.id, type: x.type, outcome: x.outcome, by: d.by || "", created: x.created, verdict: x.handled ? x.verdict : "waiting", note: x.note || d.conflicts || d.notes || "",
@@ -328,7 +332,7 @@ export async function update(env, body, t) {
   if (["ask", "stop"].includes(body.after)) s.after = body.after;
   if (["all", "leftovers"].includes(body.focus)) s.focus = body.focus;
   if (typeof body.sheet_on === "boolean") s.sheet_on = body.sheet_on;
-  if (body.sheet_open != null) s.sheet_open = int(body.sheet_open, 1, 100, s.sheet_open);
+  if (body.sheet_open != null) s.sheet_open = int(body.sheet_open, 5, 100, s.sheet_open);
   await save(env, s, t);
   return overview(env, t);
 }

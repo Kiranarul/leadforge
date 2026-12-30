@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS research_items (
   status TEXT NOT NULL,                     -- open | leased | done
   lease_until INTEGER NOT NULL DEFAULT 0, day TEXT, attempts INTEGER NOT NULL DEFAULT 0, not_before INTEGER NOT NULL DEFAULT 0,
   created INTEGER NOT NULL, updated INTEGER NOT NULL,
-  who TEXT NOT NULL DEFAULT ''              -- '' = nobody yet | sheet = with Meta AI in the Google Sheet | muse = needs the second assistant
+  who TEXT NOT NULL DEFAULT ''              -- '' = nobody yet | sheet = Meta AI's turn | muse = Meta AI could not settle it
 );
 CREATE INDEX IF NOT EXISTS research_items_next ON research_items (status, priority, id);
 CREATE INDEX IF NOT EXISTS research_items_day ON research_items (day);

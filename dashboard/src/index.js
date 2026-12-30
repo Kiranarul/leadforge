@@ -7,7 +7,7 @@ import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 import { createInstall, redeemInstall } from "./agent-install.js";
 import { defaultSettings, normalizeSettings, nextAction, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
 import * as research from "./research.js";
-import * as sheet from "./sheet.js";
+import { exchange } from "./helpers.js";
 import { KEY_PROVIDERS, listKeysMasked, addKeys, updateKey, deleteKey, exportEnabledKeys } from "./keys.js";
 
 const GH = "https://api.github.com";
@@ -81,8 +81,7 @@ async function respond(req, env, ctx) {
   const url = new URL(req.url);
   try {
     if (url.pathname.startsWith("/api/agent/")) return await agentApi(req, env, url);
-    if (url.pathname === "/api/research/sheet" && req.method === "POST") return await sheetApi(req, env);
-    if (/^\/api\/research\/(work|next|results|searches|known)$/.test(url.pathname)) return await researchApi(req, env, url);
+    if (/^\/api\/research\/(work|next|results|searches|known|helpers)$/.test(url.pathname)) return await researchApi(req, env, url);
     if (url.pathname === "/api/automation/schedule" || url.pathname === "/api/automation/keys" || url.pathname.startsWith("/api/automation/finder/") ||
         url.pathname.startsWith("/api/automation/research/")) {
       if (!env.FINDER_AUTOMATION_TOKEN || !(await safeEqual(req.headers.get("authorization"), `Bearer ${env.FINDER_AUTOMATION_TOKEN}`))) {
@@ -132,7 +131,7 @@ async function respond(req, env, ctx) {
 }
 
 // ---------------------------------------------------------------- research assistant
-// Its key opens these five addresses and nothing else.
+// Its key opens these six addresses and nothing else.
 async function researchApi(req, env, url) {
   const s = await research.authorized(env, req.headers.get("authorization"));
   if (!s) throw new HttpError(401, "Wrong or replaced key");
@@ -149,16 +148,8 @@ async function researchApi(req, env, url) {
   if (!body) throw new HttpError(400, "Send JSON");
   if (what === "searches") return json(await research.startSearches(env, s, body, now()));
   if (what === "known") return json(await research.known(env, body));
+  if (what === "helpers") return json(await exchange(env, s, body, now()));
   return json(await research.submit(env, body, now()));
-}
-// The Google Sheet that Meta AI works in: one address, its own key.
-async function sheetApi(req, env) {
-  const s = await research.authorized(env, req.headers.get("authorization"), "sheet_hash");
-  if (!s) throw new HttpError(401, "Wrong or replaced key");
-  if (Number(req.headers.get("content-length") || 0) > 400_000) throw new HttpError(413, "Too many rows at once");
-  const body = await req.json().catch(() => null);
-  if (!body) throw new HttpError(400, "Send JSON");
-  return json(await sheet.sync(env, s, body, now()));
 }
 async function startResearchRun(env, force) {
   if (!env.GH_RUN_TOKEN || !(force || await research.dueForRun(env, now()))) return false;
@@ -930,11 +921,6 @@ async function api(req, env, url) {
   if (p === "/api/research/key" && m === "POST") {
     const k = await research.createKey(env, now());
     await addEvent(env, "New research assistant key created; the old one stopped working");
-    return json(k);
-  }
-  if (p === "/api/research/sheet-key" && m === "POST") {
-    const k = await sheet.createSheetKey(env, now());
-    await addEvent(env, "New key for the Meta AI sheet created; the old one stopped working");
     return json(k);
   }
   if (p === "/api/research/run" && m === "POST") return json({ started: await startResearchRun(env, true) });

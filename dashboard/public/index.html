@@ -314,27 +314,25 @@
         </div>
         <div class="pca-steps">
           <div class="card-h wrap">
-            <div><b>Meta AI sheet</b><div id="shState" class="muted small"></div></div>
+            <div><b>Meta AI helpers</b><div id="shState" class="muted small"></div></div>
             <div class="row gap wrap">
+              <a id="shLink" class="btn hidden" target="_blank" rel="noopener noreferrer">Open the Sheet</a>
               <button id="shToggle" type="button" class="btn hidden"></button>
-              <button id="shKey" type="button" class="btn"><i data-icon="key"></i><span>Create sheet key</span></button>
-              <button id="shScript" type="button" class="btn">Copy sheet script</button>
             </div>
           </div>
-          <p class="muted small">Meta AI does the wide research for free in a Google Sheet. A small script in the Sheet moves the rows, so no assistant spends credits on it. LeadForge opens every page, and only what Meta AI could not prove goes to your main assistant.</p>
+          <p class="muted small">Meta AI searches first, for free, in a Google Sheet: five small tasks per helper. LeadForge opens every page it names. What fails gets one more free try, and only then goes to your main assistant.</p>
           <ol id="shSteps">
-            <li>Make a new Google Sheet. Open Extensions, Apps Script, replace what is there with the sheet script, save, and reload the Sheet.</li>
-            <li>In the Sheet's new LeadForge menu choose Connect, allow it, and paste the sheet key.</li>
-            <li>Connect the same Google account in Meta AI (Settings, Connected apps) and paste the message from the Sheet's Start tab into Meta AI.</li>
+            <li>In Muse, connect Google Drive and Google Sheets (Settings, Connectors) and allow them to write without asking (Settings, Permissions).</li>
+            <li>Press "Copy job message" above and paste it into Muse. Muse makes the Sheet and fills it.</li>
+            <li>In Meta AI, connect the same Google account (Settings, Connected apps, Google).</li>
+            <li>Press each "Copy helper" button and paste it into its own new Meta AI chat.</li>
           </ol>
-          <div id="shNew" class="hidden">
-            <p class="small"><b>Copy this key now. It is shown only once.</b> In the Sheet, choose LeadForge, Connect, and paste it there.</p>
-            <div class="row gap wrap"><button id="shCopyKey" type="button" class="btn primary">Copy sheet key</button><button id="shHide" type="button" class="btn ghost">Done</button></div>
-          </div>
+          <div class="row gap wrap" id="shHelpers"></div>
+          <div id="shHint" class="muted small"></div>
           <div class="controls">
-            <label>Tasks in the Sheet at a time <input id="shOpen" type="number" min="1" max="100" value="20"></label>
+            <label>Tasks for Meta AI at a time <input id="shOpen" type="number" min="5" max="100" step="5" value="20"></label>
             <label>Main assistant works on
-              <select id="shFocus"><option value="leftovers">Only what Meta AI could not prove</option><option value="all">Everything</option></select>
+              <select id="shFocus"><option value="leftovers">Only what Meta AI could not settle</option><option value="all">Everything</option></select>
             </label>
           </div>
           <div id="shCounts" class="kpis"></div>

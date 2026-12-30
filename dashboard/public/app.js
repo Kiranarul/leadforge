@@ -260,7 +260,6 @@ $("#pcaCopy").addEventListener("click", async () => {
 let RS = null, resKey = "";
 const RES_TYPES = { check_person: "Check a contact", find_person: "Find the IT head", find_email_style: "Find staff emails", find_website: "Find the website", register_contact: "Register contact", find_companies: "New companies" };
 const RES_VERDICT = { waiting: "waiting to be merged", added: "added", updated: "updated", known: "already verified", refused: "refused: not on the page", nothing: "nothing found", look: "needs your look", unproven: "not proven, second look" };
-let shKey = "";
 async function loadResearch() {
   try { RS = await call("/api/research"); renderResearch(); } catch (e) { $("#resState").textContent = e.message; }
 }
@@ -275,12 +274,13 @@ function renderResearch() {
   $("#resNew").classList.toggle("hidden", !resKey);
   for (const [id, v] of [["#resDaily", RS.daily], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
   const sh = RS.sheet, wk = sh.week;
-  $("#shState").textContent = !sh.has_key ? "Not set up yet." : `${sh.on ? "On" : "Paused"} · ${sh.last_seen ? "last contact " + when(sh.last_seen) : "has not connected yet"} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} waiting for the main assistant`;
-  $("#shToggle").textContent = sh.on ? "Pause" : "Turn on"; $("#shToggle").classList.toggle("hidden", !sh.has_key);
-  $("#shKey span").textContent = sh.has_key ? "Replace sheet key" : "Create sheet key"; $("#shNew").classList.toggle("hidden", !shKey);
-  $("#shSteps").classList.toggle("hidden", !!sh.last_seen);
+  $("#shState").textContent = !sh.last_seen ? "Not connected yet. Follow the four steps." : `${sh.on ? "On" : "Paused"} · last exchange ${when(sh.last_seen)} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} left for the main assistant`;
+  $("#shToggle").textContent = sh.on ? "Pause" : "Turn on"; $("#shToggle").classList.toggle("hidden", !sh.last_seen);
+  $("#shLink").classList.toggle("hidden", !sh.link); if (sh.link) $("#shLink").href = sh.link;
+  fill($("#shHelpers"), ...Array.from({ length: Math.ceil(sh.open / 5) }, (_, i) => { const b = el("button", { type: "button", class: "btn", text: `Copy helper ${i + 1}` }); b.disabled = !sh.link; b.addEventListener("click", () => copyHelper(i + 1)); return b; }));
+  $("#shHint").textContent = sh.link ? "Paste each one into its own new Meta AI chat." : "These buttons work as soon as your main assistant has made the Sheet.";
   for (const [id, v] of [["#shOpen", sh.open], ["#shFocus", RS.focus]]) if (document.activeElement !== $(id)) $(id).value = v;
-  fill($("#shCounts"), ...(sh.last_seen ? [kpi((wk["done:found"] || 0) + (wk["done:partial"] || 0), "found by Meta AI, 7 days", "#34d399"), kpi((wk["merged:added"] || 0) + (wk["merged:updated"] || 0) + (wk["merged:known"] || 0), "proven by LeadForge", "#22d3ee"),
+  fill($("#shCounts"), ...(sh.last_seen ? [kpi((wk["done:found"] || 0) + (wk["done:partial"] || 0), "found by Meta AI, 7 days", "#34d399"), kpi((wk["merged:added"] || 0) + (wk["merged:updated"] || 0) + (wk["merged:known"] || 0), "held up in LeadForge's check", "#22d3ee"),
     kpi((wk["merged:refused"] || 0) + (wk["merged:unproven"] || 0), "did not hold up", "#f87171"), kpi(wk["done:not_found"] || 0, "not found", "#64748b")] : []));
   $("#resWaiting").textContent = left ? "Waiting: " + Object.entries(RS.waiting).map(([k, n]) => `${RES_TYPES[k] || k} ${num(n)}`).join(" · ") : "";
   const o = RS.outcomes, v = RS.verdicts;
@@ -303,19 +303,13 @@ $("#resHide").addEventListener("click", () => { resKey = ""; renderResearch(); }
 $("#resCopyKey").addEventListener("click", () => copyText(resKey, "Key copied. Paste it into the assistant's secure prompt."));
 $("#resCopySetup").addEventListener("click", () => copyText(resSetup(), "Copied. Paste it into the assistant's chat."));
 $("#resJob").addEventListener("click", async () => {
-  try { const r = await fetch("/research-job.txt"); if (!r.ok) throw new Error(); await copyText(await r.text(), "Copied. Paste it into the assistant's chat once it is connected."); } catch { toast("Could not load the job message.", true); }
+  try { const r = await fetch("/research-job.txt"); if (!r.ok) throw new Error(); await copyText((await r.text()).replaceAll("{LEADFORGE}", location.origin), "Copied. Paste it into the assistant's chat once it is connected."); } catch { toast("Could not load the job message.", true); }
 });
 $("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
 $("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
-$("#shKey").addEventListener("click", (e) => {
-  if (RS && RS.sheet.has_key && !confirm("The current sheet key stops working at once. Create a new one?")) return;
-  act(e.currentTarget, async () => { shKey = (await call("/api/research/sheet-key", { method: "POST" })).key; await loadResearch(); });
-});
-$("#shHide").addEventListener("click", () => { shKey = ""; renderResearch(); });
-$("#shCopyKey").addEventListener("click", () => copyText(shKey, "Sheet key copied. In the Sheet, choose LeadForge, Connect."));
-$("#shScript").addEventListener("click", async () => {
-  try { const r = await fetch("/sheet-script.txt"); if (!r.ok) throw new Error(); await copyText((await r.text()).replace("__LEADFORGE__", location.origin), "Copied. In the Sheet, open Extensions, Apps Script, and paste it there."); } catch { toast("Could not load the script.", true); }
-});
+async function copyHelper(n) {
+  try { const r = await fetch("/helper-job.txt"); if (!r.ok) throw new Error(); await copyText((await r.text()).replaceAll("{SHEET}", RS.sheet.link).replaceAll("{N}", n), `Helper ${n} copied. Paste it into a new Meta AI chat.`); } catch { toast("Could not load the message.", true); }
+}
 for (const [id, body] of [["#shOpen", (v) => ({ sheet_open: Number(v) })], ["#shFocus", (v) => ({ focus: v })]]) {
   $(id).addEventListener("change", (e) => { const v = e.target.value; e.target.blur(); act(e.target, async () => { RS = await call("/api/research", { method: "PUT", body: body(v) }); renderResearch(); }, "Saved."); });
 }
