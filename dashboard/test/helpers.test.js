@@ -47,6 +47,16 @@ test("without a head of IT, the person who runs the organisation is an answer", 
   assert.equal((await go([fill(r, { "Job title": "Chief Executive Officer", "Copied text": "Jane Doe, Chief Executive Officer" })], T + H4)).answers.received, 1); assert.equal(who(1), "done/sheet");
   assert.equal((await R.unhandled(env)).results[0].result.people[0].title, "Chief Executive Officer");
 });
+test("once a week Muse reviews organisations where Meta AI found a leader but no head of IT", async () => {
+  const { env, go, muse, merge, who } = await ready(16, 16); const r = rowsOf(await go()); const DAY = 86400;
+  await go(r.map((x, i) => fill(x, i === 0 ? { "Job title": "Director of IT" } : i === 1 ? { "Job title": "Medical Director" } : i === 2 ? { "Job title": "Chief Information Officer" } : { "Job title": "Chief Executive Officer", "Page link": `https://org${i + 1}.com/team` })), T + H4);
+  assert.equal((await muse(T + H4 + 1)).length, 0, "nothing is checked yet"); await R.update(env, {}, T); await merge("added", "", T + H4 + 60);
+  assert.equal((await muse(T + H4 + 120)).length, 0, "the week's look is over"); const got = await muse(T + 7 * DAY);
+  assert.deepEqual(got.map((x) => x.item_id), [2, 4, 5, 6, 7, 8, 9, 10, 11, 12], "leaders only, the most important first, ten at most"); assert.match(got[0].earlier, /reported Jane Doe, Medical Director/); assert.equal(who(1), "done/sheet");
+  assert.equal((await R.submit(env, { results: [{ item_id: 2, outcome: "not_found" }] }, T + 7 * DAY + 9)).accepted, 1);
+  assert.equal((await R.workList(env, await R.settings(env), {}, T + 8 * DAY)).waiting_total, 9, "no second list in the same week");
+  assert.deepEqual((await muse(T + 14 * DAY)).map((x) => x.item_id).slice(-4), [13, 14, 15, 16]);
+});
 test("some kinds of task have more than one line", async () => {
   const { env, go } = await ready(1, 5, { type: "find_email_style" }); const a = await go(); assert.deepEqual(rowsOf(a).map((r) => r[0]), [1, 1]);
   const b = await go(rowsOf(a).map((r, i) => fill(r, { Name: ["Jane Doe", "Raj Kumar"][i], "Job title": "", Email: ["jane.doe@org1.com", "raj.kumar@org1.com"][i], "Copied text": "Contact" })), T + H4);
@@ -108,7 +118,7 @@ test("the messages and the connector description fit the code", () => {
   assert.match(api.paths["/api/research/helpers"].post.requestBody.content["application/json"].schema.properties.rows.items.description, new RegExp(`all ${H.COLUMNS.length} cells`));
   for (const c of H.COLUMNS.slice(7)) assert.ok(helper.includes(c), c); assert.match(helper, /first seven columns/);
   for (const text of [helper, job]) { assert.ok(text.includes('"LeadForge team"') && text.includes("Team chat") && text.includes('"Status"')); assert.ok(!text.includes("{"), "ready to paste as it is"); }
-  assert.match(helper, /the person who runs it: CEO/); assert.match(job, /only when I write "run LeadForge"/); assert.doesNotMatch(job, /every day|weekdays|Mondays|Once a day/, "Muse works on demand");
+  assert.match(helper, /the person who runs it: CEO/); assert.match(job, /You are the reviewer/); assert.match(job, /every Monday at 12:00/); assert.match(job, /run LeadForge/); assert.doesNotMatch(job, /every day|weekdays|Once a day/, "Muse is no daily worker");
   for (const state of ["ready", "running", "done"]) assert.ok(helper.includes(state) && script.includes(`'${state}'`));
   assert.deepEqual(script.match(/__\w+__/g), ["__LEADFORGE__", "__KEY__"]); assert.match(script, /^\/\*\*[^]*?@OnlyCurrentDoc\n \*\/\nfunction start\(\)/, "Run starts the first function"); assert.ok(script.includes(`'Helper ${H.HELPERS}'`) && !script.includes(`'Helper ${H.HELPERS + 1}'`));
 });

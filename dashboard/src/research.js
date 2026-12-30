@@ -81,12 +81,25 @@ export const READY = "((status = 'open' AND not_before <= ?) OR (status = 'lease
 // While the Sheet does the wide work, this assistant sees only what the Sheet could not settle.
 const leftovers = (s) => s.focus === "leftovers";
 const mine = (s) => (leftovers(s) ? " AND who = 'muse'" : "");
+// The reviewer's share, once a week: organisations where Meta AI found a leader but no head of IT, the most important first.
+const IT_TITLE = /\b(IT|ICT|CIO|CISO|CTO|CSO|CDO|CMIO)\b|informati|technolog|security|cyber|digital/i;
+export const REVIEW = 10;
+const REVIEW_GAP_S = 6 * 86400;
+async function review(env, s, t) {
+  if (!s.enabled || !leftovers(s) || t - (s.reviewed || 0) < REVIEW_GAP_S) return;
+  s.reviewed = t; await patch(env, "reviewed", t);
+  const r = await env.DB.prepare(`SELECT r.item_id, r.data FROM research_results r JOIN research_items i ON i.id = r.item_id WHERE r.created > ? AND r.verdict IN ('added', 'updated', 'known')
+    AND json_extract(r.data, '$.by') = 'meta' AND i.type = 'find_person' AND i.who = 'sheet' AND i.status = 'done' ORDER BY i.priority, i.id LIMIT 500`).bind(t - 30 * 86400).all();
+  const ids = [...new Set(r.results.filter((x) => !JSON.parse(x.data).people.some((p) => IT_TITLE.test(p.title))).map((x) => x.item_id))].slice(0, REVIEW);
+  if (ids.length) await env.DB.prepare("UPDATE research_items SET status = 'open', who = 'muse', not_before = 0, attempts = 0, updated = ? WHERE id IN (SELECT value FROM json_each(?))").bind(t, JSON.stringify(ids)).run();
+}
 const seen = (env, s, t) => (t - (s.last_seen || 0) > 300 ? patch(env, "last_seen", t) : null);
 
 export async function nextItems(env, s, want, t) {
   await seen(env, s, t);
   if (!s.enabled) return { items: [], left_today: 0, extra_left: 0, message: "Paused by the owner. Stop for today." };
   if ((await usageToday(env.DB)).paused) return { items: [], left_today: 0, extra_left: 0, message: BUSY };
+  await review(env, s, t);
   const before = room(s, await issuedToday(env, t));
   const extra = want.extra === true || want.extra === "1" || want.extra === "true";
   const n = Math.min(int(want.limit, 1, MAX_NEXT, 10), before.left_today + (extra ? before.extra_left : 0));
@@ -123,7 +136,7 @@ async function earlier(env, ids) {
 
 // Everything that waits, so the assistant can show it and the owner can choose.
 export async function workList(env, s, want, t) {
-  await seen(env, s, t);
+  await seen(env, s, t); await review(env, s, t);
   const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then((r) => r.results);
   const type = TYPES.includes(want.type) ? want.type : ""; const limit = int(want.limit, 1, 300, 100); const offset = int(want.offset, 0, 1e6, 0);
   const [issued, counts, later, active, done, list] = await Promise.all([
@@ -138,7 +151,7 @@ export async function workList(env, s, want, t) {
   const slim = (x) => { const p = JSON.parse(x.payload); return { item_id: x.id, type: x.type, organisation: p.organisation || p.search || "", website: p.website || "", ...(p.person ? { person: p.person.name } : {}) }; };
   return {
     enabled: s.enabled, daily_amount: s.daily, given_today: issued, ...room(s, issued), when_done: s.after === "stop" || leftovers(s) ? "stop" : "ask_then_continue",
-    ...(leftovers(s) ? { note: "Meta AI searches first. This list holds only what it could not settle in two tries. When it is empty, stop." } : {}),
+    ...(leftovers(s) ? { note: "Meta AI does the research. This list holds only what it could not settle in two tries, and once a week a few organisations where it found a leader but no head of IT. When it is empty, stop." } : {}),
     waiting, waiting_total: counts.reduce((a, x) => a + x.n, 0), comes_back_later: later[0].n, done_today: done,
     in_progress: active.map((x) => ({ ...slim(x), minutes_left: Math.round((x.lease_until - t) / 60) })),
     items: list.map(slim), next_offset: offset + list.length < total ? offset + list.length : null,
