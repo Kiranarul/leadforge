@@ -31,7 +31,7 @@ export const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.
 
 export async function settings(env) {
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
-  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, focus: "", sheet_on: true, sheet_seen: 0, sheet_open: 20, sheet_link: "", ...(row ? JSON.parse(row.v) : {}) };
+  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, focus: "", sheet_on: true, sheet_hash: "", sheet_seen: 0, sheet_open: 20, sheet_link: "", ...(row ? JSON.parse(row.v) : {}) };
 }
 export async function save(env, s, t) {
   await env.DB.prepare("INSERT INTO kv (k, v, updated) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated")
@@ -48,12 +48,13 @@ export async function createKey(env, t) {
   await save(env, { ...s, hash: await sha(key), key_created: t, enabled: true }, t);
   return { key };                       // shown once; only its hash is stored
 }
-export async function authorized(env, header) {
-  const m = String(header || "").match(/^Bearer (lfr_[0-9a-f]{48})$/);
+// The assistant's key (lfr_), or the key inside the Google Sheet's script (lfs_), which opens only the exchange.
+export async function authorized(env, header, field = "hash") {
+  const m = String(header || "").match(field === "hash" ? /^Bearer (lfr_[0-9a-f]{48})$/ : /^Bearer (lfs_[0-9a-f]{48})$/);
   if (!m) return null;
   const s = await settings(env);
-  if (!s.hash) return null;
-  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s.hash);
+  if (!s[field]) return null;
+  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s[field]);
   let diff = a.length ^ b.length;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ (b[i] || 0);
   return diff === 0 ? s : null;
@@ -317,7 +318,7 @@ export async function overview(env, t) {
   const map = (rows, k) => Object.fromEntries(rows.map((x) => [x[k], x.n]));
   return {
     enabled: s.enabled, daily: s.daily, extra: s.extra, after: s.after, has_key: !!s.hash, key_created: s.key_created, last_seen: s.last_seen, now: t,
-    focus: s.focus || "all", sheet: { on: s.sheet_on, last_seen: s.sheet_seen, open: s.sheet_open, link: s.sheet_link, week: sheet, in_sheet: map(turns, "who").sheet || 0, for_muse: map(turns, "who").muse || 0 },
+    focus: s.focus || "all", sheet: { on: s.sheet_on, has_key: !!s.sheet_hash, last_seen: s.sheet_seen, open: s.sheet_open, link: s.sheet_link, week: sheet, in_sheet: map(turns, "who").sheet || 0, for_muse: map(turns, "who").muse || 0 },
     waiting: map(waiting, "type"), given_today: today, outcomes, verdicts: { ...verdicts, ...(unmerged[0].n ? { waiting: unmerged[0].n } : {}) },
     recent: last.map((x) => { const d = JSON.parse(x.data); const p = JSON.parse(x.payload);
       return { id: x.id, type: x.type, outcome: x.outcome, by: d.by || "", created: x.created, verdict: x.handled ? x.verdict : "waiting", note: x.note || d.conflicts || d.notes || "",

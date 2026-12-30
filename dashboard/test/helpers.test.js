@@ -97,11 +97,13 @@ test("the overview counts both assistants apart", async () => {
   const o = await R.overview(env, T + H4); assert.deepEqual([o.given_today, o.sheet.week.given, o.sheet.week["done:partial"], o.outcomes, o.sheet.in_sheet], [2, 6, 1, {}, 5]); assert.equal(o.recent[0].by, "meta");
 });
 test("the messages and the connector description fit the code", () => {
-  const read = (f) => readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8"); const api = JSON.parse(read("research-api.json")); const job = read("research-job.txt"); const helper = read("helper-job.txt");
-  assert.equal(api.paths["/api/research/helpers"].post.operationId, "exchangeWithMetaAi"); for (const a of ["exchangeWithMetaAi", "getNextWorkItems", "submitResults"]) assert.ok(job.includes(a));
+  const read = (f) => readFileSync(new URL(`../public/${f}`, import.meta.url), "utf8"); const api = JSON.parse(read("research-api.json")); const job = read("research-job.txt"); const helper = read("helper-job.txt"); const script = read("sheet-script.txt");
+  assert.equal(api.paths["/api/research/helpers"].post.operationId, "exchangeWithMetaAi"); for (const a of ["getWorkList", "getNextWorkItems", "submitResults"]) assert.ok(job.includes(a));
   assert.match(api.paths["/api/research/helpers"].post.requestBody.content["application/json"].schema.properties.rows.items.description, new RegExp(`all ${H.COLUMNS.length} cells`));
-  for (const c of H.COLUMNS.slice(7)) assert.ok(helper.includes(c), c); assert.match(helper, /first seven columns/); for (const text of [helper, job]) { assert.ok(text.includes('"LeadForge team"') && text.includes("Team chat") && text.includes(`Helper ${H.HELPERS}`)); assert.ok(!text.includes(`Helper ${H.HELPERS + 1}`)); }
-  assert.ok(!helper.includes("{"), "ready to paste as it is"); assert.deepEqual(job.match(/\{\w+\}/g), ["{LEADFORGE}"]);
+  for (const c of H.COLUMNS.slice(7)) assert.ok(helper.includes(c), c); assert.match(helper, /first seven columns/);
+  for (const text of [helper, job]) { assert.ok(text.includes('"LeadForge team"') && text.includes("Team chat") && text.includes('"Status"')); assert.ok(!text.includes("{"), "ready to paste as it is"); }
+  for (const state of ["ready", "running", "done"]) assert.ok(helper.includes(state) && script.includes(`'${state}'`));
+  assert.deepEqual(script.match(/__\w+__/g), ["__LEADFORGE__", "__KEY__"]); assert.match(script, /^\/\*\*[^]*?@OnlyCurrentDoc\n \*\/\nfunction start\(\)/, "Run starts the first function"); assert.ok(script.includes(`'Helper ${H.HELPERS}'`) && !script.includes(`'Helper ${H.HELPERS + 1}'`));
 });
 test("a time-out is not an answer, doubts reach Muse, and LeadForge tells the team what held up", async () => {
   const { env, go, merge, muse, who } = await ready(4, 4); const a = await go(); assert.equal(a.chat_line, ""); const r = rowsOf(a);
@@ -119,4 +121,66 @@ test("tasks that Meta AI made up are ignored, also when the number belongs to an
   assert.deepEqual(b.answers, { received: 1, second_try: 0, to_you: 0, incomplete: 0, not_needed: 0, not_ours: 4 }); assert.match(b.chat_line, /^4 row\(s\) were not tasks from me/);
   assert.deepEqual((await R.unhandled(env)).results.map((x) => x.item.organisation), ["Org 1"]); assert.equal(who(2), "leased/sheet", "the real task 2 is still open"); assert.equal(rowsOf(b).find((x) => x[0] === 2)[3], "Org 2");
   assert.equal((await go([none(rowsOf(b).find((x) => x[0] === 2), "J. Roe, IT head, only on ZoomInfo")], T + 2 * H4)).lists.flatMap((l) => l.rows).find((x) => x[0] === 2)[1].includes('"J. Roe, IT head, only on ZoomInfo'), true, "the hint helps the second try");
+});
+test("the Sheet's own key opens the exchange and nothing else", async () => {
+  const { env } = await ready(); const main = (await R.createKey(env, T)).key; const { key } = await H.createSheetKey(env, T);
+  assert.ok(await R.authorized(env, `Bearer ${key}`, "sheet_hash")); assert.ok(await R.authorized(env, `Bearer ${main}`), "Muse stays connected");
+  assert.equal(await R.authorized(env, `Bearer ${key}`), null); assert.equal(await R.authorized(env, `Bearer ${main}`, "sheet_hash"), null); assert.equal(await R.authorized(env, "Bearer lfs_", "sheet_hash"), null);
+  assert.ok(!JSON.stringify(env.db.prepare("SELECT v FROM kv").all()).includes(key)); assert.ok(!JSON.stringify(await R.overview(env, T)).includes("hash"));
+});
+
+// ---------------------------------------------------------------- the timer inside Google Sheets, against a stand-in for Google
+const MIN = 60;
+function google(env) {
+  const props = new Map(); const sheets = []; const timers = []; let clock = T; let mode = "ok"; let calls = 0;
+  const make = (name) => {
+    const cells = [];                    // lines of columns
+    const range = (r, c, h = 1, w = 1) => { let self; const own = {
+      setValues(v) { if (mode === "breaks" && name === "Helper 2") throw new Error("Service Spreadsheets timed out"); assert.equal(v.length, h); v.forEach((l, i) => { assert.equal(l.length, w, name); l.forEach((x, j) => { (cells[r - 1 + i] ||= [])[c - 1 + j] = typeof x === "string" && x[0] === "'" ? x.slice(1) : x; }); }); return self; },
+      getDisplayValues: () => Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_, j) => String((cells[r - 1 + i] || [])[c - 1 + j] ?? ""))) };
+      self = new Proxy(own, { get: (t, k) => t[k] || (() => self) }); return self; };
+    const last = () => { let n = cells.length; while (n && !(cells[n - 1] || []).some((x) => x !== undefined && x !== "")) n--; return n; };
+    const s = { name, cells, getLastRow: last, getRange: range, getDataRange: () => range(1, 1, Math.max(1, last()), Math.max(1, ...cells.map((x) => (x || []).length))) };
+    return new Proxy(s, { get: (t, k) => t[k] || (() => {}) });
+  };
+  const book = { getSheetByName: (n) => sheets.find((x) => x.name === n) || null, insertSheet: (n, at) => { const s = make(n); at === 0 ? sheets.unshift(s) : sheets.push(s); return s; }, getUrl: () => "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit", toast() {} };
+  for (const n of ["Team chat", "Helper 1", "Helper 2", "Helper 3", "Helper 4"]) book.insertSheet(n); book.getSheetByName("Team chat").cells.push(["Time", "From"]);
+  const chain = () => new Proxy({}, { get: () => () => chain() });
+  const G = { SpreadsheetApp: { getActive: () => book, newDataValidation: chain, newConditionalFormatRule: chain }, PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props.get(k) ?? null, setProperty: (k, v) => { assert.equal(typeof v, "string"); props.set(k, v); } }) },
+    ScriptApp: { getProjectTriggers: () => [...timers], deleteTrigger: () => timers.pop(), newTrigger: (f) => ({ timeBased: () => ({ everyMinutes: (n) => ({ create: () => timers.push([f, n]) }) }) }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) }, Utilities: { formatDate: (d) => new Date(+d + 19800e3).toISOString().slice(5, 16) }, Date: Object.assign(function (x) { return new Date(x); }, { now: () => clock * 1000 }),
+    UrlFetchApp: { fetch: async (url, o) => { calls++; assert.equal(url, "https://leadforge.test/api/research/helpers"); assert.equal(o.headers.Authorization, "Bearer lfs_x"); if (mode === "offline") throw new Error("DNS");
+      const got = mode === "refused" ? {} : await H.exchange(env, await R.settings(env), JSON.parse(o.payload), clock); return { getResponseCode: () => (mode === "refused" ? 401 : 200), getContentText: () => JSON.stringify(got) }; } } };
+  // Google's fetch waits for the answer by itself; the test has to say so.
+  const src = readFileSync(new URL("../public/sheet-script.txt", import.meta.url), "utf8").replace("__LEADFORGE__", "https://leadforge.test").replace("__KEY__", "lfs_x").replace("function round_(", "async function round_(").replace("UrlFetchApp.fetch(", "await UrlFetchApp.fetch(");
+  const app = new Function(...Object.keys(G), `${src}; return { start, stop, check, swap: () => round_(true) };`)(...Object.values(G));
+  const at = (min) => { clock = T + min * MIN; }; const st = () => book.getSheetByName("Status").cells.slice(1, 5).map((r) => r[1]);
+  const set = (i, state) => { const r = book.getSheetByName("Status").cells[i]; r[1] = state; r[2] = `${clock}`; };
+  const work = (i, n = 99, x = {}) => { const c = book.getSheetByName(`Helper ${i}`).cells; for (let k = 1; k < c.length && n > 0; k++) if (c[k][0] && !c[k][7]) { c[k] = fill(c[k], { Name: `Person ${c[k][0]}`, ...x }); n--; } };
+  return { app, at, st, set, work, tab: (n) => book.getSheetByName(n).cells, timers, setMode: (m) => { mode = m; }, calls: () => calls };
+}
+test("four times done starts the next round by itself, and nothing earlier", async () => {
+  const { env } = await ready(30, 20); const g = google(env); assert.equal(await g.app.start(), "New tasks are ready"); assert.deepEqual(g.timers, [["check", 5]]);
+  assert.deepEqual(g.st(), ["ready", "ready", "ready", "ready"]); assert.equal(g.tab("Helper 1").filter((r) => r[0] > 0).length, 5); assert.deepEqual(g.tab("Helper 1")[0], H.COLUMNS);
+  for (const i of [1, 2, 3, 4]) { g.at(i * 5); g.set(i, "running"); g.work(i, 2); assert.match(await g.app.check(), /Waiting for/); assert.equal(g.st()[i - 1], "running"); g.work(i); g.set(i, "done"); }
+  assert.equal(g.calls(), 1, "no call to LeadForge while helpers work"); g.at(25); assert.equal(await g.app.check(), "New tasks are ready");
+  assert.equal((await R.unhandled(env)).results.length, 20); assert.deepEqual(g.st(), ["ready", "ready", "done", "done"]); assert.equal(g.tab("Status")[4][4], "No tasks", "only 10 were left for the second round");
+  assert.ok(["Helper 1", "Helper 4"].every((n) => g.tab(n).slice(1).every((r) => !r[7]))); assert.deepEqual(g.tab("Status")[7].slice(0, 2), ["Round", 2]); assert.match(g.tab("Status")[8][1], /20 to LeadForge, 0 second try/);
+  g.app.stop(); assert.equal(g.timers.length, 0);
+});
+test("a helper that broke off, forgot its status or lied is put right", async () => {
+  const { env } = await ready(20, 20); const g = google(env); await g.app.start();
+  g.at(5); g.set(1, "running"); g.work(1, 2); g.work(2); g.set(3, "done"); await g.app.check(); assert.deepEqual(g.st(), ["running", "ready", "ready", "ready"], "done without an answer does not count");
+  g.at(20); g.work(1, 1); await g.app.check(); g.at(40); await g.app.check(); assert.deepEqual(g.st(), ["running", "done", "ready", "ready"], "still answering, and a full tab counts as done");
+  g.at(56); await g.app.check(); assert.equal(g.st()[0], "ready"); assert.match(g.tab("Status")[1][4], /Stopped halfway/); assert.equal(g.tab("Helper 1").filter((r) => r[7]).length, 4, "its answers stay (3 and the header)");
+  g.at(60); g.set(3, "running"); assert.match(await g.app.swap(), /Helper 3 is still running/); assert.equal(g.calls(), 1);
+  g.set(3, "ready"); await g.app.check(); g.at(170); assert.match(await g.app.check(), /Waiting for/); g.at(185); assert.equal(await g.app.check(), "New tasks are ready", "after two quiet hours the finished answers go in");
+  assert.equal((await R.unhandled(env)).results.length, 8); assert.ok(g.tab("Helper 1").concat(g.tab("Helper 2"), g.tab("Helper 3"), g.tab("Helper 4")).filter((r) => r[0] > 0).length === 12, "the unanswered ones are still there");
+});
+test("no connection, a wrong key or a swap that broke off lose nothing", async () => {
+  const { env, who } = await ready(24, 20); const g = google(env); await g.app.start(); const all = (min) => { g.at(min); for (const i of [1, 2, 3, 4]) { g.work(i, 99, i === 1 ? { Result: "not found", Name: "", Note: "opened 3 pages" } : {}); g.set(i, "done"); } };
+  all(10); g.setMode("offline"); assert.match(await g.app.check(), /did not answer/); assert.equal(g.tab("Helper 1")[1][7], "not found"); g.setMode("ok"); g.at(15); assert.match(await g.app.check(), /did not answer/, "waits 15 minutes"); assert.equal(g.calls(), 2);
+  g.at(26); g.setMode("refused"); assert.match(await g.app.check(), /refused the key/); g.at(42); g.setMode("breaks"); await assert.rejects(g.app.check()); assert.deepEqual(g.st(), ["done", "done", "done", "done"]);
+  g.setMode("ok"); g.at(47); assert.equal(await g.app.check(), "New tasks are ready"); assert.equal(who(1), "leased/sheet", "sending the same answer again was not a second try"); assert.equal((await R.unhandled(env)).results.length, 20);
+  assert.match(g.tab("Helper 1").find((r) => r[0] === 1)[1], /^Your note from last time|^Second try/);
 });

@@ -323,10 +323,11 @@
           <p class="muted small">Meta AI searches first, for free, in a Google Sheet with four small task lists and a team chat. LeadForge opens every page it names. What fails gets one more free try, and only then goes to your main assistant.</p>
           <ol id="shSteps">
             <li>Download the Sheet file, put it in the Google Drive of the team, open it and choose File, Save as Google Sheets. Name it "LeadForge team".</li>
-            <li>Connect that Google account in Muse (Settings, Connectors) and paste the job message above into Muse.</li>
-            <li>Connect the same account in Meta AI (Settings, Connected apps) and paste the Meta AI message there.</li>
+            <li>Copy the Sheet script. In the Sheet open Extensions, Apps Script, replace everything there with it, save, press Run and allow it. It makes the tab "Status" and starts each new round by itself.</li>
+            <li>Connect that Google account in Meta AI (Settings, Connected apps) and paste the Meta AI message there.</li>
+            <li>Connect it in Muse too (Settings, Connectors) and paste the job message above into Muse.</li>
           </ol>
-          <div class="row gap wrap"><a class="btn" href="/leadforge-team.xlsx" download="LeadForge team.xlsx">Download the Sheet file</a><button id="shCopy" type="button" class="btn">Copy Meta AI message</button></div>
+          <div class="row gap wrap"><a class="btn" href="/leadforge-team.xlsx" download="LeadForge team.xlsx">Download the Sheet file</a><button id="shScript" type="button" class="btn">Copy Sheet script</button><button id="shCopy" type="button" class="btn">Copy Meta AI message</button></div>
           <div class="controls">
             <label>Tasks for Meta AI at a time <input id="shOpen" type="number" min="4" max="100" step="4" value="20"></label>
             <label>Main assistant works on

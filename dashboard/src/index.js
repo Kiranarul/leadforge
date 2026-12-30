@@ -7,7 +7,7 @@ import { finderApi, lastSearch, targetTitles, SIZE_BANDS } from "./finder.js";
 import { createInstall, redeemInstall } from "./agent-install.js";
 import { defaultSettings, normalizeSettings, nextAction, automationProfile, dispatchRun, US_HEALTH_REGIONS, IN_HEALTH_REGIONS } from "./schedule.js";
 import * as research from "./research.js";
-import { exchange } from "./helpers.js";
+import { createSheetKey, exchange } from "./helpers.js";
 import { KEY_PROVIDERS, listKeysMasked, addKeys, updateKey, deleteKey, exportEnabledKeys } from "./keys.js";
 
 const GH = "https://api.github.com";
@@ -133,9 +133,9 @@ async function respond(req, env, ctx) {
 // ---------------------------------------------------------------- research assistant
 // Its key opens these six addresses and nothing else.
 async function researchApi(req, env, url) {
-  const s = await research.authorized(env, req.headers.get("authorization"));
+  const what = url.pathname.split("/").pop(); const header = req.headers.get("authorization");
+  const s = (await research.authorized(env, header)) || (what === "helpers" ? await research.authorized(env, header, "sheet_hash") : null);
   if (!s) throw new HttpError(401, "Wrong or replaced key");
-  const what = url.pathname.split("/").pop();
   if (what === "next" || what === "work") {
     if (req.method !== "GET" && req.method !== "POST") throw new HttpError(405, "Use GET");
     const want = { ...Object.fromEntries(url.searchParams), ...(req.method === "POST" ? await req.json().catch(() => ({})) : {}) };
@@ -921,6 +921,11 @@ async function api(req, env, url) {
   if (p === "/api/research/key" && m === "POST") {
     const k = await research.createKey(env, now());
     await addEvent(env, "New research assistant key created; the old one stopped working");
+    return json(k);
+  }
+  if (p === "/api/research/sheet-key" && m === "POST") {
+    const k = await createSheetKey(env, now());
+    await addEvent(env, "New Sheet script created for Meta AI's rounds; an older script stopped working");
     return json(k);
   }
   if (p === "/api/research/run" && m === "POST") return json({ started: await startResearchRun(env, true) });

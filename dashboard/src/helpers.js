@@ -4,11 +4,11 @@
 // one Google Sheet with four helper tabs, five tasks per tab, one simple question per row with ready searches,
 // and the answer goes into the same row. Each tab has its own repeating task. A fifth tab, "Team chat", is where
 // the two assistants write to each other; LeadForge adds one line about what held up.
-// The main assistant (Muse) carries the tabs back and forth with one call, exchange(). It never checks the
-// answers: the "research" workflow opens every page for free. What fails gets a second try by Meta AI with
+// A free timer inside the Sheet (public/sheet-script.txt) watches the tab "Status". When every helper is done, it
+// swaps answers for new tasks with one call, exchange(). Nobody spends credits on it, and nobody checks the answers: the "research" workflow opens every page for free. What fails gets a second try by Meta AI with
 // other searches, and only then goes to Muse (who = 'muse').
 import { usageToday } from "./usage.js";
-import { AGAIN_S, BUSY, META_TRIES, READY, SECOND_LOOK, cleanResult, dayOf, int, list, patch, tally, text } from "./research.js";
+import { AGAIN_S, BUSY, META_TRIES, READY, SECOND_LOOK, cleanResult, dayOf, hex, int, list, patch, save, settings, sha, tally, text } from "./research.js";
 
 export const HOLD_S = 3 * 86400;        // a task nobody answers goes to the end of the list after this
 export const HELPERS = 4;               // tabs in the Sheet; the prompts name them, so the number is fixed
@@ -17,6 +17,12 @@ const LINK_RE = /^https?:\/\/[^\s/$.?#][^\s]{3,1500}$/i;
 const EMAIL_RE = /^[a-z0-9][a-z0-9._%+'-]{0,63}@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
 // Search results, sign-in walls and contact databases prove nothing.
 const NO_PROOF = /^https?:\/\/(?:[^/]*\.)?(?:linkedin\.com|zoominfo\.com|rocketreach\.co|contactout\.com|apollo\.io|lusha\.com|hunter\.io|signalhire\.com|bing\.com|duckduckgo\.com|meta\.ai|google\.[a-z.]+\/search)/i;
+
+export async function createSheetKey(env, t) {
+  const key = "lfs_" + hex(crypto.getRandomValues(new Uint8Array(24)));
+  await save(env, { ...(await settings(env)), sheet_hash: await sha(key) }, t);
+  return { key };                       // goes straight into the copied script; only its hash is stored
+}
 
 // ---------------------------------------------------------------- one row per answer
 export const COLUMNS = ["Task", "What to do", "Searches to try", "Organisation", "Website", "Person", "Place",
@@ -124,8 +130,8 @@ async function takeRows(env, body, t) {
   if (!rows.length) return { sum, fixes };
   const ids = JSON.stringify([...new Set(rows.map((x) => x.task))]);
   const items = new Map((await env.DB.prepare("SELECT id, type, payload, status, who, attempts FROM research_items WHERE id IN (SELECT value FROM json_each(?))").bind(ids).all()).results.map((x) => [x.id, x]));
-  const had = new Map(); const just = new Set();       // earlier tries, and answers of the last minutes: a repeated request is not a second try
-  for (const r of (await env.DB.prepare("SELECT item_id, created FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta'").bind(ids).all()).results) { had.set(r.item_id, (had.get(r.item_id) || 0) + 1); if (t - r.created < 300) just.add(r.item_id); }
+  const had = new Map(); const just = new Set(); const last = new Map();       // earlier tries, and answers of the last minutes: a repeated request is not a second try
+  for (const r of (await env.DB.prepare("SELECT item_id, created, data FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta' ORDER BY id").bind(ids).all()).results) { had.set(r.item_id, (had.get(r.item_id) || 0) + 1); last.set(r.item_id, r); if (t - r.created < 300) just.add(r.item_id); }
   const writes = []; const counts = {}; const groups = new Map();
   for (const x of rows) groups.set(x.task, [...(groups.get(x.task) || []), x]);
   for (const [id, rowsOfTask] of groups) {
@@ -144,6 +150,8 @@ async function takeRows(env, body, t) {
       if (over) sum.to_you++; else { sum.incomplete++; fixes.set(id, text(errors[0], 160)); }
       continue;
     }
+    // The Sheet sends the same answers again when it could not finish the swap. That is not a second try either.
+    if (last.has(id) && t - last.get(id).created < 3600 && last.get(id).data === JSON.stringify(result)) { sum.not_needed++; continue; }
     // Nothing found: a second try with other searches first, because that is free. Then it is Muse's turn.
     const next = facts.length || !SECOND_LOOK.includes(item.type) ? null : (had.get(id) || 0) + 1 < META_TRIES ? "sheet" : "muse";
     writes.push(env.DB.prepare("INSERT INTO research_results (item_id, outcome, data, created, handled) VALUES (?, ?, ?, ?, 0)").bind(id, result.outcome, JSON.stringify(result), t),

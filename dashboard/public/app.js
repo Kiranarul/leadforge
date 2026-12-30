@@ -274,7 +274,7 @@ function renderResearch() {
   $("#resNew").classList.toggle("hidden", !resKey);
   for (const [id, v] of [["#resDaily", RS.daily], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
   const sh = RS.sheet, wk = sh.week;
-  $("#shState").textContent = !sh.last_seen ? "Not connected yet. Follow the three steps." : `${sh.on ? "On" : "Paused"} · last exchange ${when(sh.last_seen)} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} left for the main assistant`;
+  $("#shState").textContent = !sh.last_seen ? "Not connected yet. Follow the steps." : `${sh.on ? "On" : "Paused"} · last exchange ${when(sh.last_seen)} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} left for the main assistant`;
   $("#shToggle").textContent = sh.on ? "Pause" : "Turn on"; $("#shToggle").classList.toggle("hidden", !sh.last_seen);
   $("#shLink").classList.toggle("hidden", !sh.link); if (sh.link) $("#shLink").href = sh.link;
   for (const [id, v] of [["#shOpen", sh.open], ["#shFocus", RS.focus]]) if (document.activeElement !== $(id)) $(id).value = v;
@@ -305,6 +305,14 @@ $("#resJob").addEventListener("click", async () => {
 });
 $("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
 $("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
+$("#shScript").addEventListener("click", (e) => {
+  if (RS && RS.sheet.has_key && !confirm("The script that is in your Sheet now stops working. Copy a new one?")) return;
+  act(e.currentTarget, async () => {
+    const r = await fetch("/sheet-script.txt"); if (!r.ok) throw new Error("Could not load the script."); const script = await r.text();
+    const { key } = await call("/api/research/sheet-key", { method: "POST" });
+    await copyText(script.replace("__LEADFORGE__", location.origin).replace("__KEY__", key), "Copied. In the Sheet, open Extensions, Apps Script, paste it there and press Run."); await loadResearch();
+  });
+});
 $("#shCopy").addEventListener("click", async () => {
   try { const r = await fetch("/helper-job.txt"); if (!r.ok) throw new Error(); await copyText(await r.text(), "Copied. Paste it into a new Meta AI chat."); } catch { toast("Could not load the message.", true); }
 });
