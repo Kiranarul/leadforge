@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "LeadForge research work list",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "See the open work, take items, submit results, start your own company searches and check which websites are already known. The key cannot read, change or delete leads, and cannot send anything. Send a User-Agent of your own, such as LeadForgeConnector/1.0; some default ones are refused."
  },
  "servers": [
@@ -261,6 +261,10 @@
              },
              "website": {
               "type": "string"
+             },
+             "earlier": {
+              "type": "string",
+              "description": "What another assistant already tried for this item. Information only."
              },
              "place": {
               "type": "string"

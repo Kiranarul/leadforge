@@ -345,3 +345,90 @@ def test_every_merged_result_is_confirmed_in_small_pages(tmp_path, monkeypatch):
     (tmp_path / research.PENDING_FILE).write_text("[" + ",".join(["{}"] * 900) + "]", encoding="utf-8")
     assert research.main(["--out", str(tmp_path), "--confirm"]) == 0
     assert sent == [("handled", 400), ("handled", 400), ("handled", 100)] and not (tmp_path / research.PENDING_FILE).exists()
+
+
+# ------------------------------------------------------------------ Meta AI through the Google Sheet: a stricter check
+META = {
+    "https://acme.com/": ("ok", "Welcome to Acme Hospitals"), "https://other.org/": ("ok", "Best pizza in town"), "https://srisai.in/": ("ok", "<title>SriSai Hospital</title> care for all"),
+    "https://srisai.in/team": ("ok", "Dr. Anil Rao, Chief Information Officer, SriSai Hospital"),
+    "https://acme.com/board": ("ok", "Jane Doe runs the bakery. " + "x " * 400 + "Our CISO is Tom Ray"), "https://acme.com/js": ("thin", "loading"),
+}
+
+
+COPIES = {"https://shy.com/team": ("ok", "Shy Labs. Jane Doe, CISO, jane.doe@shy.com", "2026"), "https://shy.com/2019": ("ok", "Shy Labs. Jane Doe, CISO", "2019")}
+
+
+def meta(people=(), kind="find_person", site="acme.com", outcome="found", **kw):
+    return result(people, kind, site, outcome, by="meta", **kw)
+
+
+def merge_meta(out, *results):
+    return research.apply(list(results), out, open_page=lambda u: {**PAGES, **META}.get(u, ("blocked", "")), now=NOW, open_copy=lambda u: COPIES.get(u, ("blocked", "", "")))
+
+
+def test_meta_ai_needs_name_and_job_on_a_page_we_can_open(tmp_path):
+    setup_rows(tmp_path)
+    good, wrong_job, closed, script, invented = (meta([person(page=u, name=n)], n=i) for i, (u, n) in enumerate((
+        ("https://acme.com/team", "Jane Doe"), ("https://acme.com/board", "Jane Doe"), ("https://shy.com/x", "Jane Doe"), ("https://acme.com/js", "Jane Doe"), ("https://acme.com/team", "Peter Doe")), 1))
+    for one, verdict in ((wrong_job, "unproven"), (closed, "unproven"), (script, "unproven"), (invented, "refused")):
+        assert merge_meta(tmp_path, one)[0][0]["verdict"] == verdict
+        assert rows(tmp_path) == {}
+    handled, _, _ = merge_meta(tmp_path, good)
+    got = rows(tmp_path)["Doe"]
+    assert handled[0]["verdict"] == "added" and got["email"] == "jane.doe@acme.com" and "email=published" in got["source"] and "via=research; by=meta" in got["source"]
+    assert merge_meta(tmp_path, good)[0][0]["verdict"] in ("known", "updated")
+
+
+def test_job_titles_match_in_short_and_long_form():
+    for text, title, want in (("Anil Rao, Chief Information Officer", "CIO", ""), ("A. Rao - CIO", "Chief Information Officer", ""), ("Rao Anil, IT Head", "Head of Information Technology", ""),
+                              ("Anil Rao, Chief Nursing Officer", "Chief Information Security Officer", "title"), ("Sunil Raman, CIO", "CIO", "name"), ("Anil Rao", "", "")):
+        assert research.person_on(text, "Anil", "Rao", title) == want, (text, title)
+
+
+def test_meta_ai_cannot_bring_in_a_website_of_someone_else(tmp_path):
+    setup_rows(tmp_path)
+    ask = {"organisation": "Sri Sai Hospital", "website": "", "person": {"name": "Anil Rao", "title": "CIO"}}
+    p = person("Anil Rao", "", "https://srisai.in/team", title="CIO")
+    handled, domains, _ = merge_meta(tmp_path, meta([p], "register_contact", "", website="other.org", website_link="https://srisai.in/team", item=ask))
+    assert handled[0]["verdict"] == "unproven" and domains == [] and rows(tmp_path) == {}
+    handled, domains, _ = merge_meta(tmp_path, meta([p], "register_contact", "", website="www.srisai.in", website_link="https://srisai.in/team", item=ask))
+    assert handled[0]["verdict"] == "added" and domains == [("srisai.in", "Sri Sai Hospital")] and rows(tmp_path)["Rao"]["domain"] == "srisai.in"
+    new = [dict(p, website="other.org", organisation="Sunrise Labs"), dict(p, website="srisai.in", organisation="Sri Sai Hospital")]
+    assert merge_meta(tmp_path, meta(new, "find_companies", "", item={"search": "x"}))[1] == [("srisai.in", "Sri Sai Hospital")]
+
+
+def test_meta_ai_cannot_drop_a_contact_without_a_proven_successor(tmp_path):
+    setup_rows(tmp_path, [dict(email="mary.major@acme.com", first="Mary", last="Major", domain="acme.com", status="unverified", source="x; email=guessed:first.last")])
+    ask = {"person": {"name": "Mary Major", "title": "CIO"}}
+    merge_meta(tmp_path, meta([person(page="https://shy.com/x")], "check_person", still_there="no", item=ask))
+    assert rows(tmp_path)["Major"]["email"] == "mary.major@acme.com"
+    merge_meta(tmp_path, meta([person()], "check_person", still_there="no", item=ask))
+    assert rows(tmp_path)["Major"]["status"] == "invalid" and rows(tmp_path)["Doe"]["email"] == "jane.doe@acme.com"
+
+
+def test_a_page_that_refuses_us_can_be_proven_from_the_public_archive(tmp_path):
+    setup_rows(tmp_path)
+    p = person(email="jane.doe@shy.com", page="https://shy.com/team", organisation="Shy Labs", website="shy.com")
+    handled, domains, _ = merge_meta(tmp_path, meta([p], "find_companies", "", item={"search": "x"}))
+    got = rows(tmp_path)["Doe"]
+    assert handled[0]["verdict"] == "added" and domains == [("shy.com", "Shy Labs")] and "email=published" in got["source"] and "stale" not in got["source"]
+    old = tmp_path / "old"
+    old.mkdir()
+    setup_rows(old)
+    merge_meta(old, meta([person(email="", page="https://shy.com/2019")], site="shy.com"))
+    assert "stale=2019" in rows(old)["Doe"]["source"]
+
+
+def test_the_archive_is_asked_only_for_an_exact_copy(monkeypatch):
+    class Answer:
+        status_code = 200
+
+        def json(self):
+            return {"archived_snapshots": {"closest": {"timestamp": self.stamp}}}
+    asked = []
+    monkeypatch.setattr(research.requests.Session, "get", lambda *_a, **_k: Answer())
+    monkeypatch.setattr(research, "fetch", lambda url, *_a: asked.append(url) or ("ok", "text"))
+    Answer.stamp = "20260102030405"
+    assert research.archive_copy("https://a.com/x") == ("ok", "text", "2026") and asked == ["https://web.archive.org/web/20260102030405id_/https://a.com/x"]
+    Answer.stamp = "../evil"
+    assert research.archive_copy("https://a.com/x") == ("blocked", "", "")

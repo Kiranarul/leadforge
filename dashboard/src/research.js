@@ -4,6 +4,9 @@
 // results, start its own company searches and ask whether a website is already known. It cannot read
 // leads, change them, send anything or see any other part of the dashboard.
 // Results wait here until the "research" workflow has opened the links and merged what holds up.
+//
+// A second, free assistant (Meta AI) can work through a Google Sheet, see sheet.js. research_items.who says
+// whose turn it is: '' = nobody yet, 'sheet' = in the Sheet, 'muse' = the Sheet could not settle it.
 import { usageToday } from "./usage.js";
 
 const KEY = "research";
@@ -14,29 +17,29 @@ export const MAX_NEXT = 100;            // enough for ten helpers with ten items
 const MAX_RESULTS = 25;
 const RETRY_DEFERRED_S = 6 * 3600;
 const MAX_ATTEMPTS = 5;
-const AGAIN_S = { not_found: 90 * 86400, found: 180 * 86400, partial: 120 * 86400, needs_decision: 180 * 86400, deferred: 30 * 86400 };
+export const AGAIN_S = { not_found: 90 * 86400, found: 180 * 86400, partial: 120 * 86400, needs_decision: 180 * 86400, deferred: 30 * 86400 };
 const DISPATCH_GAP_S = 1700;           // at most one merge per half hour
 const MAX_DAILY = 2000;                 // only a stop for a runaway loop; more than a day of real work
 
-const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-const sha = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
+export const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+export const sha = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
 // The working day is counted in India time, like the schedule.
 export const dayOf = (t) => new Date((t + 19800) * 1000).toISOString().slice(0, 10);
-const text = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
-const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
-const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+export const text = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+export const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
+export const int = (v, lo, hi, d) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
 
 export async function settings(env) {
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(KEY).first();
-  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, ...(row ? JSON.parse(row.v) : {}) };
+  return { enabled: false, daily: MAX_DAILY, extra: 0, after: "ask", hash: "", key_created: 0, last_seen: 0, last_dispatch: 0, focus: "", sheet_on: false, sheet_hash: "", sheet_seen: 0, sheet_open: 20, ...(row ? JSON.parse(row.v) : {}) };
 }
-async function save(env, s, t) {
+export async function save(env, s, t) {
   await env.DB.prepare("INSERT INTO kv (k, v, updated) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated = excluded.updated")
     .bind(KEY, JSON.stringify(s), t).run();
 }
 
 // One field only, so a request that read the settings earlier cannot undo a newer change.
-const patch = (env, field, value) => env.DB.prepare("UPDATE kv SET v = json_set(v, ?, ?) WHERE k = ?").bind(`$.${field}`, value, KEY).run();
+export const patch = (env, field, value) => env.DB.prepare("UPDATE kv SET v = json_set(v, ?, ?) WHERE k = ?").bind(`$.${field}`, value, KEY).run();
 
 // ---------------------------------------------------------------- key
 export async function createKey(env, t) {
@@ -45,35 +48,38 @@ export async function createKey(env, t) {
   await save(env, { ...s, hash: await sha(key), key_created: t, enabled: true }, t);
   return { key };                       // shown once; only its hash is stored
 }
-export async function authorized(env, header) {
-  const m = String(header || "").match(/^Bearer (lfr_[0-9a-f]{48})$/);
+export async function authorized(env, header, field = "hash") {
+  const m = String(header || "").match(field === "hash" ? /^Bearer (lfr_[0-9a-f]{48})$/ : /^Bearer (lfs_[0-9a-f]{48})$/);
   if (!m) return null;
   const s = await settings(env);
-  if (!s.hash) return null;
-  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s.hash);
+  if (!s[field]) return null;
+  const a = new TextEncoder().encode(await sha(m[1])); const b = new TextEncoder().encode(s[field]);
   let diff = a.length ^ b.length;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ (b[i] || 0);
   return diff === 0 ? s : null;
 }
 
 // ---------------------------------------------------------------- handing out work
-const tally = (env, t, name, n) => env.DB.prepare("INSERT INTO research_tally (day, name, n) VALUES (?, ?, ?) ON CONFLICT(day, name) DO UPDATE SET n = n + excluded.n").bind(dayOf(t), name, n);
+export const tally = (env, t, name, n) => env.DB.prepare("INSERT INTO research_tally (day, name, n) VALUES (?, ?, ?) ON CONFLICT(day, name) DO UPDATE SET n = n + excluded.n").bind(dayOf(t), name, n);
 async function issuedToday(env, t) {
   const r = await env.DB.prepare("SELECT n FROM research_tally WHERE day = ? AND name = 'given'").bind(dayOf(t)).first();
   return r ? r.n : 0;
 }
-async function tallied(env, prefix, from, to) {
+export async function tallied(env, prefix, from, to) {
   const r = await env.DB.prepare("SELECT name, SUM(n) AS n FROM research_tally WHERE day >= ? AND day <= ? GROUP BY name").bind(dayOf(from), dayOf(to)).all();
   return Object.fromEntries(r.results.filter((x) => x.name.startsWith(prefix)).map((x) => [x.name.slice(prefix.length), x.n]));
 }
 // The free database plan stops answering at its daily limit. The assistant stops well before that.
-const BUSY = "LeadForge's free database allowance for today is nearly used. Stop now, hand in what you have, and go on after 05:30 India time.";
+export const BUSY = "LeadForge's free database allowance for today is nearly used. Stop now, hand in what you have, and go on after 05:30 India time.";
 // The daily amount, and on top of it the extra amount for spare capacity (0 when the owner chose "stop").
 function room(s, issued) {
   const extra = s.after === "stop" ? 0 : s.extra;
   return { left_today: Math.max(0, s.daily - issued), extra_left: Math.max(0, s.daily + extra - Math.max(issued, s.daily)) };
 }
-const READY = "((status = 'open' AND not_before <= ?) OR (status = 'leased' AND lease_until < ?))";
+export const READY = "((status = 'open' AND not_before <= ?) OR (status = 'leased' AND lease_until < ?))";
+// While the Sheet does the wide work, this assistant sees only what the Sheet could not settle.
+const leftovers = (s) => s.focus === "leftovers";
+const mine = (s) => (leftovers(s) ? " AND who = 'muse'" : "");
 const seen = (env, s, t) => (t - (s.last_seen || 0) > 300 ? patch(env, "last_seen", t) : null);
 
 export async function nextItems(env, s, want, t) {
@@ -87,16 +93,29 @@ export async function nextItems(env, s, want, t) {
   const split = (v) => (Array.isArray(v) ? v : String(v || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
   const types = split(want.type).filter((x) => TYPES.includes(x)); const ids = split(want.ids).map(Number).filter(Number.isInteger).slice(0, MAX_NEXT);
   // Asking for certain items also returns ones that are already reserved, so a batch that broke off can go on.
-  const args = [t + LEASE_S, dayOf(t), t, t, t]; let where = ids.length ? `(${READY} OR status = 'leased')` : READY;
+  const args = [t + LEASE_S, dayOf(t), t, t, t]; let where = (ids.length ? `(${READY} OR (status = 'leased' AND who <> 'sheet'))` : READY) + mine(s);
   if (split(want.type).length) { where += " AND type IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify(types)); }
   if (split(want.ids).length) { where += " AND id IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify(ids)); }
   const again = ids.length ? new Set((await env.DB.prepare("SELECT id FROM research_items WHERE id IN (SELECT value FROM json_each(?)) AND day = ?").bind(JSON.stringify(ids), dayOf(t)).all()).results.map((x) => x.id)) : new Set();
-  const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?
+  const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?, who = CASE WHEN who = 'sheet' THEN '' ELSE who END
     WHERE id IN (SELECT id FROM research_items WHERE ${where} ORDER BY priority, id LIMIT ?) RETURNING id, type, payload`).bind(...args, n).all();
   const items = r.results.sort((a, b) => a.id - b.id).map((x) => ({ item_id: x.id, type: x.type, ...JSON.parse(x.payload) }));
+  const before_us = await earlier(env, items.map((x) => x.item_id));
+  for (const x of items) if (before_us.has(x.item_id)) x.earlier = before_us.get(x.item_id);
   const fresh = items.filter((x) => !again.has(x.item_id)).length;       // going on with a batch does not count twice
   if (fresh) await tally(env, t, "given", fresh).run();
   return { items, ...room(s, await issuedToday(env, t)), message: items.length ? "" : "No such work is waiting." };
+}
+
+// What the Sheet already tried, so nobody pays for the same dead end twice.
+async function earlier(env, ids) {
+  if (!ids.length) return new Map();
+  const r = await env.DB.prepare("SELECT item_id, data, note FROM research_results WHERE item_id IN (SELECT value FROM json_each(?)) AND json_extract(data, '$.by') = 'meta' ORDER BY id")
+    .bind(JSON.stringify(ids)).all();
+  return new Map(r.results.map((x) => {
+    const d = JSON.parse(x.data); const said = d.people.slice(0, 3).map((p) => [p.name, p.title, p.page_link].filter(Boolean).join(", ")).join("; ");
+    return [x.item_id, text(`Meta AI ${said ? "reported " + said : "found nothing"}. ${x.note ? "LeadForge: " + x.note + ". " : ""}${d.notes ? "Note: " + d.notes : ""}`, 500)];
+  }));
 }
 
 // Everything that waits, so the assistant can show it and the owner can choose.
@@ -105,17 +124,18 @@ export async function workList(env, s, want, t) {
   const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then((r) => r.results);
   const type = TYPES.includes(want.type) ? want.type : ""; const limit = int(want.limit, 1, 300, 100); const offset = int(want.offset, 0, 1e6, 0);
   const [issued, counts, later, active, done, list] = await Promise.all([
-    issuedToday(env, t), q(`SELECT type, COUNT(*) AS n FROM research_items WHERE ${READY} GROUP BY type`, t, t),
-    q("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND not_before > ?", t),
-    q("SELECT id, type, payload, lease_until FROM research_items WHERE status = 'leased' AND lease_until >= ? ORDER BY id LIMIT 200", t),
+    issuedToday(env, t), q(`SELECT type, COUNT(*) AS n FROM research_items WHERE ${READY}${mine(s)} GROUP BY type`, t, t),
+    q("SELECT COUNT(*) AS n FROM research_items WHERE status = 'open' AND not_before > ?" + mine(s), t),
+    q("SELECT id, type, payload, lease_until FROM research_items WHERE status = 'leased' AND who <> 'sheet' AND lease_until >= ? ORDER BY id LIMIT 200", t),
     tallied(env, "done:", t, t),
-    q(`SELECT id, type, payload FROM research_items WHERE ${READY} AND (? = '' OR type = ?) ORDER BY priority, id LIMIT ? OFFSET ?`, t, t, type, type, limit, offset),
+    q(`SELECT id, type, payload FROM research_items WHERE ${READY}${mine(s)} AND (? = '' OR type = ?) ORDER BY priority, id LIMIT ? OFFSET ?`, t, t, type, type, limit, offset),
   ]);
   const waiting = Object.fromEntries(counts.map((x) => [x.type, x.n]));
   const total = type ? waiting[type] || 0 : counts.reduce((a, x) => a + x.n, 0);
   const slim = (x) => { const p = JSON.parse(x.payload); return { item_id: x.id, type: x.type, organisation: p.organisation || p.search || "", website: p.website || "", ...(p.person ? { person: p.person.name } : {}) }; };
   return {
-    enabled: s.enabled, daily_amount: s.daily, given_today: issued, ...room(s, issued), when_done: s.after === "stop" ? "stop" : "ask_then_continue",
+    enabled: s.enabled, daily_amount: s.daily, given_today: issued, ...room(s, issued), when_done: s.after === "stop" || leftovers(s) ? "stop" : "ask_then_continue",
+    ...(leftovers(s) ? { note: "Meta AI does the wide research first. This list holds only what it could not prove. When it is empty, stop." } : {}),
     waiting, waiting_total: counts.reduce((a, x) => a + x.n, 0), comes_back_later: later[0].n, done_today: done,
     in_progress: active.map((x) => ({ ...slim(x), minutes_left: Math.round((x.lease_until - t) / 60) })),
     items: list.map(slim), next_offset: offset + list.length < total ? offset + list.length : null,
@@ -127,6 +147,7 @@ export async function startSearches(env, s, body, t) {
   await seen(env, s, t);
   if (!s.enabled) return { searches: [], message: "Paused by the owner. Stop for today." };
   if ((await usageToday(env.DB)).paused) return { searches: [], message: BUSY };
+  if (leftovers(s)) return { searches: [], message: "New companies come from the other assistant now. Stop when your list is done." };
   const left = room(s, await issuedToday(env, t)); let free = left.left_today + left.extra_left;
   const wanted = [...new Map(list(body && body.searches, 10).map((x) => text(typeof x === "string" ? x : x && x.search, 240)).filter((x) => x.length >= 10).map((x) => [x.toLowerCase(), x])).values()];
   if (!wanted.length) return { searches: [], message: "Send searches: up to 10 texts such as 'private hospitals with 50 to 500 staff in Coimbatore, India'." };
@@ -195,7 +216,7 @@ export function cleanResult(raw) {
 export async function submit(env, body, t) {
   const raws = Array.isArray(body && body.results) ? body.results.slice(0, MAX_RESULTS) : [body || {}];
   const ids = raws.map((x) => parseInt(x && x.item_id, 10)).filter(Number.isFinite);
-  const known = new Map((await env.DB.prepare("SELECT id, status, attempts FROM research_items WHERE id IN (SELECT value FROM json_each(?))")
+  const known = new Map((await env.DB.prepare("SELECT id, status, attempts, who FROM research_items WHERE id IN (SELECT value FROM json_each(?))")
     .bind(JSON.stringify(ids)).all()).results.map((x) => [x.id, x]));
   const out = []; const writes = []; const taken = {};
   for (const raw of raws) {
@@ -203,6 +224,7 @@ export async function submit(env, body, t) {
     const item = known.get(id);
     if (!item) { out.push({ item_id: raw && raw.item_id, status: "rejected", errors: ["unknown item_id"] }); continue; }
     // A network retry of something already handed in must not count twice.
+    if (item.who === "sheet") { out.push({ item_id: id, status: "rejected", errors: ["this item is with the other assistant"] }); continue; }
     if (item.status === "done") { out.push({ item_id: id, status: "already_received" }); continue; }
     if (item.status !== "leased") { out.push({ item_id: id, status: "rejected", errors: ["this item was not handed out"] }); continue; }
     const { result, errors } = cleanResult(raw);
@@ -233,6 +255,7 @@ export async function queue(env, body, t) {
   const st = env.DB.prepare(`INSERT INTO research_items (key, type, priority, payload, status, attempts, not_before, created, updated) VALUES (?, ?, ?, ?, 'open', 0, 0, ?, ?)
     ON CONFLICT(key) DO UPDATE SET type = excluded.type, priority = excluded.priority, payload = excluded.payload, updated = excluded.updated,
       attempts = CASE WHEN status = 'done' AND not_before <= excluded.updated THEN 0 ELSE attempts END,
+      who = CASE WHEN status = 'done' AND not_before <= excluded.updated THEN '' ELSE who END,
       status = CASE WHEN status = 'done' AND not_before <= excluded.updated THEN 'open' ELSE status END${changed}`);
   const rows = items.map((x) => st.bind(x.key.slice(0, 200), x.type, int(x.priority, 0, 1e9, 1e6), JSON.stringify(x.payload).slice(0, 4000), t, t));
   for (let i = 0; i < rows.length; i += 50) await env.DB.batch(rows.slice(i, i + 50));
@@ -251,13 +274,22 @@ export async function unhandled(env) {
     WHERE r.handled = 0 ORDER BY r.id LIMIT 900`).all();
   return { results: r.results.map((x) => ({ id: x.id, type: x.type, created: x.created, item: JSON.parse(x.payload), result: JSON.parse(x.data) })) };
 }
+export const SECOND_LOOK = ["check_person", "find_person", "find_email_style", "find_website", "register_contact"];   // worth the other assistant's time
 export async function markHandled(env, body, t) {
   const st = env.DB.prepare("UPDATE research_results SET handled = ?, verdict = ?, note = ? WHERE id = ? AND handled = 0");
-  const rows = list(body.handled, 500).map((x) => st.bind(t, text(x.verdict, 20), text(x.note, 400), int(x.id, 0, 1e12, 0)));
-  const verdicts = {}; for (const x of list(body.handled, 500)) verdicts[text(x.verdict, 20)] = (verdicts[text(x.verdict, 20)] || 0) + 1;
-  for (const [v, n] of Object.entries(verdicts)) rows.push(tally(env, t, `merged:${v}`, n));
+  const done = list(body.handled, 500).map((x) => ({ id: int(x.id, 0, 1e12, 0), verdict: text(x.verdict, 20), note: text(x.note, 400) }));
+  const sheet = new Map((await env.DB.prepare("SELECT id, item_id FROM research_results WHERE id IN (SELECT value FROM json_each(?)) AND handled = 0 AND json_extract(data, '$.by') = 'meta'")
+    .bind(JSON.stringify(done.map((x) => x.id))).all()).results.map((x) => [x.id, x.item_id]));
+  const rows = done.map((x) => st.bind(t, x.verdict, x.note, x.id));
+  const verdicts = {}; for (const x of done) { const k = `${sheet.has(x.id) ? "sheet:" : ""}merged:${x.verdict}`; verdicts[k] = (verdicts[k] || 0) + 1; }
+  for (const [k, n] of Object.entries(verdicts)) rows.push(tally(env, t, k, n));
+  // Something the Sheet claimed did not hold up: the other assistant gets a turn, unless another row settled it.
+  const again = [...new Set(done.filter((x) => sheet.has(x.id) && ["refused", "unproven"].includes(x.verdict)).map((x) => sheet.get(x.id)))];
+  if (again.length) rows.push(env.DB.prepare(`UPDATE research_items SET status = 'open', who = 'muse', not_before = 0, attempts = 0, updated = ? WHERE id IN (SELECT value FROM json_each(?))
+    AND who = 'sheet' AND status = 'done' AND type IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM research_results r WHERE r.item_id = research_items.id AND r.verdict IN ('added', 'updated', 'known'))`).bind(t, JSON.stringify(again), JSON.stringify(SECOND_LOOK)));
   for (let i = 0; i < rows.length; i += 50) await env.DB.batch(rows.slice(i, i + 50));
-  return { handled: list(body.handled, 500).length };
+  return { handled: done.length };
 }
 // Finished work that is not due again: the refill leaves it out, so it takes no place on the list.
 export async function finished(env, t) {
@@ -271,18 +303,20 @@ export async function companies(env) {
 export async function overview(env, t) {
   const s = await settings(env);
   const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then((r) => r.results);
-  const [waiting, today, outcomes, verdicts, unmerged, last] = await Promise.all([
+  const [waiting, today, outcomes, verdicts, unmerged, last, sheet, turns] = await Promise.all([
     q("SELECT type, COUNT(*) AS n FROM research_items WHERE status = 'open' GROUP BY type"), issuedToday(env, t),
     tallied(env, "done:", t - 6 * 86400, t), tallied(env, "merged:", t - 6 * 86400, t),
     q("SELECT COUNT(*) AS n FROM research_results WHERE handled = 0"),
     q(`SELECT r.id, r.outcome, r.data, r.created, r.handled, r.verdict, r.note, i.type, i.payload FROM research_results r JOIN research_items i ON i.id = r.item_id ORDER BY r.id DESC LIMIT 40`),
+    tallied(env, "sheet:", t - 6 * 86400, t), q("SELECT who, COUNT(*) AS n FROM research_items WHERE (status = 'leased' AND who = 'sheet') OR (status = 'open' AND who = 'muse') GROUP BY who"),
   ]);
   const map = (rows, k) => Object.fromEntries(rows.map((x) => [x[k], x.n]));
   return {
     enabled: s.enabled, daily: s.daily, extra: s.extra, after: s.after, has_key: !!s.hash, key_created: s.key_created, last_seen: s.last_seen, now: t,
+    focus: s.focus || "all", sheet: { on: s.sheet_on, has_key: !!s.sheet_hash, last_seen: s.sheet_seen, open: s.sheet_open, week: sheet, in_sheet: map(turns, "who").sheet || 0, for_muse: map(turns, "who").muse || 0 },
     waiting: map(waiting, "type"), given_today: today, outcomes, verdicts: { ...verdicts, ...(unmerged[0].n ? { waiting: unmerged[0].n } : {}) },
     recent: last.map((x) => { const d = JSON.parse(x.data); const p = JSON.parse(x.payload);
-      return { id: x.id, type: x.type, outcome: x.outcome, created: x.created, verdict: x.handled ? x.verdict : "waiting", note: x.note || d.conflicts || d.notes || "",
+      return { id: x.id, type: x.type, outcome: x.outcome, by: d.by || "", created: x.created, verdict: x.handled ? x.verdict : "waiting", note: x.note || d.conflicts || d.notes || "",
         organisation: p.organisation || p.search || "", people: d.people.slice(0, 5).map((y) => ({ name: y.name, title: y.title, email: y.email, link: y.email_page_link || y.page_link })) }; }),
   };
 }
@@ -292,6 +326,9 @@ export async function update(env, body, t) {
   if (body.daily != null) s.daily = int(body.daily, 5, MAX_DAILY, s.daily);
   if (body.extra != null) s.extra = int(body.extra, 0, 1000, s.extra);
   if (["ask", "stop"].includes(body.after)) s.after = body.after;
+  if (["all", "leftovers"].includes(body.focus)) s.focus = body.focus;
+  if (typeof body.sheet_on === "boolean") s.sheet_on = body.sheet_on;
+  if (body.sheet_open != null) s.sheet_open = int(body.sheet_open, 1, 100, s.sheet_open);
   await save(env, s, t);
   return overview(env, t);
 }

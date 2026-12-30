@@ -312,6 +312,33 @@
           <button id="resJob" type="button" class="btn">Copy job message</button>
           <button id="resRun" type="button" class="btn ghost">Merge results now</button>
         </div>
+        <div class="pca-steps">
+          <div class="card-h wrap">
+            <div><b>Meta AI sheet</b><div id="shState" class="muted small"></div></div>
+            <div class="row gap wrap">
+              <button id="shToggle" type="button" class="btn hidden"></button>
+              <button id="shKey" type="button" class="btn"><i data-icon="key"></i><span>Create sheet key</span></button>
+              <button id="shScript" type="button" class="btn">Copy sheet script</button>
+            </div>
+          </div>
+          <p class="muted small">Meta AI does the wide research for free in a Google Sheet. A small script in the Sheet moves the rows, so no assistant spends credits on it. LeadForge opens every page, and only what Meta AI could not prove goes to your main assistant.</p>
+          <ol id="shSteps">
+            <li>Make a new Google Sheet. Open Extensions, Apps Script, replace what is there with the sheet script, save, and reload the Sheet.</li>
+            <li>In the Sheet's new LeadForge menu choose Connect, allow it, and paste the sheet key.</li>
+            <li>Connect the same Google account in Meta AI (Settings, Connected apps) and paste the message from the Sheet's Start tab into Meta AI.</li>
+          </ol>
+          <div id="shNew" class="hidden">
+            <p class="small"><b>Copy this key now. It is shown only once.</b> In the Sheet, choose LeadForge, Connect, and paste it there.</p>
+            <div class="row gap wrap"><button id="shCopyKey" type="button" class="btn primary">Copy sheet key</button><button id="shHide" type="button" class="btn ghost">Done</button></div>
+          </div>
+          <div class="controls">
+            <label>Tasks in the Sheet at a time <input id="shOpen" type="number" min="1" max="100" value="20"></label>
+            <label>Main assistant works on
+              <select id="shFocus"><option value="leftovers">Only what Meta AI could not prove</option><option value="all">Everything</option></select>
+            </label>
+          </div>
+          <div id="shCounts" class="kpis"></div>
+        </div>
         <div id="resWaiting" class="muted small"></div>
         <div id="resCounts" class="kpis"></div>
         <ul id="resList" class="list tall"></ul>

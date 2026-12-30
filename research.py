@@ -8,6 +8,10 @@
 Nothing the assistant hands in is trusted. Every email must be found on the page it names before it
 counts as published, and every address still goes through the normal email check. A verified lead is
 never changed or removed here. Logs show counts only, because the run log is public.
+
+Results marked by=meta come from Meta AI through the Google Sheet. It is free but guesses more, so it takes a
+stricter check: full name, job title and website must be on pages LeadForge can open itself. What is not
+proven goes to the other assistant instead of into the leads.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ NOTES_FILE = "research-notes.csv"
 UA = "Mozilla/5.0 (compatible; LeadForge/1.0)"
 MAX_PAGE, MAX_PDF = 3_000_000, 20_000_000
 MARK = "via=research"
+META = "; by=meta"                  # the free first pass, see STRICT below
 RECHECK_DAYS = 120                  # a person the assistant found is not asked about again before this
 NPI_LINK = re.compile(r"^https?://npiregistry\.cms\.hhs\.gov/\S*?(\d{10})\b", re.I)      # these pages are empty without a browser
 # A page that tests its visitor instead of showing its content.
@@ -118,6 +123,53 @@ def email_on(state: str, text: str, email: str) -> bool | None:
     return True if email in page else None if state == "thin" else False
 
 
+# ---- STRICT: what a page must show before a claim of the free first pass counts
+SHORT = [(re.compile(a), b) for a, b in ((r"chief information security officer", "ciso"), (r"chief information officer", "cio"), (r"chief technology officer", "cto"),
+         (r"chief executive officer", "ceo"), (r"chief operating officer", "coo"), (r"information technology", "infotech"), (r"vice president", "vp"))]
+IT_WORD = re.compile(r"\bI\.?T\b\.?")              # the department, not the small word "it"
+RANK = {"chief", "head", "director", "manager", "officer", "lead", "leader", "vp", "president", "associate", "assistant", "deputy", "executive", "avp", "svp", "evp", "gm"}
+FILLER = {"of", "and", "the", "for", "in", "at", "to", "sr", "jr", "senior", "department", "dept", "group"}
+GENERIC = {"the", "and", "for", "of", "hospital", "hospitals", "health", "healthcare", "medical", "medicine", "clinic", "clinics", "center", "centre", "centers", "care", "system", "systems", "services", "service",
+           "group", "limited", "ltd", "pvt", "private", "inc", "llc", "corp", "corporation", "company", "co", "india", "international", "global", "industries", "industry", "technologies", "technology", "solutions",
+           "manufacturing", "community", "county", "regional", "memorial", "general", "institute", "foundation", "trust", "laboratories", "labs", "pharma", "pharmaceuticals"}
+
+
+def _words(s: str) -> str:
+    s = re.sub(r"\s+", " ", _plain(IT_WORD.sub(" infotech ", s or "")))
+    for rx, short in SHORT:
+        s = rx.sub(short, s)
+    return " " + re.sub(r"[^a-z0-9]+", " ", s).strip() + " "
+
+
+def person_on(text: str, first: str, last: str, title: str) -> str:
+    """'' when the page shows this person with this job, else what is missing: 'name' or 'title'."""
+    page, l, f = _words(text), _words(last).strip(), (_words(first).split() or [""])[0]
+    want = set(_words(title).split()) - FILLER
+    field = want - RANK                                   # "Head of IT": "head" alone proves nothing
+    missing = "name"
+    for m in re.finditer(rf" {re.escape(l)} ", page) if l else ():
+        near = page[max(0, m.start() - 60):m.end() + 60].split()
+        if f and f not in near and f[0] not in near:
+            continue
+        missing = "title"
+        around = set(page[max(0, m.start() - 260):m.end() + 260].split())
+        if 2 * len(want & around) >= len(want) and 2 * len(field & around) >= len(field):
+            return ""
+    return missing
+
+
+def site_fits(page: tuple[str, str], organisation: str) -> bool:
+    """Does the home page belong to this organisation? Two thirds of the words that tell it apart must be there."""
+    state, text = page
+    every = [w for w in _words(organisation).split() if len(w) > 1]
+    want = {w for w in every if w not in GENERIC and len(w) > 2} or set(every)
+    if state in ("gone", "blocked") or not want:
+        return False
+    page_text, spaced = _letters(_plain(text)), _words(text)      # "Sri Ramakrishna" is often written as one word
+    joined = "".join(dict.fromkeys(w for w in every if w in want))
+    return (len(joined) > 5 and joined in page_text) or 3 * sum(f" {w} " in spaced or (len(w) > 4 and w in page_text) for w in want) >= 2 * len(want)
+
+
 def _public(url: str) -> bool:
     host = urlsplit(url).hostname or ""
     try:
@@ -160,6 +212,19 @@ def fetch(url: str, session=None) -> tuple[str, str]:
     except (requests.RequestException, UnicodeError, ValueError):
         pass
     return "blocked", ""
+
+
+def archive_copy(url: str) -> tuple[str, str, str]:
+    """The newest copy in the public web archive (free), for a page that refuses our visit: (state, text, year)."""
+    with requests.Session() as s:
+        try:
+            r = s.get("https://archive.org/wayback/available", params={"url": url}, headers={"User-Agent": UA}, timeout=(6, 15))
+            stamp = str((((r.json().get("archived_snapshots") or {}).get("closest")) or {}).get("timestamp") or "") if r.status_code == 200 else ""
+        except (requests.RequestException, ValueError, AttributeError):
+            stamp = ""
+        if not re.fullmatch(r"\d{14}", stamp):
+            return "blocked", "", ""
+        return *fetch(f"https://web.archive.org/web/{stamp}id_/{url}", s), stamp[:4]
 
 
 # ------------------------------------------------------------------ names, addresses, formats
@@ -272,7 +337,7 @@ def write_published(out: Path) -> int:
     return len(rows)
 
 
-def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list[dict], list[tuple[str, str]], Counter]:
+def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=archive_copy) -> tuple[list[dict], list[tuple[str, str]], Counter]:
     """Merge results. Returns (what to tell the dashboard, new (domain, name) pairs, counts)."""
     out, stamp = Path(out_dir), now or lf.utc_now()
     year = int(stamp[:4])
@@ -280,8 +345,20 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
     counts: Counter = Counter()
     urls = {u for x in results for p in x["result"].get("people") or [] for u in (p.get("page_link"), p.get("email_page_link") if p.get("email") else "") if u}
     urls |= {x["result"]["website_link"] for x in results if x["result"].get("website_link")}
+    home_of = lambda v: f"https://{lf.normalize_domain(v or '')}/"
+    urls |= {home_of(v) for x in results if x["result"].get("by") == "meta" for v in [x["result"].get("website"), *((p.get("website") for p in x["result"].get("people") or []) if x["type"] == "find_companies" else ())]
+             if lf.normalize_domain(v or "")}
     with ThreadPoolExecutor(12) as ex:
         pages = dict(zip(sorted(urls), ex.map(open_page, sorted(urls))))
+    # Strict claims on pages that refuse our visit: the public archive may hold a copy that proves them.
+    shy = sorted({p["page_link"] for x in results if x["result"].get("by") == "meta" for p in x["result"].get("people") or [] if pages.get(p.get("page_link"), ("ok",))[0] in ("blocked", "thin")})[:150]
+    with ThreadPoolExecutor(5) as ex:
+        copies = dict(zip(shy, ex.map(open_copy, shy)))
+
+    def belongs(d: str, organisation: str, links: list[str]) -> bool:
+        """The website is theirs: its home page says so, or a page of that same website that we could read."""
+        own = [u for u in links if u and same_company(d, lf.normalize_domain(u) or "")]
+        return any(site_fits(page, organisation) for page in (pages.get(home_of(d), ("blocked", "")), *(pages.get(u, ("blocked", "")) for u in own), *(copies[u][:2] for u in own if u in copies)))
 
     samples: dict[str, list] = defaultdict(list)
     handled, domains, notes = [], [], []
@@ -290,6 +367,11 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
         site = lf.normalize_domain(item.get("website") or "") or ""
         moved = lf.normalize_domain(res.get("website") or "") or ""
         done: Counter = Counter()
+        strict = res.get("by") == "meta"
+        mark = MARK + (META if strict else "")
+        if strict and moved and moved != site and not belongs(moved, item.get("organisation") or "", [p.get("page_link") for p in res.get("people") or []]):
+            moved = ""
+            done["website_unproven"] += 1
         if moved and moved != site and (res.get("website_link") or x["type"] in ("find_website", "register_contact")):
             domains.append((moved, item.get("organisation") or ""))
             done["website"] += 1
@@ -300,21 +382,36 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
             if not d or not last:
                 done["skipped"] += 1
                 continue
+            if strict and x["type"] == "find_companies" and not belongs(d, p.get("organisation") or "", [p["page_link"]]):
+                done["website_unproven"] += 1
+                continue
             if x["type"] == "find_companies":
                 domains.append((d, p.get("organisation") or ""))
             page_state, text = pages.get(p["page_link"], ("blocked", ""))
             if name_on(page_state, text, last) is False:
                 done["not_on_page"] += 1
                 continue
+            if strict:
+                missing = person_on(text, first, last, p.get("title") or "") if page_state in ("ok", "thin") else "page"
+                copy = copies.get(p["page_link"], ("blocked", "", ""))
+                if missing and copy[0] in ("ok", "thin") and not person_on(copy[1], first, last, p.get("title") or ""):
+                    missing, p["page_year"] = "", p.get("page_year") or copy[2]
+                if missing:
+                    done["unopened" if missing == "page" or page_state == "thin" else "title_not_on_page" if missing == "title" else "not_on_page"] += 1
+                    continue
+                done["proven"] += 1
+                done["successor"] += lf.name_key(p["name"]) != lf.name_key(str((item.get("person") or {}).get("name") or ""))
             email, how = (p.get("email") or "").lower(), ""
             if email and (lf.is_role(email) or FREE_MAIL.search(email)):
                 email = ""
             if email:
                 there = email_on(*pages.get(p.get("email_page_link") or p["page_link"], ("blocked", "")), email)
+                if there is None and strict and (p.get("email_page_link") or p["page_link"]) in copies:
+                    there = email_on(*copies[p.get("email_page_link") or p["page_link"]][:2], email)
                 if there:
                     how = "published" if recent(p.get("email_page_year", ""), year) else "published-old"
                     samples[d].append((first, last, email))
-                elif there is None:
+                elif there is None and not strict:
                     how = "reported"                    # the page refuses our visit: the email check decides
                 else:
                     email = ""
@@ -330,12 +427,12 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
             if not first and not email:
                 done["skipped"] += 1
                 continue
-            proof = f"{p.get('email_page_link') or p['page_link']}; email={how}; {MARK}" if email else ""
+            proof = f"{p.get('email_page_link') or p['page_link']}; email={how}; {mark}" if email else ""
             if old is None:
                 company = p.get("organisation") if x["type"] == "find_companies" else leads.company.get(d) or item.get("organisation")
                 row = lf.make_row(email=email, first=first, last=last, title=p.get("title") or "", company=(company or lf.default_company(d))[:150], domain=d,
                                   status="unverified" if email else "name_only", confidence=0.95 if how == "published" else 0.7,
-                                  source=(proof or f"{p['page_link']}; {MARK}") + stale, source_url="", found_at=stamp)
+                                  source=(proof or f"{p['page_link']}; {mark}") + stale, source_url="", found_at=stamp)
                 leads.add(row)
                 done["added"] += 1
             else:
@@ -355,7 +452,7 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
                 done["emails"] += 1
         # The person we asked about has left: an unverified lead is dropped, a verified one is only flagged.
         asked = item.get("person") or {}
-        if x["type"] == "check_person" and res.get("still_there") == "no" and asked.get("name"):
+        if x["type"] == "check_person" and res.get("still_there") == "no" and asked.get("name") and (done["successor"] or not strict):
             f, l = split_person(asked["name"])
             row = leads.find(f, l, site)
             if row is not None and row["status"] == "valid":
@@ -375,9 +472,9 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None) -> tuple[list
         if done["look"] or extra:
             notes.append({"date": stamp[:10], "company": item.get("organisation") or "", "website": site, "type": x["type"], "note": extra[:600], "look": "yes" if done["look"] else ""})
         verdict = ("look" if done["look"] else "added" if done["added"] or done["email"] or done["website"] else "updated" if done["updated"] or done["left"] or done["marked"]
-                   else "nothing" if x["result"]["outcome"] in ("not_found", "deferred") else "known" if done["already_verified"] else "refused" if done["not_on_page"] or done["email_not_on_page"] else "nothing")
+                   else "nothing" if x["result"]["outcome"] in ("not_found", "deferred") else "known" if done["proven"] else "unproven" if done["unopened"] or done["title_not_on_page"] or done["website_unproven"] else "known" if done["already_verified"] else "refused" if done["not_on_page"] or done["email_not_on_page"] else "nothing")
         parts = [f"{done[k]} {t}" for k, t in (("added", "new contact(s)"), ("emails", "email(s) accepted for checking"), ("left", "left the company"), ("marked", "marked as old or closed"), ("website", "new website"),
-                 ("not_on_page", "not found on the page"), ("email_not_on_page", "email(s) not on the page"), ("already_verified", "already verified")) if done[k]]
+                 ("not_on_page", "not found on the page"), ("unopened", "page(s) LeadForge could not open"), ("title_not_on_page", "job title(s) not on the page"), ("website_unproven", "website(s) that do not show the organisation"), ("email_not_on_page", "email(s) not on the page"), ("already_verified", "already verified")) if done[k]]
         handled.append({"id": x["id"], "verdict": verdict, "note": ", ".join(parts)})
         counts.update(done)
         counts["results"] += 1
@@ -555,7 +652,7 @@ def main(argv=None) -> int:
         added = add_domains(Path(a.domains), pairs, done) if a.domains and pairs else 0
         pending.write_text(json.dumps(handled), encoding="utf-8")
         print(f"Research: {c['results']} result(s), {c['added']} new contact(s), {c['emails']} email(s) accepted for checking, {c['formats']} guess(es) corrected, "
-              f"{c['not_on_page'] + c['email_not_on_page']} claim(s) refused, {added} new website(s).")
+              f"{c['not_on_page'] + c['email_not_on_page'] + c['unopened'] + c['title_not_on_page'] + c['website_unproven']} claim(s) refused, {added} new website(s).")
     if a.confirm and pending.exists():
         handled = json.loads(pending.read_text(encoding="utf-8"))
         for i in range(0, len(handled), 400):            # the dashboard takes at most 500 at a time

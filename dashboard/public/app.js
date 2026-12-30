@@ -259,7 +259,8 @@ $("#pcaCopy").addEventListener("click", async () => {
 // ------------------------------------------------------------------ research assistant
 let RS = null, resKey = "";
 const RES_TYPES = { check_person: "Check a contact", find_person: "Find the IT head", find_email_style: "Find staff emails", find_website: "Find the website", register_contact: "Register contact", find_companies: "New companies" };
-const RES_VERDICT = { waiting: "waiting to be merged", added: "added", updated: "updated", known: "already verified", refused: "refused: not on the page", nothing: "nothing found", look: "needs your look" };
+const RES_VERDICT = { waiting: "waiting to be merged", added: "added", updated: "updated", known: "already verified", refused: "refused: not on the page", nothing: "nothing found", look: "needs your look", unproven: "not proven, second look" };
+let shKey = "";
 async function loadResearch() {
   try { RS = await call("/api/research"); renderResearch(); } catch (e) { $("#resState").textContent = e.message; }
 }
@@ -273,13 +274,21 @@ function renderResearch() {
   $("#resKey span").textContent = RS.has_key ? "Replace key" : "Create key";
   $("#resNew").classList.toggle("hidden", !resKey);
   for (const [id, v] of [["#resDaily", RS.daily], ["#resAfter", RS.after]]) if (document.activeElement !== $(id)) $(id).value = v;
+  const sh = RS.sheet, wk = sh.week;
+  $("#shState").textContent = !sh.has_key ? "Not set up yet." : `${sh.on ? "On" : "Paused"} · ${sh.last_seen ? "last contact " + when(sh.last_seen) : "has not connected yet"} · ${num(sh.in_sheet)} tasks in the Sheet · ${num(sh.for_muse)} waiting for the main assistant`;
+  $("#shToggle").textContent = sh.on ? "Pause" : "Turn on"; $("#shToggle").classList.toggle("hidden", !sh.has_key);
+  $("#shKey span").textContent = sh.has_key ? "Replace sheet key" : "Create sheet key"; $("#shNew").classList.toggle("hidden", !shKey);
+  $("#shSteps").classList.toggle("hidden", !!sh.last_seen);
+  for (const [id, v] of [["#shOpen", sh.open], ["#shFocus", RS.focus]]) if (document.activeElement !== $(id)) $(id).value = v;
+  fill($("#shCounts"), ...(sh.last_seen ? [kpi((wk["done:found"] || 0) + (wk["done:partial"] || 0), "found by Meta AI, 7 days", "#34d399"), kpi((wk["merged:added"] || 0) + (wk["merged:updated"] || 0) + (wk["merged:known"] || 0), "proven by LeadForge", "#22d3ee"),
+    kpi((wk["merged:refused"] || 0) + (wk["merged:unproven"] || 0), "did not hold up", "#f87171"), kpi(wk["done:not_found"] || 0, "not found", "#64748b")] : []));
   $("#resWaiting").textContent = left ? "Waiting: " + Object.entries(RS.waiting).map(([k, n]) => `${RES_TYPES[k] || k} ${num(n)}`).join(" · ") : "";
   const o = RS.outcomes, v = RS.verdicts;
   fill($("#resCounts"), kpi((o.found || 0) + (o.partial || 0), "found, last 7 days", "#34d399"), kpi(v.added || 0, "added after checking", "#22d3ee"),
     kpi(v.refused || 0, "refused", "#f87171"), kpi(v.look || 0, "need your look", "#f59e0b"), kpi(o.not_found || 0, "not public", "#64748b"), kpi(v.waiting || 0, "waiting to be merged", "#818cf8"));
   fill($("#resList"), ...RS.recent.map((x) => el("li", {},
     el("span", { text: `${x.organisation || "?"}: ${x.people.length ? x.people.map((p) => [p.name, p.title, p.email].filter(Boolean).join(", ")).join(" · ") : x.note || "nothing found"}` }),
-    el("span", { class: "muted small", text: `${RES_TYPES[x.type] || x.type} · ${RES_VERDICT[x.verdict] || x.verdict} · ${when(x.created)}` }))));
+    el("span", { class: "muted small", text: `${x.by === "meta" ? "Meta AI · " : ""}${RES_TYPES[x.type] || x.type} · ${RES_VERDICT[x.verdict] || x.verdict} · ${when(x.created)}` }))));
   if (!RS.recent.length) fill($("#resList"), el("li", { class: "muted", text: "No results yet." }));
 }
 const copyText = async (t, msg) => { try { await navigator.clipboard.writeText(t); toast(msg); } catch { toast("The browser blocked copying.", true); } };
@@ -298,6 +307,19 @@ $("#resJob").addEventListener("click", async () => {
 });
 $("#resToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { enabled: !RS.enabled } }); renderResearch(); }));
 $("#resSave").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { daily: Number($("#resDaily").value), after: $("#resAfter").value } }); renderResearch(); }, "Saved."));
+$("#shKey").addEventListener("click", (e) => {
+  if (RS && RS.sheet.has_key && !confirm("The current sheet key stops working at once. Create a new one?")) return;
+  act(e.currentTarget, async () => { shKey = (await call("/api/research/sheet-key", { method: "POST" })).key; await loadResearch(); });
+});
+$("#shHide").addEventListener("click", () => { shKey = ""; renderResearch(); });
+$("#shCopyKey").addEventListener("click", () => copyText(shKey, "Sheet key copied. In the Sheet, choose LeadForge, Connect."));
+$("#shScript").addEventListener("click", async () => {
+  try { const r = await fetch("/sheet-script.txt"); if (!r.ok) throw new Error(); await copyText((await r.text()).replace("__LEADFORGE__", location.origin), "Copied. In the Sheet, open Extensions, Apps Script, and paste it there."); } catch { toast("Could not load the script.", true); }
+});
+for (const [id, body] of [["#shOpen", (v) => ({ sheet_open: Number(v) })], ["#shFocus", (v) => ({ focus: v })]]) {
+  $(id).addEventListener("change", (e) => { const v = e.target.value; e.target.blur(); act(e.target, async () => { RS = await call("/api/research", { method: "PUT", body: body(v) }); renderResearch(); }, "Saved."); });
+}
+$("#shToggle").addEventListener("click", (e) => act(e.currentTarget, async () => { RS = await call("/api/research", { method: "PUT", body: { sheet_on: !RS.sheet.on } }); renderResearch(); }));
 $("#resRun").addEventListener("click", (e) => act(e.currentTarget, async () => { await call("/api/research/run", { method: "POST" }); }, "Started. It takes a few minutes."));
 
 // ------------------------------------------------------------------ loading
