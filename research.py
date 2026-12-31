@@ -391,7 +391,8 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
         strict = res.get("by") == "meta"
         mark = MARK + (META if strict else "")
         # Many US clinics are registered under a legal name nobody uses. The register also holds the name on the door.
-        names = [n for n in (item.get("organisation"), *(item.get("also") or [])) if n] or [""]
+        # A short one such as "AID" is left out, because it would fit almost any page.
+        names = [n for n in (item.get("organisation"), *(n for n in item.get("also") or [] if len("".join(set(_words(n).split()) - GENERIC)) >= 6)) if n] or [""]
         shown = next((n for n in names if belongs(moved, n, [p.get("page_link") for p in res.get("people") or []])), "") if moved and moved != site and (strict or len(names) > 1) else ""
         if strict and moved and moved != site and not shown:
             moved = ""

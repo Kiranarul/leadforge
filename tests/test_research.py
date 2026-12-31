@@ -255,6 +255,8 @@ def test_a_clinic_is_accepted_under_the_name_on_its_door(tmp_path):
                                             open_page=lambda u: pages.get(u, ("blocked", "")), now=NOW, open_copy=lambda u: ("blocked", "", ""))
     ask = {"organisation": "SNF OPERATIONS LLC", "website": "", "person": {"name": "Anil Rao", "title": "CEO"}}
     assert run(ask, "oakknoll.com")[0][0]["verdict"] == "unproven"
+    pages["https://firstaid.com/"] = ("ok", "First aid courses and aid for everyone")
+    assert run({**ask, "also": ["AID"]}, "firstaid.com")[0][0]["verdict"] == "unproven"
     named = {**ask, "also": ["OAK KNOLL CENTER"]}
     assert run(named, "landlord.com")[0][0]["verdict"] == "unproven" and rows(tmp_path) == {}
     handled, domains, _ = run(named, "oakknoll.com")
