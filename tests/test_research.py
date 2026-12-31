@@ -212,10 +212,71 @@ def test_backlog_fills_the_day_from_earlier_searches():
 def test_company_searches_cover_the_us_first_and_name_their_city(tmp_path):
     setup_rows(tmp_path, [])
     q = [i for i in research.build_queue(tmp_path, []) if i["type"] == "find_companies"]
-    assert len(q) == len({i["key"] for i in q}) == len(research.US) * len(research.US_KINDS) + len(research.INDIA) * len(research.KINDS) == 200
+    assert len(q) == len({i["key"] for i in q}) == research.OPEN_SEARCHES
     assert q[0]["key"] == "companies:new york:hospitals and health systems" and q[0]["payload"]["city"] == "New York"
-    assert q[0]["payload"]["search"].endswith("in and around New York, New York, USA") and q[-1]["payload"]["search"].endswith("Vadodara, India")
+    assert q[0]["payload"]["search"].endswith("in and around New York, New York, USA")
     assert [i["key"] for i in research.build_queue(tmp_path, [], finished={q[0]["key"]}) if i["type"] == "find_companies"][0] == q[1]["key"]
+
+
+def test_company_searches_refill_themselves_and_mix_hospitals_manufacturers_and_india(tmp_path):
+    setup_rows(tmp_path, [])
+    every = research.company_searches()
+    keys = [k for k, _ in every]
+    assert len(keys) == len(set(keys)) > 1500 and max(map(len, keys)) <= 200
+    old = [f"companies:{c}:{k}".lower() for c in research.US for k in research.US_KINDS] + [f"companies:{c}:{k}".lower() for c in research.INDIA for k in research.KINDS]
+    assert set(old) <= set(keys)                          # what was done before keeps its name, so it is not done again
+    for i in range(40, 440, 4):                           # after the hospitals of the largest US cities
+        four = [p["search"] for _, p in every[i:i + 4]]
+        assert sum(s.endswith("India") for s in four) == 1 and sum("manufacturers" in s and s.endswith("USA") for s in four) == 1
+    ask = lambda **kw: [i for i in research.build_queue(tmp_path, [], **kw) if i["type"] == "find_companies"]
+    first, later = ask(), ask(finished=set(keys[:300]))
+    assert len(later) == research.OPEN_SEARCHES and later[0]["key"] == keys[300] and not {i["key"] for i in first} & {i["key"] for i in later}
+    assert {i["key"]: i["priority"] for i in ask(finished={keys[0]})}[keys[5]] == first[5]["priority"]      # its place never moves
+    # New York is due again: it waits behind the next searches, but comes before the smallest cities.
+    again = [i["key"] for i in ask(finished=set(keys[1:350]), rounds={k: 1 for k in keys[:350]})]
+    assert again[:50] == keys[350:400] and set(again[50:52]) == {keys[0], keys[400]}
+
+
+def test_people_we_have_are_named_so_nobody_brings_them_again(tmp_path):
+    base = dict(domain="acme.com", email="", status="name_only", company="Acme")
+    setup_rows(tmp_path, [dict(base, first="Al", last="Bo", title="Chief Executive Officer"), dict(base, first="Cy", last="Do", title="Chairman"), dict(base, first="Di", last="Ek", title="Physician Recruiter"),
+                          dict(base, first="Ed", last="Fo", title="President", status="invalid"), dict(base, first="Gi", last="Ha", title="Recruiter", domain="solo.com")])
+    q = {i["key"]: i["payload"] for i in research.build_queue(tmp_path, []) if i["type"] == "find_person"}
+    assert q["find:acme.com"]["have"] == ["Al Bo (Chief Executive Officer)", "Cy Do (Chairman)"] and "have" not in q["find:solo.com"]
+
+
+def test_a_clinic_is_accepted_under_the_name_on_its_door(tmp_path):
+    x = dict(npi(7), other_names=[{"code": "3", "organization_name": "OAK KNOLL CENTER"}, {"code": "4", "organization_name": "OLD NAME INC"}, {"code": "3", "organization_name": "GENERAL HOSPITAL INC"}])
+    x["basic"]["organization_name"] = "General Hospital"
+    assert register.trading_names(x) == ["OAK KNOLL CENTER"]
+    setup_rows(tmp_path)
+    pages = {"https://oakknoll.com/": ("ok", "Oak Knoll Rehabilitation Center, Framingham"), "https://oakknoll.com/team": ("ok", "Anil Rao, CEO"), "https://landlord.com/": ("ok", "A trust that owns buildings")}
+    run = lambda item, site: research.apply([meta([person("Anil Rao", "", "https://oakknoll.com/team", title="CEO")], "register_contact", "", website=site, website_link=f"https://{site}/", item=item)], tmp_path,
+                                            open_page=lambda u: pages.get(u, ("blocked", "")), now=NOW, open_copy=lambda u: ("blocked", "", ""))
+    ask = {"organisation": "SNF OPERATIONS LLC", "website": "", "person": {"name": "Anil Rao", "title": "CEO"}}
+    assert run(ask, "oakknoll.com")[0][0]["verdict"] == "unproven"
+    named = {**ask, "also": ["OAK KNOLL CENTER"]}
+    assert run(named, "landlord.com")[0][0]["verdict"] == "unproven" and rows(tmp_path) == {}
+    handled, domains, _ = run(named, "oakknoll.com")
+    assert handled[0]["verdict"] == "added" and domains == [("oakknoll.com", "OAK KNOLL CENTER")] and rows(tmp_path)["Rao"]["company"] == "OAK KNOLL CENTER"
+
+
+def test_register_looks_up_trading_names_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(register, "GAP_S", 0)
+    row = lambda n, **kw: {**dict.fromkeys(register.FIELDS, ""), "npi": str(n), "company": f"Org {n}", "type": "Hospital", "sites": "1", "first": "A", "last": f"B{n}", "phone": f"+1617555{n:04d}", **kw}
+    register.write_rows(tmp_path / register.FILE, [row(1), row(2), row(3, website="has.com"), row(4, type="Imaging centre")])
+    asked = []
+
+    class S:
+        def get(self, _u, params=None, **_k):
+            asked.append(params["number"])
+            return type("R", (), {"status_code": 200, "json": lambda _s: {"results": [{"basic": {"organization_name": "Org"}, "other_names": [{"code": "3", "organization_name": "DOOR NAME"}] if params["number"] == "1" else []}]}})()
+    for _ in range(2):
+        register.run(tmp_path, 0, S())
+    assert asked == ["1", "2"] and register.known_names(tmp_path) == {"1": ["DOOR NAME"], "2": []}
+    setup_rows(tmp_path)
+    q = {i["key"]: i["payload"] for i in research.build_queue(tmp_path, []) if i["type"] == "register_contact"}
+    assert q["npi:1"]["also"] == ["DOOR NAME"] and "also" not in q["npi:2"]
 
 
 def test_companies_that_must_not_be_contacted_count_as_known(tmp_path):

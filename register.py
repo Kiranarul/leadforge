@@ -86,9 +86,49 @@ def pick(records: list[tuple[str, dict]], today: date | None = None) -> list[dic
         out.append({"company": re.sub(r"\s+", " ", x["basic"].get("organization_name") or "").strip(), "type": TYPES.get(kind, kind),
                     "city": str(place.get("city") or "").title(), "state": place.get("state") or "", "first": first.title(), "last": last.title(),
                     "title": _ACRONYM.sub(lambda m: m[0].upper(), title.title()), "phone": f"+1{phone}", "sites": str(sites), "updated": x["basic"].get("last_updated") or "",
-                    "npi": str(x.get("number") or ""), "source_url": f"https://npiregistry.cms.hhs.gov/provider-view/{x.get('number')}", "website": "", "status": "new", "_rank": rank})
+                    "npi": str(x.get("number") or ""), "source_url": f"https://npiregistry.cms.hhs.gov/provider-view/{x.get('number')}", "website": "", "status": "new", "_rank": rank, "_also": trading_names(x)})
     out.sort(key=lambda r: (r["_rank"] > 3, -min(int(r["sites"]), 5), r["_rank"], r["company"]))
     return out
+
+
+def trading_names(x: dict) -> list[str]:
+    """The names on the door: what the register lists as "Doing Business As" or as another name in use."""
+    own = org_key((x.get("basic") or {}).get("organization_name") or "")
+    got = [re.sub(r"\s+", " ", str(n.get("organization_name") or "")).strip()[:120] for n in x.get("other_names") or [] if str(n.get("code")) in ("3", "5")]
+    return [n for n in dict.fromkeys(got) if org_key(n) and org_key(n) != own][:2]
+
+
+def wants_website(r: dict) -> bool:
+    """Large enough to be worth a question about its website."""
+    return not r["website"] and (r["type"] in ("Hospital", "Community health centre", "Psychiatric hospital", "Rehabilitation hospital") or int(r["sites"] or 0) >= 3)
+
+
+def known_names(out_dir) -> dict[str, list]:
+    try:
+        return json.loads((Path(out_dir) / STATE_FILE).read_text(encoding="utf-8")).get("names") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ask_names(session, rows: list[dict], names: dict, budget_s: float = 60) -> int:
+    """Trading names of rows that were stored without them, a part of the list in each run."""
+    started, asked = time.monotonic(), 0
+    for r in rows:
+        if r["npi"] in names or not r["npi"] or not wants_website(r):
+            continue
+        if time.monotonic() - started > budget_s:
+            break
+        try:
+            got = session.get(URL, params={"version": "2.1", "number": r["npi"]}, timeout=20)
+            found = got.json().get("results") or [] if got.status_code == 200 else None
+        except (requests.RequestException, ValueError):
+            found = None
+        if found is None:                # the register is busy: the next run goes on here
+            break
+        names[r["npi"]] = trading_names(found[0]) if found else []
+        asked += 1
+        time.sleep(GAP_S / 2)
+    return asked
 
 
 def lead_key(r: dict) -> str:
@@ -133,7 +173,7 @@ def write_rows(path: Path, rows: list[dict]) -> None:
     os.replace(tmp, path)
 
 
-def run(out_dir, target: int = 500, session=None, budget_s: float = 420, ignored_names=(), now=None) -> Counter:
+def run(out_dir, target: int = 500, session=None, budget_s: float = 420, ignored_names=(), now=None, names_budget_s: float = 60) -> Counter:
     out = Path(out_dir)
     now = now or datetime.now(timezone.utc)
     stamp = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -191,9 +231,12 @@ def run(out_dir, target: int = 500, session=None, budget_s: float = 420, ignored
             write_rows(path, old + read_rows(path))
         rows = rows[:KEEP_ROWS]
     write_rows(out / FILE, rows)
+    names = {r["npi"]: (state.get("names") or {})[r["npi"]] for r in rows if r["npi"] in (state.get("names") or {})}
+    names.update({r["npi"]: r["_also"] for r in fresh if "_also" in r})
+    counts["names"] = ask_names(session, rows, names, names_budget_s)
     for r in spare:
         r.pop("_rank", None)
-    (out / STATE_FILE).write_text(json.dumps({"next": pos, "day": day, "today": todays + len(fresh), "seen": sorted(seen), "spare": spare[:4000]}, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out / STATE_FILE).write_text(json.dumps({"next": pos, "day": day, "today": todays + len(fresh), "seen": sorted(seen), "spare": spare[:4000], "names": names}, ensure_ascii=False) + "\n", encoding="utf-8")
     counts.update(new=len(fresh), today=todays + len(fresh), questions=asked, spare=len(spare[:4000]))
     return counts
 
@@ -211,7 +254,7 @@ def main(argv=None) -> int:
     ap.add_argument("--target", type=int, default=500, help="new contacts a day")
     a = ap.parse_args(argv)
     c = run(a.out, max(0, a.target))
-    print(f"US register: {c['new']} new contact(s), {c['today']} today, from {c['records']} record(s); {c['spare']} kept for the next days.")
+    print(f"US register: {c['new']} new contact(s), {c['today']} today, from {c['records']} record(s); {c['spare']} kept for the next days, {c['names']} trading name(s) looked up.")
     return 0
 
 

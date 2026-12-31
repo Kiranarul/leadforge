@@ -390,11 +390,14 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
         done: Counter = Counter()
         strict = res.get("by") == "meta"
         mark = MARK + (META if strict else "")
-        if strict and moved and moved != site and not belongs(moved, item.get("organisation") or "", [p.get("page_link") for p in res.get("people") or []]):
+        # Many US clinics are registered under a legal name nobody uses. The register also holds the name on the door.
+        names = [n for n in (item.get("organisation"), *(item.get("also") or [])) if n] or [""]
+        shown = next((n for n in names if belongs(moved, n, [p.get("page_link") for p in res.get("people") or []])), "") if moved and moved != site and (strict or len(names) > 1) else ""
+        if strict and moved and moved != site and not shown:
             moved = ""
             done["website_unproven"] += 1
         if moved and moved != site and (res.get("website_link") or x["type"] in ("find_website", "register_contact")):
-            domains.append((moved, item.get("organisation") or ""))
+            domains.append((moved, shown or names[0]))
             done["website"] += 1
         home = moved or site
         for p in (res.get("people") or [])[:25]:
@@ -421,7 +424,7 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
                     done["unopened" if missing == "page" or page_state == "thin" else "title_not_on_page" if missing == "title" else "not_on_page"] += 1
                     continue
                 wrote = (p.get("email") or "").lower()
-                if not names_company(text, (p if x["type"] == "find_companies" else item).get("organisation") or "", d, p["page_link"]) and not (wrote and same_company(d, mail_domain(wrote))):
+                if not any(names_company(text, n, d, p["page_link"]) for n in ([p.get("organisation") or ""] if x["type"] == "find_companies" else names)) and not (wrote and same_company(d, mail_domain(wrote))):
                     done["company_not_on_page"] += 1
                     continue
                 done["proven"] += 1
@@ -454,7 +457,7 @@ def apply(results: list[dict], out_dir, open_page=fetch, now=None, open_copy=arc
                 continue
             proof = f"{p.get('email_page_link') or p['page_link']}; email={how}; {mark}" if email else ""
             if old is None:
-                company = p.get("organisation") if x["type"] == "find_companies" else leads.company.get(d) or item.get("organisation")
+                company = p.get("organisation") if x["type"] == "find_companies" else leads.company.get(d) or shown or item.get("organisation")
                 row = lf.make_row(email=email, first=first, last=last, title=p.get("title") or "", company=(company or lf.default_company(d))[:150], domain=d,
                                   status="unverified" if email else "name_only", confidence=0.95 if how == "published" else 0.7,
                                   source=(proof or f"{p['page_link']}; {mark}") + stale, source_url="", found_at=stamp)
@@ -584,11 +587,38 @@ US = {"New York": "New York", "Los Angeles": "California", "Chicago": "Illinois"
       "Las Vegas": "Nevada", "Cincinnati": "Ohio", "Kansas City": "Missouri", "Columbus": "Ohio", "Cleveland": "Ohio", "Indianapolis": "Indiana", "Nashville": "Tennessee", "Milwaukee": "Wisconsin", "Raleigh": "North Carolina",
       "Salt Lake City": "Utah", "Jacksonville": "Florida", "Memphis": "Tennessee", "Louisville": "Kentucky"}
 US_KINDS = ["hospitals and health systems", "medical groups, clinics and surgery centers with several locations", "diagnostic laboratories, imaging centers and health technology companies"]
+US_CARE = "senior care, home health and behavioral health providers"
+US_MAKERS = ["manufacturers", "medical device and pharmaceutical manufacturers", "aerospace, automotive and electronics manufacturers"]
+INDIA_MORE = ["automotive, engineering and electronics manufacturers", "specialty hospitals, clinic chains and diagnostic centers", "pharmaceutical, chemical and food manufacturers"]
+PLACES = Path(__file__).with_name("places.csv")   # the next cities, largest first, suburbs left out; made from GeoNames (CC BY 4.0)
+ROUND, OPEN_SEARCHES = 400, 120                   # a city that still brings new companies comes back after about this many other searches
 OWN = ("infinitesol.com", "infinitesol.io")       # the seller itself is never a prospect
 SHARE = {"check_person": 25, "find_person": 30, "find_email_style": 20, "register_contact": 15, "find_companies": 10}
 
 
-def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domains=(), done_file=None, finished=frozenset()) -> list[dict]:
+def company_searches() -> list[tuple[str, dict]]:
+    """Every search for new companies in a fixed order, so the list never needs anybody to fill it: out of four,
+    two are US healthcare, one is US manufacturing and one is India. Large cities come first."""
+    with open(PLACES, encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    more = {c: [(f"{r['city']}, {r['state']}", f"{r['city']}, {r['state']}, {c}") for r in rows if r["country"] == c] for c in ("USA", "India")}
+    us, india = [(c, f"{c}, {s}, USA") for c, s in US.items()], [(c, f"{c}, India") for c in INDIA]
+    care = [(k, p) for k in (*US_KINDS[1:], US_CARE) for p in us] + [(k, p) for p in more["USA"] for k in (*US_KINDS[:2], US_CARE)]
+    makers = [(k, p) for k in US_MAKERS for p in us] + [(US_MAKERS[0], p) for p in more["USA"]]
+    indian = [(k, p) for p in india for k in INDIA_MORE] + [(k, p) for p in more["India"] for k in (KINDS[0], KINDS[2])] + [(k, p) for k in KINDS for p in india]
+    order, one, two, three = [(US_KINDS[0], p) for p in us], iter(care), iter(makers), iter(indian)
+    turns = [one, one, two, three]
+    while turns:
+        for it in list(turns):
+            x = next(it, None)
+            order.append(x) if x else turns.remove(it)
+    return [(f"companies:{city}:{kind}".lower()[:200], {"search": f"{kind} with 50 or more staff in and around {place}", "city": city, "want": "up to 5 organisations"}) for kind, (city, place) in order]
+
+
+LEADER = re.compile(r"\b(chair(man|person|woman)?|co-?founder|promoter|proprietor|medical director)\b", re.I)
+
+
+def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domains=(), done_file=None, finished=frozenset(), rounds=None) -> list[dict]:
     out = Path(out_dir)
     people, catchall = lf.read_csv_rows(out / "people.csv"), lf.read_csv_rows(out / "catchall.csv")
     named = [r for r in people + catchall if r["first"] and r["last"] and "*" not in r["first"] + r["last"] and not NOT_A_NAME.search(f"{r['first']} {r['last']}")]
@@ -606,6 +636,12 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
     org = lambda d: ((info.get(d) or {}).get("name") or next((r["company"] for r in named if r["domain"].lower() == d and r["company"]), "") or lf.default_company(d))[:120]
     rank = lambda d: (0 if d in valid else 1, SIZE_ORDER.get(size(d), 4), d)
     lists: dict[str, list] = {k: [] for k in SHARE}
+    leaders: dict[str, dict] = defaultdict(dict)         # whom we have already, so nobody looks for the same person
+    for r in named:
+        place = register.role_rank(r["title"]) or (6 if LEADER.search(r["title"] or "") else 0)
+        if place and r["status"] != "invalid" and "left the company" not in r["source"]:
+            leaders[r["domain"].lower()].setdefault(lf.name_key(r["first"] + r["last"]), (place, f"{r['first']} {r['last']} ({r['title'][:60]})"))
+    have = lambda d: [name for _, name in sorted(leaders[d].values())[:4]] if d in leaders else []
 
     it = [r for r in named if is_it(r["title"])]
     for r in sorted((r for r in it if r["status"] != "valid" and "left the company" not in r["source"] and "email=published" not in r["source"] and not just_found(r)), key=lambda r: rank(r["domain"].lower())):
@@ -616,18 +652,20 @@ def build_queue(out_dir, companies: list[dict], ignored_emails=(), ignored_domai
     done = {x.strip().lower() for x in (Path(done_file or out / "done.txt").read_text(encoding="utf-8").splitlines() if (out / "done.txt").exists() else []) if x.strip()}
     for d in sorted((done | {r["domain"].lower() for r in named}) - has_it, key=rank):
         if d and not skip(d) and size(d) != "1-10":
-            lists["find_person"].append((f"find:{d}", {"organisation": org(d), "website": d}))
+            lists["find_person"].append((f"find:{d}", {"organisation": org(d), "website": d, **({"have": have(d)} if have(d) else {})}))
     stuck = Counter(r["domain"].lower() for r in named if r["status"] in ("invalid", "name_only", "catchall"))
     for d, n in sorted(stuck.items(), key=lambda t: (-t[1], t[0])):
         if d not in known and not skip(d) and size(d) != "1-10":
             lists["find_email_style"].append((f"style:{d}", {"organisation": org(d), "website": d}))
+    also = register.known_names(out)
     for r in register.read_rows(out / register.FILE):
-        if not r["website"] and (r["type"] in ("Hospital", "Community health centre", "Psychiatric hospital", "Rehabilitation hospital") or int(r["sites"] or 0) >= 3):
-            lists["register_contact"].append((f"npi:{r['npi']}", {"organisation": r["company"][:120], "place": f"{r['city']}, {r['state']}", "person": {"name": f"{r['first']} {r['last']}", "title": r["title"][:120]}}))
-    places = [(kind, city, f"{city}, {state}, USA") for kind in US_KINDS for city, state in US.items()] + [(kind, city, f"{city}, India") for kind in KINDS for city in INDIA]
-    for kind, city, place in places:                     # the dashboard brings a search back while it still finds new companies
-        lists["find_companies"].append((f"companies:{city}:{kind}".lower(), {"search": f"{kind} with 50 or more staff in and around {place}", "city": city, "want": "up to 5 organisations"}))
-    items = []
+        if register.wants_website(r):
+            lists["register_contact"].append((f"npi:{r['npi']}", {"organisation": r["company"][:120], **({"also": also[r["npi"]]} if also.get(r["npi"]) else {}), "place": f"{r['city']}, {r['state']}",
+                                                                   "person": {"name": f"{r['first']} {r['last']}", "title": r["title"][:120]}}))
+    # A search keeps its place for good, so nothing is written again when the list moves on. A finished one rests; when
+    # the dashboard says it still found new companies, it returns behind the next ROUND searches.
+    waiting = sorted((i + ROUND * int((rounds or {}).get(key, 0)), key, payload) for i, (key, payload) in enumerate(company_searches()) if key not in finished)
+    items = [{"key": key, "type": "find_companies", "priority": int(1000 * (n + 0.5) / SHARE["find_companies"]), "payload": payload} for n, key, payload in waiting[:OPEN_SEARCHES]]
     for kind, got in lists.items():                      # a fixed mix: each day holds some of every job type
         for i, (key, payload) in enumerate([x for x in got if x[0][:200] not in finished][:600]):
             items.append({"key": key, "type": kind, "priority": int(1000 * (i + 0.5) / SHARE[kind]), "payload": payload})
@@ -691,7 +729,8 @@ def main(argv=None) -> int:
         pending.unlink()
     if a.queue:
         stop = ignored()
-        items = build_queue(out, dash.call("companies")["companies"], *stop, finished=set(dash.call("finished")["keys"]))
+        past = dash.call("finished")
+        items = build_queue(out, dash.call("companies")["companies"], *stop, finished=set(past["keys"]), rounds=past.get("rounds"))
         removed = push_queue(dash, items)
         known = push_known(dash, out, a.domains, stop[1])
         print(f"Research: {len(items)} item(s) on the work list, {removed} no longer needed, {known} known companies.")

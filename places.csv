@@ -1,0 +1,402 @@
+country,city,state
+USA,Fort Worth,Texas
+USA,San Jose,California
+USA,Oklahoma City,Oklahoma
+USA,El Paso,Texas
+USA,Albuquerque,New Mexico
+USA,Tucson,Arizona
+USA,Fresno,California
+USA,Omaha,Nebraska
+USA,Colorado Springs,Colorado
+USA,Virginia Beach,Virginia
+USA,Tulsa,Oklahoma
+USA,Wichita,Kansas
+USA,Bakersfield,California
+USA,New Orleans,Louisiana
+USA,Honolulu,Hawaii
+USA,Lexington,Kentucky
+USA,Riverside,California
+USA,Corpus Christi,Texas
+USA,Santa Ana,California
+USA,Stockton,California
+USA,Lincoln,Nebraska
+USA,Anchorage,Alaska
+USA,Greensboro,North Carolina
+USA,Madison,Wisconsin
+USA,Toledo,Ohio
+USA,Reno,Nevada
+USA,Fort Wayne,Indiana
+USA,Buffalo,New York
+USA,Laredo,Texas
+USA,Lubbock,Texas
+USA,Tri-Cities,Washington
+USA,Boise,Idaho
+USA,Spokane,Washington
+USA,Baton Rouge,Louisiana
+USA,Richmond,Virginia
+USA,Huntsville,Alabama
+USA,Des Moines,Iowa
+USA,Rochester,New York
+USA,Oxnard,California
+USA,Columbus,Georgia
+USA,Worcester,Massachusetts
+USA,Little Rock,Arkansas
+USA,Fayetteville,North Carolina
+USA,Tallahassee,Florida
+USA,Aurora,Illinois
+USA,Amarillo,Texas
+USA,Akron,Ohio
+USA,Birmingham,Alabama
+USA,Montgomery,Alabama
+USA,Grand Rapids,Michigan
+USA,Providence,Rhode Island
+USA,Knoxville,Tennessee
+USA,Shreveport,Louisiana
+USA,Brownsville,Texas
+USA,Mobile,Alabama
+USA,Santa Clarita,California
+USA,Chattanooga,Tennessee
+USA,Santa Rosa,California
+USA,Eugene,Oregon
+USA,Oceanside,California
+USA,Salem,Oregon
+USA,Cape Coral,Florida
+USA,Sioux Falls,South Dakota
+USA,Fort Collins,Colorado
+USA,Springfield,Missouri
+USA,Clarksville,Tennessee
+USA,Murfreesboro,Tennessee
+USA,Port Saint Lucie,Florida
+USA,McKinney,Texas
+USA,Lancaster,California
+USA,Salinas,California
+USA,Springfield,Massachusetts
+USA,Jackson,Mississippi
+USA,Rockford,Illinois
+USA,Savannah,Georgia
+USA,Bridgeport,Connecticut
+USA,Gainesville,Florida
+USA,Syracuse,New York
+USA,Columbia,South Carolina
+USA,Killeen,Texas
+USA,McAllen,Texas
+USA,Dayton,Ohio
+USA,Charleston,South Carolina
+USA,Midland,Texas
+USA,Waco,Texas
+USA,Denton,Texas
+USA,Cedar Rapids,Iowa
+USA,Visalia,California
+USA,Coral Springs,Florida
+USA,Columbia,Missouri
+USA,Athens,Georgia
+USA,Topeka,Kansas
+USA,Abilene,Texas
+USA,Victorville,California
+USA,Lafayette,Louisiana
+USA,Chico,California
+USA,West Palm Beach,Florida
+USA,Allentown,Pennsylvania
+USA,Evansville,Indiana
+USA,Palm Bay,Florida
+USA,Fargo,North Dakota
+USA,Billings,Montana
+USA,Ann Arbor,Michigan
+USA,Wilmington,North Carolina
+USA,Beaumont,Texas
+USA,Provo,Utah
+USA,Peoria,Illinois
+USA,Springfield,Illinois
+USA,Fairfield,California
+USA,Lansing,Michigan
+USA,Rochester,Minnesota
+USA,Tuscaloosa,Alabama
+USA,Manchester,New Hampshire
+USA,Pueblo,Colorado
+USA,College Station,Texas
+USA,Green Bay,Wisconsin
+USA,Santa Maria,California
+USA,Wichita Falls,Texas
+USA,Lakeland,Florida
+USA,Tyler,Texas
+USA,Davenport,Iowa
+USA,Las Cruces,New Mexico
+USA,South Bend,Indiana
+USA,Albany,New York
+USA,New Bedford,Massachusetts
+USA,Roanoke,Virginia
+USA,San Angelo,Texas
+USA,Kenosha,Wisconsin
+USA,Erie,Pennsylvania
+USA,Spring Hill,Florida
+USA,Flint,Michigan
+USA,Lawton,Oklahoma
+USA,Yuma,Arizona
+USA,Asheville,North Carolina
+USA,The Woodlands,Texas
+USA,Yakima,Washington
+USA,Longmont,Colorado
+USA,Santa Barbara,California
+USA,Redding,California
+USA,Macon,Georgia
+USA,Greenville,North Carolina
+USA,Trenton,New Jersey
+USA,Toms River,New Jersey
+USA,Fort Smith,Arkansas
+USA,Suffolk,Virginia
+USA,Reading,Pennsylvania
+USA,Indio,California
+USA,Santa Fe,New Mexico
+USA,Bend,Oregon
+USA,Duluth,Minnesota
+USA,Champaign,Illinois
+USA,Ogden,Utah
+USA,Bellingham,Washington
+USA,O'Fallon,Missouri
+USA,Bloomington,Indiana
+USA,Hemet,California
+USA,Palm Coast,Florida
+USA,Fayetteville,Arkansas
+USA,Sioux City,Iowa
+USA,Merced,California
+USA,Longview,Texas
+USA,Lynchburg,Virginia
+USA,Medford,Oregon
+USA,Bloomington,Illinois
+USA,Scranton,Pennsylvania
+USA,Saint Joseph,Missouri
+USA,Lake Charles,Louisiana
+USA,Kalamazoo,Michigan
+USA,Bismarck,North Dakota
+USA,Albany,Georgia
+USA,Jonesboro,Arkansas
+USA,Rapid City,South Dakota
+USA,Decatur,Illinois
+USA,Saint George,Utah
+USA,New Britain,Connecticut
+USA,Daytona Beach,Florida
+USA,Gulfport,Mississippi
+USA,Lafayette,Indiana
+USA,Missoula,Montana
+USA,New Braunfels,Texas
+USA,Flagstaff,Arizona
+USA,Muncie,Indiana
+USA,Frederick,Maryland
+USA,Dothan,Alabama
+USA,Waterloo,Iowa
+USA,Eau Claire,Wisconsin
+USA,Victoria,Texas
+USA,Jacksonville,North Carolina
+USA,Jackson,Tennessee
+USA,Yuba City,California
+USA,Portland,Maine
+USA,Marysville,Washington
+USA,Oshkosh,Wisconsin
+USA,Johnson City,Tennessee
+USA,Saint Cloud,Minnesota
+USA,Cheyenne,Wyoming
+USA,Ames,Iowa
+USA,Youngstown,Ohio
+USA,Greenville,South Carolina
+USA,Janesville,Wisconsin
+USA,Bowling Green,Kentucky
+USA,North Port,Florida
+USA,Auburn,Alabama
+USA,Utica,New York
+USA,Terre Haute,Indiana
+USA,Vineland,New Jersey
+USA,Grand Junction,Colorado
+USA,Casper,Wyoming
+USA,Lakewood,Washington
+USA,Great Falls,Montana
+USA,Lancaster,Pennsylvania
+USA,Idaho Falls,Idaho
+USA,Dubuque,Iowa
+USA,Ocala,Florida
+USA,Kokomo,Indiana
+USA,Grand Forks,North Dakota
+USA,Manhattan,Kansas
+USA,Rocky Mount,North Carolina
+USA,Corvallis,Oregon
+USA,Valdosta,Georgia
+USA,Pocatello,Idaho
+USA,Bradenton,Florida
+USA,Pensacola,Florida
+USA,Lake Havasu City,Arizona
+USA,Delano,California
+USA,Harrisonburg,Virginia
+USA,La Crosse,Wisconsin
+USA,Joplin,Missouri
+USA,Enid,Oklahoma
+USA,Grand Island,Nebraska
+USA,Buckeye,Arizona
+USA,Logan,Utah
+USA,Harrisburg,Pennsylvania
+USA,Galveston,Texas
+USA,Monroe,Louisiana
+USA,Minot,North Dakota
+USA,Saginaw,Michigan
+USA,Coeur d'Alene,Idaho
+USA,Stillwater,Oklahoma
+USA,Sheboygan,Wisconsin
+USA,Roswell,New Mexico
+USA,Newark,Ohio
+USA,Modesto,California
+USA,Alexandria,Louisiana
+USA,Barnstable,Massachusetts
+USA,Salina,Kansas
+USA,Twin Falls,Idaho
+USA,Charleston,West Virginia
+USA,Mansfield,Ohio
+USA,Hattiesburg,Mississippi
+USA,Columbus,Indiana
+USA,Charlottesville,Virginia
+USA,Binghamton,New York
+USA,Titusville,Florida
+USA,Altoona,Pennsylvania
+USA,Pine Bluff,Arkansas
+USA,El Centro,California
+USA,Augusta,Georgia
+USA,Bozeman,Montana
+USA,Sierra Vista,Arizona
+USA,Pittsfield,Massachusetts
+USA,Hilo,Hawaii
+USA,West Babylon,New York
+USA,Farmington,New Mexico
+USA,Burlington,Vermont
+USA,Prescott Valley,Arizona
+USA,State College,Pennsylvania
+USA,Danville,Virginia
+USA,Hutchinson,Kansas
+USA,Findlay,Ohio
+USA,Mankato,Minnesota
+USA,Huntsville,Texas
+USA,Sumter,South Carolina
+USA,Quincy,Illinois
+USA,Sherman,Texas
+USA,Crystal Lake,Illinois
+USA,Hickory,North Carolina
+USA,Florence,Alabama
+India,Surat,Gujarat
+India,Kanpur,Uttar Pradesh
+India,Bhopal,Madhya Pradesh
+India,Patna,Bihar
+India,Ludhiana,Punjab
+India,Nashik,Maharashtra
+India,Madurai,Tamil Nadu
+India,Tirunelveli,Tamil Nadu
+India,Agra,Uttar Pradesh
+India,Rajkot,Gujarat
+India,Jamshedpur,Jharkhand
+India,Meerut,Uttar Pradesh
+India,Srinagar,Jammu and Kashmir
+India,Dhanbad,Jharkhand
+India,Aurangabad,Maharashtra
+India,Varanasi,Uttar Pradesh
+India,Amritsar,Punjab
+India,Vijayawada,Andhra Pradesh
+India,Ranchi,Jharkhand
+India,Jabalpur,Madhya Pradesh
+India,Prayagraj,Uttar Pradesh
+India,Jodhpur,Rajasthan
+India,Gwalior,Madhya Pradesh
+India,Raipur,Chhattisgarh
+India,Tiruchirappalli,Tamil Nadu
+India,Kota,Rajasthan
+India,Solapur,Maharashtra
+India,Chandigarh,Chandigarh
+India,Guwahati,Assam
+India,Hubballi,Karnataka
+India,Mysuru,Karnataka
+India,Salem,Tamil Nadu
+India,Bhubaneswar,Odisha
+India,Jalandhar,Punjab
+India,Thiruvananthapuram,Kerala
+India,Aligarh,Uttar Pradesh
+India,Bareilly,Uttar Pradesh
+India,Moradabad,Uttar Pradesh
+India,Warangal,Telangana
+India,Gorakhpur,Uttar Pradesh
+India,Puducherry,Puducherry
+India,Amravati,Maharashtra
+India,Bikaner,Rajasthan
+India,Bhavnagar,Gujarat
+India,Sangli,Maharashtra
+India,Jamnagar,Gujarat
+India,Jammu,Jammu and Kashmir
+India,Nanded,Maharashtra
+India,Kozhikode,Kerala
+India,Nellore,Andhra Pradesh
+India,Kalaburagi,Karnataka
+India,Ajmer,Rajasthan
+India,Dehradun,Uttarakhand
+India,Erode,Tamil Nadu
+India,Durgapur,West Bengal
+India,Siliguri,West Bengal
+India,Ujjain,Madhya Pradesh
+India,Navsari,Gujarat
+India,Mangaluru,Karnataka
+India,Belagavi,Karnataka
+India,Saharanpur,Uttar Pradesh
+India,Vellore,Tamil Nadu
+India,Malegaon,Maharashtra
+India,Gaya,Bihar
+India,Jalgaon,Maharashtra
+India,Kurnool,Andhra Pradesh
+India,Ramgundam,Telangana
+India,Udaipur,Rajasthan
+India,Patiala,Punjab
+India,Davangere,Karnataka
+India,Akola,Maharashtra
+India,Korba,Chhattisgarh
+India,Jhansi,Uttar Pradesh
+India,Thoothukudi,Tamil Nadu
+India,Ballari,Karnataka
+India,Bhagalpur,Bihar
+India,Agartala,Tripura
+India,Kakinada,Andhra Pradesh
+India,Latur,Maharashtra
+India,Rajamahendravaram,Andhra Pradesh
+India,Dhule,Maharashtra
+India,Rohtak,Haryana
+India,Ahmednagar,Maharashtra
+India,Kollam,Kerala
+India,Bilaspur,Chhattisgarh
+India,Bhilwara,Rajasthan
+India,Berhampur,Odisha
+India,Muzaffarpur,Bihar
+India,Muzaffarnagar,Uttar Pradesh
+India,Kadapa,Andhra Pradesh
+India,Mathura,Uttar Pradesh
+India,Chandrapur,Maharashtra
+India,Vijayapura,Karnataka
+India,Shivamogga,Karnataka
+India,Alwar,Rajasthan
+India,Shahjanpur,Uttar Pradesh
+India,Junagadh,Gujarat
+India,Thrissur,Kerala
+India,Nizamabad,Telangana
+India,Tumakuru,Karnataka
+India,Parbhani,Maharashtra
+India,Hisar,Haryana
+India,Karnal,Haryana
+India,Bardhaman,West Bengal
+India,Bihar Sharif,Bihar
+India,Darbhanga,Bihar
+India,Tirupati,Andhra Pradesh
+India,Aizawl,Mizoram
+India,Dindigul,Tamil Nadu
+India,Thanjavur,Tamil Nadu
+India,Karimnagar,Telangana
+India,Bathinda,Punjab
+India,Jalna,Maharashtra
+India,Satna,Madhya Pradesh
+India,Purnia,Bihar
+India,Imphal,Manipur
+India,Sagar,Madhya Pradesh
+India,Rourkela,Odisha
+India,Anantapur,Andhra Pradesh
+India,Ratlam,Madhya Pradesh
+India,Arrah,Bihar
+India,Etawah,Uttar Pradesh
+India,Begusarai,Bihar

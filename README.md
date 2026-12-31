@@ -1039,8 +1039,13 @@ Ideas in rough priority order. None are built yet.
   (CAPTCHA) or is built by scripts proves nothing, so its claim is kept as `email=reported`. Leads of a closed
   organisation and people from old pages are marked in `source` (`stale=closed`, `stale=2019`), never deleted.
   `--queue` refills the work list; it leaves out Postroom opt-outs, finished work and people the assistant found itself.
+- **Searches for new companies** (`company_searches` in `research.py`): four in every run, one per helper, before any other work.
+  The list fills itself: about 1,750 searches in a fixed order, large cities first; of four, two are US healthcare, one is US
+  manufacturing, one is India. A search that still found two or more new companies returns, the others rest for 90 days.
+  The smaller cities are in `places.csv`, made from [GeoNames](https://www.geonames.org/) (CC BY 4.0).
 - **published.csv**: accept-all companies where the person's own address is on a public page. Postroom
   tags these contacts `published`, apart from the checked ones.
 - **US register** (`register.py`): decision-makers from the free NPPES NPI Registry, 500 new ones a day
-  in `register.csv`. Names, job titles and phone numbers, no email addresses.
+  in `register.csv`. Names, job titles and phone numbers, no email addresses. It also looks up the name a clinic uses in public,
+  so a website is accepted under that name too.
 - The dashboard starts `.github/workflows/research.yml` when results wait, when the list runs low, and once a day.

@@ -311,7 +311,9 @@ export async function markHandled(env, body, t) {
 }
 // Finished work that is not due again: the refill leaves it out, so it takes no place on the list.
 export async function finished(env, t) {
-  return { keys: (await env.DB.prepare("SELECT key FROM research_items WHERE status = 'done' AND not_before > ?").bind(t).all()).results.map((x) => x.key) };
+  const [done, rounds] = await Promise.all([env.DB.prepare("SELECT key FROM research_items WHERE status = 'done' AND not_before > ?").bind(t).all(),
+    env.DB.prepare("SELECT i.key, COUNT(*) AS n FROM research_results r JOIN research_items i ON i.id = r.item_id WHERE i.type = 'find_companies' GROUP BY i.id").all()]);
+  return { keys: done.results.map((x) => x.key), rounds: Object.fromEntries(rounds.results.map((x) => [x.key, x.n])) };      // rounds: how often each search for new companies was done
 }
 export async function companies(env) {
   return { companies: (await env.DB.prepare("SELECT domain, name, size, region, industry FROM prospects").all()).results };

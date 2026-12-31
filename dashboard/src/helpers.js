@@ -29,17 +29,17 @@ export const COLUMNS = ["Task", "What to do", "Searches to try", "Organisation",
   "Result", "Name", "Job title", "Website found", "Page link", "Copied text", "Year", "Email", "Email page link", "Confidence", "Note"];
 const FIELD = ["task", "", "", "organisation", "site", "", "", "result", "name", "title", "website", "link", "text", "year", "email", "email_link", "confidence", "note"];
 const LINES = { find_email_style: 2, find_companies: 5 };      // answers wanted per task
-// Searches for new companies: at most one per helper, because each is five rows. One that still brings new companies comes back soon.
+// Searches for new companies: one per helper in every run, before any other work, because they keep the whole list alive. More would be too much: each is five rows. One that still brings new companies comes back soon.
 const SEARCHES = HELPERS; const NEW_ENOUGH = 2; const SEARCH_AGAIN_S = 3 * 86400; const SKIP_LIST = 4000;
 
 export function whatToDo(type, p) {
   const org = p.organisation || p.website || "this organisation"; const who = p.person ? p.person.name : "this person"; const job = p.person && p.person.title ? ` as ${p.person.title}` : "";
   return {
     check_person: `Does ${who} still work at ${org}${job}? Yes: Result "found" and the page that shows it. Someone else has the job now: Result "left", and the name and page of that new person. Search the name alone too: a newer page may show another employer.`,
-    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. Do all searches for this person first. If no page names one, give the person who runs the organisation: CEO, managing director, COO, administrator, owner or founder. One person is enough, and "not found" is right only if you found neither. Then search that name once more: if a newer page shows another employer, the person has left, so look for the successor.`,
+    find_person: `Who is the head of IT or information security at ${org}? CISO first, then CIO, CTO, IT director or IT manager. Do all searches for this person first. If no page names one, give the person who runs the organisation: CEO, managing director, COO, administrator, owner or founder. One person is enough, and "not found" is right only if you found neither. Then search that name once more: if a newer page shows another employer, the person has left, so look for the successor.${p.have && p.have.length ? ` We already have ${p.have.join(", ")}: do not give them again. If they are the only ones you find, write "not found".` : ""}`,
     find_email_style: `Find one staff member of ${org} whose own work email is written out on a public page. Not info@ or contact@. Each row needs a different person. For this question an older page is fine too; write its year.`,
     find_website: `Our website for ${org} is closed or moved. Find the official website of today. Fill in only Website found and Page link.`,
-    register_contact: `Find the official website of ${org}${p.place ? ` in ${p.place}` : ""} (Website found), and a page that shows ${who} working there${job}.`,
+    register_contact: `Find the official website of ${org}${p.also && p.also.length ? `, known to the public as ${p.also.join(" or ")},` : ""}${p.place ? ` in ${p.place}` : ""} (Website found), and a page that shows ${who} working there${job}.`,
     find_companies: `Find 5 organisations that we do not have yet: ${p.search || org}. Each row is another one: its name under Organisation, its own website under Website found, and its head of IT or information security, or if no page names one, the person who runs it. Page link and Copied text are for that person. If there are no more new ones, write "not found" in the rows that are left.`,
   }[type] || "";
 }
@@ -47,12 +47,13 @@ export function whatToDo(type, p) {
 export function searches(type, p, second) {
   const o = `"${p.organisation || p.website || ""}"`; const w = p.website || ""; const who = p.person ? `"${p.person.name}"` : ""; const at = p.place ? ` ${p.place}` : "";
   const site = w ? [`site:${w} management team leadership`] : [];
+  const door = p.also && p.also.length ? `"${p.also[0]}"` : o;             // the name the public knows, when it is not the registered one
   const first = {
     check_person: [`${who} ${o}`, ...(w ? [`site:${w} ${who}`] : []), `${o} ${p.person && p.person.title ? p.person.title : "IT head"}`],
     find_person: [`${o} CISO OR "information security"`, `${o} CIO OR CTO OR "IT director" OR "IT head"`, ...site, `${o} CEO OR "managing director" OR COO OR owner`],
     find_email_style: [`"@${w}"`, `site:${w} email contact department`, `"@${w}" filetype:pdf`],
     find_website: [`${o} official website`, `${o} new website OR merged OR renamed`],
-    register_contact: [`${o}${at} official website`, `${who} ${o}`, `${o}${at} leadership`],
+    register_contact: [`${door}${at} official website`, `${who} ${door}`, `${o}${at} leadership`],
     find_companies: [`${p.search || ""}`, `list of ${p.search || ""}`, `${p.search || ""} head of IT`],
   }[type] || [];
   const other = {
@@ -60,7 +61,7 @@ export function searches(type, p, second) {
     find_person: [`${o} cybersecurity speaker OR panel OR webinar`, `${o} appoints chief information officer`, `${o} annual report OR tender "information technology"`, `${o} founder OR president OR administrator OR "chief executive"`],
     find_email_style: [`"@${w}" conference OR research OR author`, `"@${w}" press release contact`, `"@${w}" tender OR vendor OR careers`],
     find_website: [`${o} address phone`, `${o} press release`],
-    register_contact: [`${o}${at} address phone`, `${o} press release OR news`, `${who}${at}`],
+    register_contact: [`${door}${at} address phone`, `${door} press release OR news`, `${who}${at}`],
     find_companies: [`${p.search || ""} association members`, `${p.search || ""} award winners`, `${p.search || ""} hiring IT manager`, `largest ${p.search || ""}`],
   }[type] || [];
   return (second ? other : first).map((x) => x.trim()).filter((x) => x.length > 4).join("  ;  ");
@@ -123,9 +124,9 @@ function readRow(r) {
 }
 
 function sameTask(item, x) {
-  const p = JSON.parse(item.payload); const [a, b] = [lower(x.organisation), lower(p.organisation || "")]; const [c, d] = [lower(x.site), lower(p.website || "")];
+  const p = JSON.parse(item.payload); const a = lower(x.organisation); const [c, d] = [lower(x.site), lower(p.website || "")];
   if (item.type === "find_companies" || (!a && !c)) return true;             // there the helper writes the organisation itself
-  return !!(a && b && (a.includes(b) || b.includes(a))) || !!(c && d && (c.includes(d) || d.includes(c)));
+  return [p.organisation, ...(p.also || [])].map((n) => lower(n || "")).some((b) => a && b && (a.includes(b) || b.includes(a))) || !!(c && d && (c.includes(d) || d.includes(c)));
 }
 // ---------------------------------------------------------------- companies we already have
 // One company, one website: www.x.com, x.com and city.x.com are the same.
@@ -186,8 +187,9 @@ async function takeRows(env, body, t) {
     if (dup.length) result.notes = text(`${HAVE}${[...new Set(dup)].join(", ")}. ${result.notes}`, 600);
     // The Sheet sends the same answers again when it could not finish the swap. That is not a second try either.
     if (last.has(id) && t - last.get(id).created < 3600 && last.get(id).data === JSON.stringify(result)) { sum.not_needed++; continue; }
-    // Nothing found: a second try with other searches first, because that is free. Then it is Muse's turn.
-    const next = facts.length || !(wide || SECOND_LOOK.includes(item.type)) ? null : (had.get(id) || 0) + 1 < META_TRIES ? "sheet" : wide ? null : "muse";
+    // Nothing found: a second try with other searches first, because that is free. Then it is Muse's turn, unless we have a leader there already.
+    const enough = wide || (JSON.parse(item.payload).have || []).length > 0;
+    const next = facts.length || !(wide || SECOND_LOOK.includes(item.type)) ? null : (had.get(id) || 0) + 1 < META_TRIES ? "sheet" : enough ? null : "muse";
     const rest = !wide ? AGAIN_S[result.outcome] : facts.length >= NEW_ENOUGH ? SEARCH_AGAIN_S : AGAIN_S.not_found;
     writes.push(env.DB.prepare("INSERT INTO research_results (item_id, outcome, data, created, handled) VALUES (?, ?, ?, ?, 0)").bind(id, result.outcome, JSON.stringify(result), t),
       env.DB.prepare("UPDATE research_items SET status = ?, who = ?, not_before = ?, attempts = 0, updated = ? WHERE id = ?").bind(next ? "open" : "done", next || "sheet", next ? 0 : t + rest, t, id));
@@ -225,7 +227,7 @@ export async function exchange(env, s, body, t) {
     // Tasks that came back unanswered go to the end of the line.
     const r = await env.DB.prepare(`UPDATE research_items SET status = 'leased', who = 'sheet', lease_until = ?, day = ?, attempts = attempts + 1, updated = ?
       WHERE id IN (SELECT id FROM (SELECT id, type, attempts, priority, ROW_NUMBER() OVER (PARTITION BY type = 'find_companies' ORDER BY attempts, priority, id) AS nr FROM research_items WHERE ${READY} AND who <> 'muse')
-        WHERE type <> 'find_companies' OR nr <= ? ORDER BY attempts, priority, id LIMIT ?) RETURNING id`).bind(t + HOLD_S, dayOf(t), t, t, t, Math.max(0, SEARCHES - held.filter((x) => x.type === "find_companies").length), free).all();
+        WHERE type <> 'find_companies' OR nr <= ? ORDER BY type <> 'find_companies', attempts, priority, id LIMIT ?) RETURNING id`).bind(t + HOLD_S, dayOf(t), t, t, t, Math.max(0, SEARCHES - held.filter((x) => x.type === "find_companies").length), free).all();
     if (r.results.length) { await tally(env, t, "sheet:given", r.results.length).run(); held = (await env.DB.prepare(HELD).bind(t).all()).results; }
   }
   if (!s.sheet_on) held = [];

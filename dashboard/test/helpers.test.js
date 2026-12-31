@@ -126,6 +126,23 @@ test("at most one company search per helper, and the rows are spread evenly", as
   assert.deepEqual(a.lists.map(wide), [1, 1, 1, 1], "searches that wait side by side go to different helpers"); assert.equal(new Set(rowsOf(a).map((x) => x[0])).size, 20); assert.deepEqual(sizes, [9, 9, 9, 9]);
   for (const l of a.lists) for (const m of a.lists) if (l !== m) assert.ok(!l.rows.some((x) => m.rows.some((y) => y[0] === x[0])), "a task never spans two tabs");
 });
+test("every run has four searches for new companies, however much other work waits", async () => {
+  const { env, go } = await ready(40, 20); await R.queue(env, { items: Array.from({ length: 9 }, (_, i) => item(i + 101, { type: "find_companies", priority: 9000 + i, payload: { search: "labs in and around Ohio City", city: "X" } })) }, T);
+  const wide = (a) => new Set(rowsOf(a).filter((x) => /do not have yet/.test(x[1])).map((x) => x[0])); const a = await go(); assert.deepEqual([...wide(a)].sort(), [41, 42, 43, 44]);
+  assert.equal(new Set(rowsOf(a).map((x) => x[0])).size, 20); const b = await go(rowsOf(a).map((r) => none(r)), T + H4); assert.equal(wide(b).size, 4);
+  const past = await R.finished(env, T + 2 * H4); assert.deepEqual(past.rounds, { k101: 1, k102: 1, k103: 1, k104: 1 }, "the refill learns how often each search was done");
+});
+test("people we already have are named in the task, and such a company never costs Muse a thought", async () => {
+  const { go, who } = await ready(1, 5, { payload: { organisation: "Acme", website: "acme.com", have: ["Al Bo (CEO)", "Cy Do (COO)"] } }); let r = rowsOf(await go());
+  assert.match(r[0][1], /We already have Al Bo \(CEO\), Cy Do \(COO\): do not give them again/);
+  r = rowsOf(await go([none(r[0])], T + H4)); assert.equal(who(1), "leased/sheet"); await go([none(r[0])], T + 2 * H4); assert.equal(who(1), "done/sheet");
+});
+test("a clinic with another name on the door is searched and answered under that name", async () => {
+  const { env, go } = await ready(1, 5, { type: "register_contact", payload: { organisation: "SNF OPERATIONS LLC", also: ["OAK KNOLL CENTER"], place: "Framingham, MA", person: { name: "Al Bo", title: "CEO" } } }); const [r] = rowsOf(await go());
+  assert.match(r[1], /SNF OPERATIONS LLC, known to the public as OAK KNOLL CENTER, in Framingham/); assert.match(r[2], /^"OAK KNOLL CENTER" Framingham, MA official website/);
+  const b = await go([fill(r, { Organisation: "Oak Knoll Center", "Website found": "oakknoll.com", "Page link": "https://oakknoll.com/team" })], T + H4); assert.deepEqual([b.answers.received, b.answers.not_ours], [1, 0]);
+  assert.equal((await R.unhandled(env)).results[0].result.website, "oakknoll.com");
+});
 test("the owner's switches hold, and nothing is lost while Meta AI is paused", async () => {
   const { env, go, muse } = await ready(5, 5); const link = "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit#gid=0";
   await go([], T, { sheet_link: link }); assert.equal((await R.overview(env, T)).sheet.link, link.split("#")[0]);
