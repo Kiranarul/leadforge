@@ -604,15 +604,16 @@ def company_searches() -> list[tuple[str, dict]]:
         rows = list(csv.DictReader(fh))
     more = {c: [(f"{r['city']}, {r['state']}", f"{r['city']}, {r['state']}, {c}") for r in rows if r["country"] == c] for c in ("USA", "India")}
     us, india = [(c, f"{c}, {s}, USA") for c, s in US.items()], [(c, f"{c}, India") for c in INDIA]
-    care = [(k, p) for k in (*US_KINDS[1:], US_CARE) for p in us] + [(k, p) for p in more["USA"] for k in (*US_KINDS[:2], US_CARE)]
+    blocks = lambda kinds, places: [(k, p) for i in range(0, len(places), 20) for k in kinds for p in places[i:i + 20]]
+    care = [(k, p) for k in (*US_KINDS[1:], US_CARE) for p in us] + blocks((*US_KINDS[:2], US_CARE), more["USA"])
     makers = [(k, p) for k in US_MAKERS for p in us] + [(US_MAKERS[0], p) for p in more["USA"]]
-    indian = [(k, p) for p in india for k in INDIA_MORE] + [(k, p) for p in more["India"] for k in (KINDS[0], KINDS[2])] + [(k, p) for k in KINDS for p in india]
-    order, one, two, three = [(US_KINDS[0], p) for p in us], iter(care), iter(makers), iter(indian)
-    turns = [one, one, two, three]
-    while turns:
-        for it in list(turns):
-            x = next(it, None)
-            order.append(x) if x else turns.remove(it)
+    indian = blocks(INDIA_MORE, india) + blocks((KINDS[0], KINDS[2]), more["India"]) + [(k, p) for k in KINDS for p in india]
+    order = [(US_KINDS[0], p) for p in us]
+    while care or makers or indian:
+        for got in (care, care, makers, indian):
+            if got:                                      # never the same city twice in one run: Meta AI mixed two such searches up
+                near = {city for _, (city, _) in order[-11:]}
+                order.append(got.pop(next((i for i, (_, (city, _)) in enumerate(got) if city not in near), 0)))
     return [(f"companies:{city}:{kind}".lower()[:200], {"search": f"{kind} with 50 or more staff in and around {place}", "city": city, "want": "up to 5 organisations"}) for kind, (city, place) in order]
 
 

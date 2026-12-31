@@ -228,6 +228,8 @@ def test_company_searches_refill_themselves_and_mix_hospitals_manufacturers_and_
     for i in range(40, 440, 4):                           # after the hospitals of the largest US cities
         four = [p["search"] for _, p in every[i:i + 4]]
         assert sum(s.endswith("India") for s in four) == 1 and sum("manufacturers" in s and s.endswith("USA") for s in four) == 1
+    cities = [p["city"] for _, p in every]                # one city twice in a run was mixed up by Meta AI
+    assert all(len(set(cities[i:i + 8])) == 8 for i in range(len(cities) - 200))
     ask = lambda **kw: [i for i in research.build_queue(tmp_path, [], **kw) if i["type"] == "find_companies"]
     first, later = ask(), ask(finished=set(keys[:300]))
     assert len(later) == research.OPEN_SEARCHES and later[0]["key"] == keys[300] and not {i["key"] for i in first} & {i["key"] for i in later}
